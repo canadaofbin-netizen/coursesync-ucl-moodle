@@ -1,0 +1,249 @@
+import { MOODLE_COURSES_URL, MOODLE_ORIGIN } from '../shared/constants';
+
+export type SessionCheckStatus =
+  | 'OK'
+  | 'NEEDS_LOGIN'
+  | 'NEEDS_VERIFICATION'
+  | 'LOCKED_ACTIVITY'
+  | 'EXTERNAL_REDIRECT'
+  | 'OFFLINE_OR_NETWORK_ERROR';
+
+export interface SessionCheckResult {
+  status: SessionCheckStatus;
+  url: string;
+  httpStatus?: number;
+  html?: string;
+  detail?: string;
+}
+
+export class SyncAuthError extends Error {
+  constructor(
+    public readonly reason: 'needs_login' | 'needs_verification',
+    public readonly authUrl: string,
+    message: string
+  ) {
+    super(message);
+    this.name = 'SyncAuthError';
+  }
+}
+
+const LOGIN_URL_PATTERNS = [
+  /\/login\//i,
+  /login\.microsoftonline\.com/i,
+  /shibboleth/i,
+  /sso\.ucl\.ac\.uk/i,
+  /auth\/oidc/i,
+];
+
+const ALLOWED_FETCH_HOST_PATTERNS = [
+  /^moodle\.ucl\.ac\.uk$/i,
+  /\.ally\.ac$/i,
+  /\.amazonaws\.com$/i,
+];
+
+export function isLoginUrl(url: string): boolean {
+  return LOGIN_URL_PATTERNS.some((re) => re.test(url));
+}
+
+export function isAllowedMoodleOrStorageHost(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return ALLOWED_FETCH_HOST_PATTERNS.some((re) => re.test(parsed.hostname));
+  } catch {
+    return false;
+  }
+}
+
+export function isCloudflareChallengeResponse(
+  httpStatus: number,
+  headers: Headers | null,
+  html?: string
+): boolean {
+  const cfMitigated = headers?.get('cf-mitigated')?.toLowerCase() ?? '';
+  if (cfMitigated.includes('challenge')) return true;
+
+  if (!html) {
+    return false;
+  }
+  const lower = html.toLowerCase();
+  const hasMarker =
+    lower.includes('challenges.cloudflare.com') ||
+    lower.includes('cf-turnstile') ||
+    lower.includes('id="challenge-running"') ||
+    lower.includes("id='challenge-running'") ||
+    lower.includes('id="challenge-stage"') ||
+    lower.includes('<title>just a moment') ||
+    lower.includes('verify you are human');
+
+  if (hasMarker && (httpStatus === 403 || httpStatus === 503 || lower.includes('cloudflare'))) {
+    return true;
+  }
+  return false;
+}
+
+export function isMoodleLoginHtml(html: string): boolean {
+  const lower = html.toLowerCase();
+  return (
+    lower.includes('id="page-login-index"') ||
+    lower.includes("id='page-login-index'") ||
+    lower.includes('action="https://moodle.ucl.ac.uk/login/index.php"') ||
+    (lower.includes('login/index.php') && lower.includes('auth/oidc'))
+  );
+}
+
+export function isLockedActivityHtml(html: string): boolean {
+  const lower = html.toLowerCase();
+  return (
+    lower.includes('class="availabilityinfo') ||
+    lower.includes('not available unless:') ||
+    lower.includes('this activity is currently hidden') ||
+    lower.includes('sorry, this activity is currently hidden')
+  );
+}
+
+export function isMoodleErrorHtml(html: string): boolean {
+  const lower = html.toLowerCase();
+  return (
+    isMoodleLoginHtml(html) ||
+    isLockedActivityHtml(html) ||
+    (lower.includes('id="page-site-index"') && lower.includes('alert-danger')) ||
+    lower.includes('class="errormessage"') ||
+    lower.includes('errormessage alert alert-danger')
+  );
+}
+
+/**
+ * Inspects a fetched Moodle HTML response for login redirects, Cloudflare Turnstile
+ * challenges, external redirects, or locked activity pages.
+ * NEVER attempts to bypass or wait out anti-bot challenges.
+ */
+export function inspectMoodleHtmlResponse(
+  response: Response,
+  html: string
+): SessionCheckResult {
+  const finalUrl = response.url || MOODLE_COURSES_URL;
+
+  if (response.type === 'opaqueredirect') {
+    return {
+      status: 'NEEDS_LOGIN',
+      url: MOODLE_COURSES_URL,
+      httpStatus: 302,
+      detail: 'Moodle redirected (session expired or login required)',
+    };
+  }
+
+  if (isCloudflareChallengeResponse(response.status, response.headers, html)) {
+    return {
+      status: 'NEEDS_VERIFICATION',
+      url: finalUrl,
+      httpStatus: response.status,
+      detail: 'Cloudflare verification challenge detected on UCL Moodle',
+    };
+  }
+
+  if (response.status === 401 || isLoginUrl(finalUrl) || isMoodleLoginHtml(html)) {
+    return {
+      status: 'NEEDS_LOGIN',
+      url: finalUrl,
+      httpStatus: response.status,
+      detail: 'UCL Moodle session requires sign-in',
+    };
+  }
+
+  if (finalUrl && !isAllowedMoodleOrStorageHost(finalUrl)) {
+    return {
+      status: 'EXTERNAL_REDIRECT',
+      url: finalUrl,
+      httpStatus: response.status,
+      detail: `Redirected to external host: ${finalUrl}`,
+    };
+  }
+
+  if (isLockedActivityHtml(html)) {
+    return {
+      status: 'LOCKED_ACTIVITY',
+      url: finalUrl,
+      httpStatus: response.status,
+      detail: 'Activity is currently restricted/hidden on Moodle',
+    };
+  }
+
+  return {
+    status: 'OK',
+    url: finalUrl,
+    httpStatus: response.status,
+    html,
+  };
+}
+
+/**
+ * Deterministic MV3 Session Preflight using `redirect: 'manual'`.
+ * When authenticated, Moodle serves 200 OK directly on moodle.ucl.ac.uk.
+ * When unauthenticated, Moodle immediately responds with 302/303 -> `opaqueredirect`,
+ * avoiding unpermitted cross-origin redirect TypeErrors to login.microsoftonline.com.
+ */
+export async function preflightMoodleSession(
+  fetchImpl: typeof fetch = fetch,
+  signal?: AbortSignal
+): Promise<SessionCheckResult> {
+  try {
+    const resp = await fetchImpl(MOODLE_COURSES_URL, {
+      method: 'GET',
+      credentials: 'include',
+      redirect: 'manual',
+      signal,
+    });
+
+    if (resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400)) {
+      return {
+        status: 'NEEDS_LOGIN',
+        url: MOODLE_COURSES_URL,
+        httpStatus: resp.status || 302,
+        detail: 'UCL Moodle redirected to login',
+      };
+    }
+
+    const html = await resp.text();
+    return inspectMoodleHtmlResponse(resp, html);
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    return {
+      status: 'OFFLINE_OR_NETWORK_ERROR',
+      url: MOODLE_COURSES_URL,
+      detail: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/**
+ * Disambiguates a `TypeError: Failed to fetch` thrown during a resource download
+ * (`redirect: 'follow'`). In Chrome MV3, redirecting from moodle.ucl.ac.uk to an
+ * unpermitted host (either Microsoft SSO login OR an external link like YouTube/MediaCentral)
+ * throws TypeError instead of returning a Response.
+ */
+export async function disambiguateFetchError(
+  failedUrl: string,
+  fetchImpl: typeof fetch = fetch,
+  signal?: AbortSignal
+): Promise<SessionCheckResult> {
+  const preflight = await preflightMoodleSession(fetchImpl, signal);
+  if (preflight.status === 'NEEDS_LOGIN' || preflight.status === 'NEEDS_VERIFICATION') {
+    return preflight;
+  }
+  if (preflight.status === 'OFFLINE_OR_NETWORK_ERROR') {
+    return preflight;
+  }
+  // Session is healthy (200 OK on /my/courses.php), so the TypeError came from an unpermitted external host redirect
+  return {
+    status: 'EXTERNAL_REDIRECT',
+    url: failedUrl,
+    detail: `Resource redirected to external non-Moodle host (${failedUrl})`,
+  };
+}
+
+export function normalizeMoodleUrl(rawUrl: string): string {
+  const url = new URL(rawUrl, MOODLE_ORIGIN);
+  url.hash = '';
+  url.searchParams.delete('forceview');
+  return url.toString();
+}

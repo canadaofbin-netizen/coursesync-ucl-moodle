@@ -1,0 +1,35 @@
+{
+  "name": "coursesync-ucl-moodle",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "CourseSync for UCL Moodle (Unofficial) — Manifest V3 Chrome Extension",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "build": "npm run build:dev",
+    "build:dev": "node scripts/build.mjs --target=dev",
+    "build:cws": "node scripts/build.mjs --target=cws",
+    "build:edge": "node scripts/build.mjs --target=edge",
+    "verify:build": "node scripts/verify-build.mjs"
+  },
+  "dependencies": {
+    "@noble/hashes": "^1.8.0",
+    "lucide-react": "^0.475.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.0.312",
+    "@types/node": "^22.13.4",
+    "@types/react": "^19.0.6",
+    "@types/react-dom": "^19.0.4",
+    "@vitejs/plugin-react": "^4.3.4",
+    "fake-indexeddb": "^6.0.0",
+    "jsdom": "^26.0.0",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.0",
+    "vitest": "^3.0.6"
+  }
+}

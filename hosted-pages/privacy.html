@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Privacy Policy — CourseSync for UCL Moodle (Unofficial)</title>
+    <style>
+      body {
+        margin: 0;
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, sans-serif;
+        color: #0f172a;
+        background: #f8fafc;
+        line-height: 1.65;
+      }
+      .wrap {
+        max-width: 780px;
+        margin: 0 auto;
+        padding: 40px 20px 64px;
+      }
+      .card {
+        background: #ffffff;
+        border: 1px solid #e2e8f0;
+        border-radius: 12px;
+        padding: 28px;
+      }
+      h1, h2 { color: #0f172a; }
+      h2 { margin-top: 24px; font-size: 18px; }
+      code {
+        background: #f1f5f9;
+        padding: 2px 6px;
+        border-radius: 5px;
+        font-size: 0.9em;
+      }
+      a { color: #2563eb; }
+      .callout {
+        background: #eff6ff;
+        border: 1px solid #bfdbfe;
+        border-radius: 8px;
+        padding: 14px 16px;
+        margin: 16px 0;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="wrap">
+      <div class="card">
+        <h1 style="margin-top: 0">Privacy Policy — CourseSync for UCL Moodle (Unofficial)</h1>
+        <p style="color: #64748b"><strong>Last Updated:</strong> December 2026</p>
+
+        <p>
+          <strong>CourseSync for UCL Moodle (Unofficial)</strong> (&ldquo;CourseSync&rdquo;) is a
+          100% client-side, on-device browser extension designed to help University College London
+          students organize and synchronize their enrolled Moodle course materials to their own
+          local folders or their own Google Drive.
+        </p>
+
+        <h2>1. Zero External Servers &amp; Zero Telemetry</h2>
+        <p>
+          CourseSync operates with <strong>zero backend relay servers, zero analytics, and zero
+          third-party tracking</strong>. All network requests travel strictly directly between your
+          browser and:
+        </p>
+        <ul>
+          <li><code>https://moodle.ucl.ac.uk</code> (and its official AWS S3 file storage redirects) using your existing authenticated browser session cookies (<code>credentials: 'include'</code>). CourseSync never reads, logs, stores, or transmits your password or session cookies anywhere else.</li>
+          <li><code>https://*.ally.ac</code> (Blackboard Ally) solely to request Tagged PDF alternative formats for your enrolled course documents when enabled.</li>
+          <li><code>https://www.googleapis.com</code> solely when you explicitly choose Google Drive as your destination.</li>
+        </ul>
+
+        <h2>2. Data Stored Locally on Your Device</h2>
+        <p>
+          CourseSync stores your extension preferences, course selections, file SHA-256 sync journal,
+          optional UCL Candidate Number, and local folder handles strictly inside your browser&rsquo;s
+          local storage (<code>chrome.storage.local</code>, <code>chrome.storage.session</code>,
+          <code>IndexedDB</code>, and Origin Private File System). You can erase all stored data at
+          any time via <strong>Settings &rarr; Activity Log &amp; Tools &rarr; Reset All Data</strong>
+          or by uninstalling the extension.
+        </p>
+
+        <h2>3. Google API Services User Data Policy — Limited Use Disclosure</h2>
+        <div class="callout">
+          <p style="margin: 0">
+            <strong>CourseSync&rsquo;s use and transfer to any other app of information received
+            from Google APIs will adhere to the
+            <a href="https://developers.google.com/terms/api-services-user-data-policy" target="_blank" rel="noopener noreferrer">
+              Google API Services User Data Policy
+            </a>, including the Limited Use requirements.</strong>
+          </p>
+        </div>
+        <ul>
+          <li><strong>Minimum Scope Only (<code>https://www.googleapis.com/auth/drive.file</code>):</strong> CourseSync requests only the non-sensitive <code>drive.file</code> scope. It can only create, read, and update folders and files created by CourseSync or explicitly selected by you through Google Picker. It cannot view, list, read, or modify any other files in your Google Drive.</li>
+          <li><strong>Connected Account Display:</strong> CourseSync reads your Google display name and email address via <code>drive/v3/about</code> solely to show which account is connected in Settings and to improve re-authentication ergonomics.</li>
+          <li><strong>Strict Prohibitions:</strong> CourseSync never sells user data, never uses Google user data for advertising, never transfers Google user data to third parties or external servers, never uses Google user data to train generalized AI/ML models, and has no human access to your data.</li>
+          <li><strong>Revoking Access:</strong> You may disconnect Google Drive and revoke your token immediately inside CourseSync Settings (<em>Disconnect &amp; Revoke</em>), or at any time via
+            <a href="https://myaccount.google.com/permissions" target="_blank" rel="noopener noreferrer">
+              Google Account Third-Party Access Permissions
+            </a>.
+          </li>
+        </ul>
+
+        <h2>4. Hosted Google Picker &amp; No Remotely Hosted Code</h2>
+        <p>
+          To comply with Chrome Manifest V3 security policies, all extension code executes strictly
+          from the locally signed extension package. When you optionally click <em>Pick Existing
+          Folder</em>, a dedicated web page (<code>picker.html</code>) opens to render the official
+          Google Picker UI and returns strictly declarative folder metadata (<code>folderId</code>
+          and <code>folderName</code>) to your extension via Chrome&rsquo;s
+          <code>externally_connectable</code> API protected by a single-use 5-minute nonce. No
+          executable code is ever loaded into or sent to the extension.
+        </p>
+
+        <h2>5. Unofficial Non-Affiliation Disclaimer</h2>
+        <p>
+          CourseSync for UCL Moodle is an independent, unofficial student project and is not
+          affiliated with, endorsed by, or officially supported by University College London (UCL)
+          or Moodle Pty Ltd.
+        </p>
+
+        <h2>6. Contact</h2>
+        <p>
+          For privacy questions or support requests, please open an issue on the project&rsquo;s
+          public repository or contact the developer listed on the Chrome Web Store listing.
+        </p>
+      </div>
+    </main>
+  </body>
+</html>

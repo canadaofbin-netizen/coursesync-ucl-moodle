@@ -1,0 +1,214 @@
+import type { SyncConfig, SyncProgressState } from './types';
+
+export const MOODLE_ORIGIN = 'https://moodle.ucl.ac.uk';
+export const MOODLE_COURSES_URL = `${MOODLE_ORIGIN}/my/courses.php`;
+export const MOODLE_AJAX_URL = `${MOODLE_ORIGIN}/lib/ajax/service.php`;
+
+export const DEFAULT_ALLY_BASE_URL = 'https://prod-eu-central-1.ally.ac';
+export const DEFAULT_ALLY_CLIENT_ID = '206';
+export const ALLY_MAX_FILE_BYTES = 100 * 1024 * 1024; // 100 MiB Ally server ceiling
+export const ALLY_MAX_POLL_MS = 90_000;
+export const ALLY_MAX_RETRY_SYNCS = 5;
+
+export const STREAM_HEADER_BYTES = 1024;
+export const OPFS_SPOOL_THRESHOLD_BYTES = 10 * 1024 * 1024; // 10 MiB
+export const OPFS_TEMP_PREFIX = 'opfs-spool-';
+
+export const MAX_LOCAL_SEGMENT_LENGTH = 65;
+export const MAX_LOCAL_RELATIVE_PATH_LENGTH = 130;
+export const MAX_DRIVE_SEGMENT_LENGTH = 90;
+export const MAX_DRIVE_RELATIVE_PATH_LENGTH = 170;
+
+export const RATE_LIMIT_MAX_CONCURRENCY = 2;
+export const RATE_LIMIT_MIN_JITTER_MS = 400;
+export const RATE_LIMIT_MAX_JITTER_MS = 800;
+
+export const ALARM_DAILY_SYNC = 'daily-moodle-sync';
+export const ALARM_WAKE_STABILIZE = 'wake-stabilize-sync';
+export const ALARM_OFFLINE_RETRY = 'offline-retry-sync';
+export const OFFLINE_RETRY_DELAYS_MINUTES = [2, 10, 30];
+export const WAKE_LATE_THRESHOLD_MS = 60_000;
+export const HEARTBEAT_INTERVAL_MS = 20_000;
+export const OFFSCREEN_IDLE_CLOSE_MS = 30_000;
+export const SYNC_WEB_LOCK_NAME = 'ucl-moodle-sync';
+
+export const DRIVE_RESUMABLE_CHUNK_BYTES = 8 * 1024 * 1024; // 8 MiB = 8,388,608 B (exact multiple of 256 KiB)
+export const DRIVE_SIMPLE_UPLOAD_MAX_BYTES = 5 * 1024 * 1024; // 5 MiB
+export const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
+export const PICKER_NONCE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+export const DRIVE_FOLDER_ID_RE = /^[A-Za-z0-9_-]{10,128}$/;
+
+export const STORAGE_KEYS = {
+  CONFIG: 'coursesync_config_v1',
+  PROGRESS: 'coursesync_progress_v1',
+  PENDING_DOWNLOADS: 'coursesync_pending_downloads_v1',
+  RETRY_ATTEMPT: 'coursesync_retry_attempt_v1',
+  LAST_SUCCESS_AT: 'coursesync_last_success_at_v1',
+  WEB_AUTH_TOKEN: 'coursesync_web_auth_token_v1',
+  PICKER_NONCES: 'coursesync_picker_nonces_v1',
+} as const;
+
+export const PLUGINFILE_ALLOWLIST = [
+  '/mod_folder/content/',
+  '/mod_resource/content/',
+  '/mod_assign/introattachment/',
+  '/assignfeedback_file/feedback_files/',
+  '/course/section/',
+  '/mod_label/intro/',
+  '/mod_page/content/',
+  '/mod_book/chapter/',
+] as const;
+
+export const PLUGINFILE_DENYLIST = [
+  '/user/icon/',
+  '/course/overviewfiles/',
+  '/badges/',
+  '/theme/',
+  '/draft/',
+  '/mod_forum/attachment/',
+  '/mod_data/',
+  '/mod_glossary/',
+  '/assignsubmission_file/',
+] as const;
+
+/** Script-referenced datasets & source code files that MUST retain original filename & extension case. */
+export const PRESERVED_DATASET_EXTENSIONS = new Set([
+  '.csv',
+  '.tsv',
+  '.xlsx',
+  '.rdata',
+  '.rds',
+  '.sav',
+  '.json',
+  '.mat',
+  '.npy',
+  '.npz',
+  '.parquet',
+  '.h5',
+  '.sqlite',
+  '.dat',
+  '.txt',
+  '.py',
+  '.r',
+  '.rmd',
+  '.rproj',
+  '.ipynb',
+  '.m',
+]);
+
+/** Extensions eligible for Blackboard Ally Tagged PDF dual-format conversion. */
+export const ALLY_CONVERTIBLE_EXTENSIONS = new Set([
+  '.pptx',
+  '.ppt',
+  '.docx',
+  '.pptm',
+  '.docm',
+]);
+
+/** Media extensions subject to the large-media guardrail. */
+export const LARGE_MEDIA_EXTENSIONS = new Set([
+  '.mp4',
+  '.mov',
+  '.m4v',
+  '.avi',
+  '.mkv',
+  '.webm',
+  '.mp3',
+  '.wav',
+  '.m4a',
+  '.aac',
+  '.flac',
+]);
+
+export const WINDOWS_RESERVED_NAMES = new Set([
+  'CON',
+  'PRN',
+  'AUX',
+  'NUL',
+  'COM1',
+  'COM2',
+  'COM3',
+  'COM4',
+  'COM5',
+  'COM6',
+  'COM7',
+  'COM8',
+  'COM9',
+  'LPT1',
+  'LPT2',
+  'LPT3',
+  'LPT4',
+  'LPT5',
+  'LPT6',
+  'LPT7',
+  'LPT8',
+  'LPT9',
+]);
+
+export const SUPPORT_COURSE_KEYWORDS = [
+  'handbook',
+  'tutor',
+  'academic integrity',
+  'induction',
+  'careers',
+  'student hub',
+  'information hub',
+  'wellbeing',
+  'support',
+  'library skills',
+] as const;
+
+export const DEFAULT_CONFIG: SyncConfig = {
+  schemaVersion: 1,
+  destinationMode: 'downloads',
+  downloadsSubfolder: 'UCL_Moodle_Sync',
+  fsaaFolderName: null,
+  googleDriveFolderId: null,
+  googleDriveFolderName: null,
+  googleDriveSharedDriveId: null,
+  googleConnectedEmail: null,
+  googleConnectedName: null,
+  googleWebClientId: '',
+  googlePickerBaseUrl: 'https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/picker.html',
+  googleGcpProjectNumber: '',
+  googlePickerApiKey: '',
+
+  scheduleEnabled: true,
+  dailyTime: '08:00',
+  catchUpOnWakeOrStartup: true,
+  notificationsEnabled: true,
+  revisionCheckWindow: '30d',
+
+  namingPreset: 'clean_mirror',
+  generateIndexMd: false,
+  allyEnabled: true,
+  allyAlwaysKeepCopy: false,
+  candidateNumber: '',
+  includeAssignmentFeedback: false,
+  exportPagesAndBooks: false,
+  maxMediaSizeBytes: 100 * 1024 * 1024,
+  skipLargeMedia: true,
+
+  coursePreferences: {},
+  discoveredCourses: [],
+  lastCourseDiscoveryAt: null,
+};
+
+export const INITIAL_PROGRESS: SyncProgressState = {
+  status: 'idle',
+  mode: null,
+  startedAt: null,
+  finishedAt: null,
+  lastSuccessAt: null,
+  currentCourse: null,
+  currentStep: null,
+  completedItems: 0,
+  totalItems: 0,
+  newFilesCount: 0,
+  updatedFilesCount: 0,
+  allyPdfsCount: 0,
+  skippedCount: 0,
+  errorCount: 0,
+  bytesDownloaded: 0,
+  recentFiles: [],
+};

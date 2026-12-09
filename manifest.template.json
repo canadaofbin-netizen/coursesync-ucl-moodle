@@ -1,0 +1,47 @@
+{
+  "manifest_version": 3,
+  "minimum_chrome_version": "117",
+  "name": "CourseSync for UCL Moodle (Unofficial)",
+  "short_name": "CourseSync",
+  "version": "0.1.0",
+  "description": "Unofficial student utility to automatically organize and sync your UCL Moodle lecture materials to local folders or Google Drive.",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_popup": "popup/index.html",
+    "default_title": "CourseSync for UCL Moodle"
+  },
+  "options_ui": {
+    "page": "options/index.html",
+    "open_in_tab": true
+  },
+  "background": {
+    "service_worker": "background/serviceWorker.js",
+    "type": "module"
+  },
+  "permissions": [
+    "alarms",
+    "downloads",
+    "downloads.ui",
+    "notifications",
+    "offscreen",
+    "storage",
+    "unlimitedStorage"
+  ],
+  "host_permissions": [
+    "https://moodle.ucl.ac.uk/*",
+    "https://*.ally.ac/*",
+    "https://*.s3.eu-west-2.amazonaws.com/*",
+    "https://*.s3-eu-west-2.amazonaws.com/*",
+    "https://*.s3.eu-central-1.amazonaws.com/*",
+    "https://*.s3-eu-central-1.amazonaws.com/*",
+    "https://*.s3.amazonaws.com/*"
+  ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self';"
+  }
+}

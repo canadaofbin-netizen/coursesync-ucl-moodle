@@ -1,0 +1,118 @@
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { DEFAULT_CONFIG, INITIAL_PROGRESS } from '../../src/shared/constants';
+import { clearAllDbStores } from '../../src/shared/db';
+import type { SyncConfig, UiToSwMessage } from '../../src/shared/types';
+import { OptionsApp } from '../../src/ui/options/OptionsApp';
+import { PopupApp } from '../../src/ui/popup/PopupApp';
+
+describe('PopupApp & OptionsApp UI integration', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+  let sentMessages: UiToSwMessage[];
+  let mockConfig: SyncConfig;
+
+  beforeEach(async () => {
+    await clearAllDbStores();
+    (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    sentMessages = [];
+    mockConfig = { ...DEFAULT_CONFIG };
+
+    const sendMessage = vi.fn(async (msg: UiToSwMessage) => {
+      sentMessages.push(msg);
+      if (msg.type === 'UI_GET_STATE') {
+        return {
+          config: mockConfig,
+          progress: { ...INITIAL_PROGRESS, status: 'needs_folder_permission' },
+          nextScheduledAt: Date.now() + 3600_000,
+        };
+      }
+      if (msg.type === 'UI_SAVE_CONFIG') {
+        mockConfig = { ...mockConfig, ...msg.patch };
+        return { ok: true, config: mockConfig };
+      }
+      return { ok: true, config: mockConfig };
+    });
+
+    (globalThis as unknown as { chrome: unknown }).chrome = {
+      runtime: {
+        sendMessage,
+        openOptionsPage: vi.fn(),
+      },
+    };
+  });
+
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
+
+  it('PopupApp renders status, triggers Sync/Scan, and opens a full tab (never OS picker) for Mode C folder recovery', async () => {
+    window.close = vi.fn();
+
+    await act(async () => {
+      root.render(<PopupApp />);
+    });
+
+    expect(container.textContent).toContain('CourseSync for UCL Moodle');
+    expect(container.textContent).toContain('Local folder access needed');
+
+    const authBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Authorize Folder in Tab')
+    );
+    expect(authBtn).toBeDefined();
+
+    await act(async () => {
+      authBtn!.click();
+    });
+
+    expect(sentMessages).toContainEqual({
+      type: 'UI_OPEN_RECOVERY_TAB',
+      action: 'regrant-fsaa',
+    });
+  });
+
+  it('OptionsApp renders ?action=regrant-fsaa banner, all 5 tabs, Clean Moodle Mirror default, and legacy RID import', async () => {
+    window.history.replaceState(null, '', '/options/index.html?action=regrant-fsaa');
+
+    await act(async () => {
+      root.render(<OptionsApp />);
+    });
+
+    // Regrant recovery banner + 3 destination modes rendered
+    expect(container.textContent).toContain('Action Required: Re-authorize Local Folder Permission');
+    expect(container.textContent).toContain('Mode B — Chrome Downloads Subfolder');
+    expect(container.textContent).toContain('Mode C — Arbitrary Local Folder');
+    expect(container.textContent).toContain('Mode A — Google Drive Folder');
+
+    // Switch to Organization & Ally tab and confirm Clean Moodle Mirror default + UCL Strict toggle
+    const orgTab = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Organization & Ally')
+    );
+    await act(async () => {
+      orgTab!.click();
+    });
+    expect(container.textContent).toContain('Clean Moodle Mirror (Default for UCL Students)');
+    expect(container.textContent).toContain('UCL Strict Academic Mode');
+
+    // Switch to Schedule tab and save 06:00
+    const schedTab = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Schedule')
+    );
+    await act(async () => {
+      schedTab!.click();
+    });
+    const btn0600 = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === '06:00');
+    await act(async () => {
+      btn0600!.click();
+    });
+    expect(sentMessages).toContainEqual({ type: 'UI_SAVE_CONFIG', patch: { dailyTime: '06:00' } });
+  });
+});

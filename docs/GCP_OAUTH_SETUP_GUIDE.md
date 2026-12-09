@@ -1,0 +1,70 @@
+# Google Cloud OAuth & Hosted Google Picker Setup Guide (\$0 Free Tier)
+
+This guide walks through configuring the **\$0 Google Cloud Platform (GCP)** resources required to activate **Mode A (Google Drive `drive.file` + Google Picker)**. Because CourseSync strictly requests only the **Non-Sensitive** `https://www.googleapis.com/auth/drive.file` scope, **no annual paid CASA security audit** and **no sensitive-scope YouTube demo video** are required.
+
+---
+
+## Live Hosted Pages (Already Deployed — \$0 via GitHub Pages)
+- **Homepage:** `https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/`
+- **Privacy Policy:** `https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/privacy.html`
+- **Google Picker Page:** `https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/picker.html`
+
+---
+
+## Step 1: Create Free GCP Project & Enable 2 APIs (\$0)
+1. Go to [Google Cloud Console](https://console.cloud.google.com/) signed in with your personal developer Google Account.
+2. Create a new project named **`CourseSync-UCL-Moodle`** and note its **Project Number** (numeric, e.g., `123456789012` — this is your Google Picker `appId`).
+3. Navigate to **APIs & Services → Library** and enable ONLY:
+   - **Google Drive API**
+   - **Google Picker API**
+4. *(Optional for Shared Drives)* Under **Google Drive API → Drive UI Integration**, enable **Shared drives support**.
+
+## Step 2: Configure Google Auth Platform (OAuth Consent Screen — \$0)
+1. Go to **Google Auth Platform → Branding / Audience**:
+   - **User Type:** External
+   - **App Name:** `CourseSync for UCL Moodle (Unofficial)`
+   - **Support Email & Developer Contact Email:** your email
+   - **Application Home Page:** `https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/`
+   - **Privacy Policy Link:** `https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/privacy.html`
+2. Under **Data Access (Scopes)**:
+   - Add **ONLY** `https://www.googleapis.com/auth/drive.file` (Non-Sensitive).
+   - Do **NOT** add `drive`, `drive.readonly`, or `userinfo.email` (account display uses `drive/v3/about` under `drive.file` alone!).
+3. Under **Audience → Test users**:
+   - While in **Testing** status (\$0, up to 100 test users), add your own Gmail/UCL Google email addresses to test immediately.
+
+## Step 3: Create OAuth 2.0 Client IDs (\$0)
+Go to **Google Auth Platform → Clients → Create Client**:
+
+### A. Chrome Extension Client ID (Primary — Zero Secret, Automatic Silent Refresh)
+- **Application type:** `Chrome Extension`
+- **Item ID:** Your 32-character Chrome Extension ID:
+  - For production: upload an initial draft to Chrome Web Store (or pin your CWS public `"key"` in `.env.local` under `VITE_DEV_EXTENSION_KEY`).
+  - For quick unpacked testing: copy the 32-char ID shown in `chrome://extensions`.
+- Put this Client ID into `.env.local`:
+  ```env
+  VITE_ENABLE_GDRIVE=true
+  VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID=<chrome-ext-client-id>.apps.googleusercontent.com
+  VITE_HOSTED_PICKER_MATCH_PATTERN=https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/*
+  ```
+
+### B. Web Application Client ID (Fallback for Edge, Brave & Naver Whale)
+- **Application type:** `Web application`
+- **Authorized redirect URIs:**
+  - `https://<your-chrome-or-edge-extension-id>.chromiumapp.org/`
+  - *(Add Edge Add-ons Store's assigned extension ID redirect URI once your free Edge listing draft is created!)*
+- Paste this Web Client ID in **CourseSync Settings → Destination → Advanced GCP / Hosted Picker Settings**. Never bundle a client secret.
+
+## Step 4: Create Restricted Google Picker API Key (\$0)
+Go to **APIs & Services → Credentials → Create Credentials → API Key**:
+1. **API restrictions:** Select **Restrict key** → check **ONLY `Google Picker API`**.
+2. **Application restrictions:** Select **Websites (HTTP referrers)** and add **BOTH**:
+   - `https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/*`
+   - `https://docs.google.com/*` *(MANDATORY — Google Picker renders inside a `docs.google.com` iframe!)*
+3. Paste the **GCP Project Number** (`appId`) and **Picker API Key** into **CourseSync Settings → Destination → Advanced GCP / Hosted Picker Settings** (or bake defaults into `hosted-pages/picker.html`).
+
+## Step 5: Phase 3 Public Production Launch (>100 Users)
+- In **Testing** mode (free GitHub Pages), up to **100 test users** work immediately at **\$0**.
+- When ready to publish **"In Production"** for all UCL students without the *"Google hasn't verified this app"* screen:
+  1. Point a low-cost custom domain (~\$10/yr via Cloudflare Registrar) at your \$0 GitHub Pages / Cloudflare Pages site.
+  2. Verify the custom domain in **Google Search Console** (same Google account as GCP Project Owner) and add it under **Authorized Domains**.
+  3. Click **Google Auth Platform → Branding → Verify Branding → Publish Branding** (automated Brand Verification — no CASA audit and no demo video required for `drive.file`).

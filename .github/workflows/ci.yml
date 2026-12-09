@@ -1,0 +1,22 @@
+name: CI — Typecheck, Unit Tests & Multi-Store Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm install --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm run test
+      - run: npm run build:cws && node scripts/verify-build.mjs --target=cws
+      - run: npm run build:edge && node scripts/verify-build.mjs --target=edge
+      - run: npm run build:dev && node scripts/verify-build.mjs --target=dev

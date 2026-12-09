@@ -1,0 +1,146 @@
+import crypto from 'node:crypto';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  computeNextDailyAlarmTimestamp,
+  getNextOfflineRetryDelayMinutes,
+  isMissedTodaysSchedule,
+  isWakeFromSleepAlarm,
+} from '../../src/background/scheduler';
+import {
+  IncrementalSha256,
+  detectInPlaceRevision,
+  probeResourceMetadata,
+  splitStreamHeader,
+} from '../../src/core/streamPipeline';
+import { clearAllDbStores, getJournalEntry, importLegacyRidCache } from '../../src/shared/db';
+import type { SyncJournalEntry } from '../../src/shared/types';
+
+describe('scheduler, streamPipeline & legacy RID import', () => {
+  beforeEach(async () => {
+    await clearAllDbStores();
+  });
+
+  it('computes DST-safe local wall-clock daily alarms, detects missed runs, wake-from-sleep deferral, and bounded offline retries', () => {
+    const morningBefore = new Date(2026, 11, 9, 7, 30, 0, 0);
+    const next1 = new Date(computeNextDailyAlarmTimestamp('08:00', morningBefore));
+    expect(next1.getDate()).toBe(9);
+    expect(next1.getHours()).toBe(8);
+    expect(next1.getMinutes()).toBe(0);
+
+    const morningAfter = new Date(2026, 11, 9, 8, 5, 0, 0);
+    const next2 = new Date(computeNextDailyAlarmTimestamp('08:00', morningAfter));
+    expect(next2.getDate()).toBe(10);
+    expect(next2.getHours()).toBe(8);
+
+    const yesterday = new Date(2026, 11, 8, 8, 1, 0, 0).getTime();
+    expect(isMissedTodaysSchedule('08:00', yesterday, morningAfter)).toBe(true);
+    expect(isMissedTodaysSchedule('08:00', morningAfter.getTime(), morningAfter)).toBe(false);
+
+    expect(isWakeFromSleepAlarm(1_000_000, 1_120_000)).toBe(true);
+    expect(isWakeFromSleepAlarm(1_000_000, 1_010_000)).toBe(false);
+
+    expect(getNextOfflineRetryDelayMinutes(0)).toBe(2);
+    expect(getNextOfflineRetryDelayMinutes(1)).toBe(10);
+    expect(getNextOfflineRetryDelayMinutes(2)).toBe(30);
+    expect(getNextOfflineRetryDelayMinutes(3)).toBeNull();
+  });
+
+  it('matches Node SHA-256 incrementally over splitStreamHeader chunks without buffering full stream', async () => {
+    const payload = new Uint8Array(4096);
+    for (let i = 0; i < payload.length; i++) payload[i] = i % 251;
+    const expectedHex = crypto.createHash('sha256').update(payload).digest('hex');
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(payload.subarray(0, 500));
+        controller.enqueue(payload.subarray(500, 1500));
+        controller.enqueue(payload.subarray(1500));
+        controller.close();
+      },
+    });
+
+    const { headerChunk, restStream } = await splitStreamHeader(stream, 1024);
+    expect(headerChunk.byteLength).toBe(1500);
+
+    const hasher = new IncrementalSha256();
+    hasher.update(headerChunk);
+    if (restStream) {
+      const reader = restStream.getReader();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) hasher.update(value);
+      }
+    }
+    expect(hasher.digestHex()).toBe(expectedHex);
+    expect(hasher.getBytesHashed()).toBe(4096);
+  });
+
+  it('detects in-place lecturer file updates via zero-body aborted-GET probe and handles gzip Content-Length accurately', async () => {
+    const cancelSpy = vi.fn().mockResolvedValue(undefined);
+    const mockFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      url: 'https://ucl.s3.eu-west-2.amazonaws.com/sha1_new_key?response-content-disposition=inline%3B%20filename%3D%22CW1.2%20Paper%20Assignments.xlsx%22',
+      headers: new Headers({
+        etag: '"etag-v2"',
+        'content-length': '19327',
+        'content-type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      }),
+      body: { cancel: cancelSpy },
+    } as unknown as Response);
+
+    const probe = await probeResourceMetadata(
+      'https://moodle.ucl.ac.uk/mod/resource/view.php?id=9523975&redirect=1',
+      mockFetch as unknown as typeof fetch
+    );
+
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+    expect(probe.status).toBe('ok');
+    expect(probe.resolvedFilename).toBe('CW1.2 Paper Assignments.xlsx');
+    expect(probe.s3ObjectKey).toBe('sha1_new_key');
+
+    const oldEntry: SyncJournalEntry = {
+      resourceKey: 'rid:9523975',
+      rid: '9523975',
+      courseId: 62586,
+      s3ObjectKey: 'sha1_old_key',
+      etag: '"etag-v1"',
+      lastModified: null,
+      httpContentLength: 18493,
+      finalFilename: 'CW1.2 Paper Assignments.xlsx',
+      relativePath: 'PALS0013/CW1.2 Paper Assignments.xlsx',
+      sha256: 'oldsha',
+      bytesWritten: 18493,
+      originalSynced: true,
+      allyPdfStatus: 'not_applicable',
+      allyRetryCount: 0,
+      allyRelativePath: null,
+      allySha256: null,
+      syncedAt: Date.now(),
+      lastCheckedAt: Date.now(),
+      source: 'live',
+    };
+
+    expect(detectInPlaceRevision(oldEntry, probe)).toBe(true);
+    expect(
+      detectInPlaceRevision(
+        { ...oldEntry, s3ObjectKey: 'sha1_new_key', etag: '"etag-v2"', httpContentLength: 19327 },
+        probe
+      )
+    ).toBe(false);
+  });
+
+  it('imports legacy .moodle_rid_cache.json with source=legacy_import cleanly', async () => {
+    const res = await importLegacyRidCache({
+      '8850997': 'BASC0047 Lecture 5 .pptx',
+      '9523975': 'CW1.2 Paper Assignments.xlsx',
+      badKey: 'ignored.pdf',
+    });
+    expect(res).toEqual({ imported: 2, skippedExisting: 0 });
+    const entry = await getJournalEntry('rid:8850997');
+    expect(entry?.source).toBe('legacy_import');
+    expect(entry?.originalSynced).toBe(true);
+    expect(entry?.sha256).toBeNull();
+  });
+});

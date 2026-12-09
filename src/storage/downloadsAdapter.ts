@@ -1,0 +1,303 @@
+import {
+  MAX_LOCAL_RELATIVE_PATH_LENGTH,
+  MAX_LOCAL_SEGMENT_LENGTH,
+  OPFS_SPOOL_THRESHOLD_BYTES,
+  OPFS_TEMP_PREFIX,
+} from '../shared/constants';
+import { hasCandidateCopy } from '../shared/db';
+import { callSwRpc } from '../shared/messaging';
+import { sanitizePathSegment } from '../core/filenameResolver';
+import { computeStringSha256, consumeStreamWithHash } from '../core/streamPipeline';
+import type { AdapterReadyCheck, StorageAdapter, StreamSource, WriteResult } from './adapter';
+
+export interface DownloadsRpcTransport {
+  downloadBlob(params: {
+    requestId: string;
+    blobUrl: string;
+    filename: string;
+    conflictAction: 'overwrite' | 'uniquify';
+    opfsTempName: string | null;
+  }): Promise<{ downloadId: number; state: 'complete' | 'interrupted'; error?: string }>;
+  setDownloadsUi(enabled: boolean): Promise<void>;
+  searchDownloadExists(downloadId: number): Promise<boolean>;
+}
+
+/**
+ * Removes any orphaned `opfs-spool-*` temporary files left behind if Chrome crashed
+ * mid-download during a prior sync. Call strictly after acquiring the Web Lock when
+ * no downloads are currently in flight.
+ */
+export async function sweepOrphanedOpfsTempFiles(): Promise<number> {
+  let removed = 0;
+  try {
+    if (typeof navigator === 'undefined' || !navigator.storage?.getDirectory) return 0;
+    const root = await navigator.storage.getDirectory();
+    const iter = (root as unknown as { keys?: () => AsyncIterableIterator<string> }).keys?.();
+    if (!iter) return 0;
+    for await (const name of iter) {
+      if (name.startsWith(OPFS_TEMP_PREFIX)) {
+        await root.removeEntry(name).catch(() => {});
+        removed++;
+      }
+    }
+  } catch {
+    // OPFS unavailable or permission restricted
+  }
+  return removed;
+}
+
+async function createOpfsFileHandle(tempName: string): Promise<FileSystemFileHandle | null> {
+  try {
+    if (typeof navigator === 'undefined' || !navigator.storage?.getDirectory) return null;
+    const root = await navigator.storage.getDirectory();
+    return await root.getFileHandle(tempName, { create: true });
+  } catch {
+    return null;
+  }
+}
+
+async function deleteOpfsFile(tempName: string): Promise<void> {
+  try {
+    if (typeof navigator === 'undefined' || !navigator.storage?.getDirectory) return;
+    const root = await navigator.storage.getDirectory();
+    await root.removeEntry(tempName);
+  } catch {
+    // Ignore cleanup errors
+  }
+}
+
+export class DownloadsAdapter implements StorageAdapter {
+  readonly mode = 'downloads' as const;
+  readonly maxSegmentLength = MAX_LOCAL_SEGMENT_LENGTH;
+  readonly maxRelativePathLength: number;
+  private readonly rootSubfolder: string;
+  private readonly transport: DownloadsRpcTransport;
+
+  constructor(rootSubfolder: string, transport: DownloadsRpcTransport) {
+    this.rootSubfolder = sanitizePathSegment(rootSubfolder || 'UCL_Moodle_Sync', { maxLength: 35 });
+    // Reserve rootSubfolder + '/' out of 130-char Windows MAX_PATH budget
+    this.maxRelativePathLength = Math.max(
+      75,
+      MAX_LOCAL_RELATIVE_PATH_LENGTH - (this.rootSubfolder.length + 1)
+    );
+    this.transport = transport;
+  }
+
+  async checkReady(): Promise<AdapterReadyCheck> {
+    return { ready: true };
+  }
+
+  async beginBatch(): Promise<void> {
+    await this.transport.setDownloadsUi(false).catch(() => {});
+  }
+
+  async endBatch(): Promise<void> {
+    await this.transport.setDownloadsUi(true).catch(() => {});
+  }
+
+  async fileExists(_relativePath: string, remoteId?: string): Promise<boolean> {
+    if (!remoteId) return true; // IndexedDB journal tracks existence when no downloadId is stored
+    const idNum = Number(remoteId);
+    if (!Number.isInteger(idNum) || idNum <= 0) return true;
+    try {
+      return await this.transport.searchDownloadExists(idNum);
+    } catch {
+      return true;
+    }
+  }
+
+  async writeStream(
+    relativePath: string,
+    source: StreamSource,
+    signal?: AbortSignal
+  ): Promise<WriteResult> {
+    return this.executeDownload(relativePath, source, 'overwrite', signal);
+  }
+
+  async createIfNotExistsStream(
+    relativePath: string,
+    source: StreamSource,
+    signal?: AbortSignal
+  ): Promise<WriteResult> {
+    if (await hasCandidateCopy(relativePath)) {
+      await source.restStream?.cancel().catch(() => {});
+      return {
+        path: relativePath,
+        bytesWritten: 0,
+        sha256: '',
+        skippedExisting: true,
+      };
+    }
+    // NEVER pass `conflictAction: 'overwrite'` for Candidate Number copies!
+    // `uniquify` guarantees an existing edited file on disk is never clobbered even if IDB was cleared.
+    return this.executeDownload(relativePath, source, 'uniquify', signal);
+  }
+
+  async writeText(
+    relativePath: string,
+    content: string,
+    mimeType = 'text/markdown;charset=utf-8'
+  ): Promise<WriteResult> {
+    const bytes = new TextEncoder().encode(content);
+    const sha256 = computeStringSha256(content);
+    const blob = new Blob([bytes], { type: mimeType });
+    const blobUrl = URL.createObjectURL(blob);
+    const requestId = crypto.randomUUID();
+    const fullFilename = `${this.rootSubfolder}/${relativePath}`.replace(/\/+/g, '/');
+
+    try {
+      const res = await this.transport.downloadBlob({
+        requestId,
+        blobUrl,
+        filename: fullFilename,
+        conflictAction: 'overwrite',
+        opfsTempName: null,
+      });
+      if (res.state !== 'complete') {
+        throw new Error(`Download interrupted for ${relativePath}: ${res.error ?? 'unknown'}`);
+      }
+      return {
+        remoteId: String(res.downloadId),
+        path: relativePath,
+        bytesWritten: bytes.byteLength,
+        sha256,
+      };
+    } finally {
+      URL.revokeObjectURL(blobUrl);
+    }
+  }
+
+  private async executeDownload(
+    relativePath: string,
+    source: StreamSource,
+    conflictAction: 'overwrite' | 'uniquify',
+    signal?: AbortSignal
+  ): Promise<WriteResult> {
+    const shouldSpoolToOpfs =
+      (source.expectedBytes !== undefined && source.expectedBytes > OPFS_SPOOL_THRESHOLD_BYTES) ||
+      (source.expectedBytes === undefined && source.restStream !== null);
+
+    let opfsTempName: string | null = null;
+    let opfsHandle: FileSystemFileHandle | null = null;
+    let opfsWritable: FileSystemWritableFileStream | null = null;
+
+    if (shouldSpoolToOpfs) {
+      opfsTempName = `${OPFS_TEMP_PREFIX}${crypto.randomUUID()}`;
+      opfsHandle = await createOpfsFileHandle(opfsTempName);
+      if (opfsHandle) {
+        try {
+          opfsWritable = await opfsHandle.createWritable();
+        } catch {
+          opfsHandle = null;
+          opfsTempName = null;
+        }
+      } else {
+        opfsTempName = null;
+      }
+    }
+
+    const memChunks: Uint8Array[] = [];
+    let sha256 = '';
+    let bytesWritten = 0;
+
+    try {
+      const hashRes = await consumeStreamWithHash(
+        source,
+        async (chunk) => {
+          if (opfsWritable) {
+            await opfsWritable.write(chunk as Uint8Array<ArrayBuffer>);
+          } else {
+            memChunks.push(chunk);
+          }
+        },
+        signal
+      );
+      sha256 = hashRes.sha256;
+      bytesWritten = hashRes.bytesWritten;
+
+      if (opfsWritable) {
+        await opfsWritable.close();
+        opfsWritable = null;
+      }
+    } catch (err) {
+      if (opfsWritable) {
+        await opfsWritable.abort().catch(() => {});
+      }
+      if (opfsTempName) {
+        await deleteOpfsFile(opfsTempName);
+      }
+      throw err;
+    }
+
+    let blobUrl: string | null = null;
+    try {
+      const blob: Blob = opfsHandle
+        ? await opfsHandle.getFile() // Disk-backed File — near-zero RAM footprint
+        : new Blob(memChunks as BlobPart[], { type: source.mimeType });
+      blobUrl = URL.createObjectURL(blob);
+
+      const requestId = crypto.randomUUID();
+      const fullFilename = `${this.rootSubfolder}/${relativePath}`.replace(/\/+/g, '/');
+      const res = await this.transport.downloadBlob({
+        requestId,
+        blobUrl,
+        filename: fullFilename,
+        conflictAction,
+        opfsTempName,
+      });
+
+      if (res.state !== 'complete') {
+        throw new Error(`Chrome download interrupted for ${relativePath}: ${res.error ?? 'unknown'}`);
+      }
+
+      return {
+        remoteId: String(res.downloadId),
+        path: relativePath,
+        bytesWritten,
+        sha256,
+      };
+    } finally {
+      if (blobUrl) URL.revokeObjectURL(blobUrl);
+      if (opfsTempName) await deleteOpfsFile(opfsTempName);
+    }
+  }
+}
+
+/**
+ * Builds the default SW RPC transport used inside the Offscreen Document.
+ */
+export function createOffscreenDownloadsTransport(
+  waitForCompletion: (requestId: string) => Promise<{
+    downloadId: number;
+    state: 'complete' | 'interrupted';
+    error?: string;
+  }>
+): DownloadsRpcTransport {
+  return {
+    async downloadBlob(params) {
+      const pendingPromise = waitForCompletion(params.requestId);
+      const startRes = await callSwRpc<{ ok: boolean; downloadId?: number; error?: string }>({
+        type: 'RPC_DOWNLOAD_BLOB',
+        requestId: params.requestId,
+        blobUrl: params.blobUrl,
+        filename: params.filename,
+        conflictAction: params.conflictAction,
+        opfsTempName: params.opfsTempName,
+      });
+      if (!startRes?.ok) {
+        throw new Error(startRes?.error ?? 'Service Worker rejected chrome.downloads.download');
+      }
+      return pendingPromise;
+    },
+    async setDownloadsUi(enabled) {
+      await callSwRpc({ type: 'RPC_SET_DOWNLOADS_UI', enabled });
+    },
+    async searchDownloadExists(downloadId) {
+      const res = await callSwRpc<{ exists: boolean }>({
+        type: 'RPC_SEARCH_DOWNLOAD',
+        downloadId,
+      });
+      return Boolean(res?.exists);
+    },
+  };
+}
