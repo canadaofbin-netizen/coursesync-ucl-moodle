@@ -77,20 +77,38 @@ describe('PopupApp & OptionsApp UI integration', () => {
       type: 'UI_OPEN_RECOVERY_TAB',
       action: 'regrant-fsaa',
     });
+    expect(sentMessages).toContainEqual({ type: 'UI_ACK_BADGE' });
+
+    // Quick-open destination folder button
+    const folderBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Folder'
+    );
+    expect(folderBtn).toBeDefined();
+    await act(async () => {
+      folderBtn!.click();
+    });
+    expect(sentMessages).toContainEqual({ type: 'UI_OPEN_DESTINATION' });
   });
 
-  it('OptionsApp renders ?action=regrant-fsaa banner, all 5 tabs, Clean Moodle Mirror default, and legacy RID import', async () => {
+  it('OptionsApp renders ?action=regrant-fsaa banner, all 5 ARIA tabs, keyboard-accessible radio cards, and Copy Log', async () => {
     window.history.replaceState(null, '', '/options/index.html?action=regrant-fsaa');
 
     await act(async () => {
       root.render(<OptionsApp />);
     });
 
-    // Regrant recovery banner + 3 destination modes rendered
+    // Regrant recovery banner + 3 destination modes + zero internal "Phase 1" dev jargon
     expect(container.textContent).toContain('Action Required: Re-authorize Local Folder Permission');
     expect(container.textContent).toContain('Mode B — Chrome Downloads Subfolder');
+    expect(container.textContent).toContain('Recommended • Zero Prompts');
+    expect(container.textContent).not.toContain('Active in Phase 1');
     expect(container.textContent).toContain('Mode C — Arbitrary Local Folder');
     expect(container.textContent).toContain('Mode A — Google Drive Folder');
+
+    // WCAG ARIA tablist + radio cards
+    expect(container.querySelector('[role="tablist"]')).not.toBeNull();
+    expect(container.querySelectorAll('[role="tab"]').length).toBe(5);
+    expect(container.querySelectorAll('[role="radio"]').length).toBeGreaterThanOrEqual(3);
 
     // Switch to Organization & Ally tab and confirm Clean Moodle Mirror default + UCL Strict toggle
     const orgTab = Array.from(container.querySelectorAll('button')).find((b) =>
@@ -101,6 +119,15 @@ describe('PopupApp & OptionsApp UI integration', () => {
     });
     expect(container.textContent).toContain('Clean Moodle Mirror (Default for UCL Students)');
     expect(container.textContent).toContain('UCL Strict Academic Mode');
+
+    // Switch to Activity Log & Tools and confirm Copy Log button
+    const logsTab = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Activity Log')
+    );
+    await act(async () => {
+      logsTab!.click();
+    });
+    expect(container.textContent).toContain('Copy Log');
 
     // Switch to Schedule tab and save 06:00
     const schedTab = Array.from(container.querySelectorAll('button')).find((b) =>

@@ -200,9 +200,17 @@ async function setPendingDownloads(map: Record<string, PendingDownloadRecord>): 
 
 async function updateActionBadge(progress: SyncProgressState): Promise<void> {
   try {
+    if (chrome.action.setBadgeTextColor) {
+      await chrome.action.setBadgeTextColor({ color: '#FFFFFF' });
+    }
     if (progress.status === 'running' || progress.status === 'scanning') {
       await chrome.action.setBadgeText({ text: '...' });
       await chrome.action.setBadgeBackgroundColor({ color: '#2563EB' });
+      const counter =
+        progress.totalItems > 0 ? ` (${progress.completedItems}/${progress.totalItems})` : '';
+      await chrome.action.setTitle?.({
+        title: `CourseSync — ${progress.status === 'scanning' ? 'Scanning' : 'Syncing'} UCL Moodle${counter}`,
+      });
     } else if (
       progress.status === 'needs_login' ||
       progress.status === 'needs_verification' ||
@@ -215,12 +223,34 @@ async function updateActionBadge(progress: SyncProgressState): Promise<void> {
     ) {
       await chrome.action.setBadgeText({ text: '!' });
       await chrome.action.setBadgeBackgroundColor({ color: '#DC2626' });
+      const labelMap: Record<string, string> = {
+        needs_login: 'UCL Moodle sign-in required',
+        needs_verification: 'UCL Moodle verification required',
+        needs_folder_permission: 'Local folder permission needed',
+        needs_folder_selection: 'Destination folder needed',
+        needs_google_auth: 'Google Drive reconnect needed',
+        drive_quota_full: 'Google Drive storage full',
+        partial_error: `Sync finished with ${progress.errorCount} item error(s)`,
+        error: 'Sync error — click to inspect',
+      };
+      await chrome.action.setTitle?.({
+        title: `CourseSync — ${labelMap[progress.status] ?? 'Action needed'}`,
+      });
     } else if (progress.newFilesCount > 0 || progress.updatedFilesCount > 0) {
       const count = progress.newFilesCount + progress.updatedFilesCount;
       await chrome.action.setBadgeText({ text: count > 99 ? '99+' : String(count) });
       await chrome.action.setBadgeBackgroundColor({ color: '#059669' });
+      await chrome.action.setTitle?.({
+        title: `CourseSync — Up to date (${count} new/updated file${count === 1 ? '' : 's'})`,
+      });
     } else {
       await chrome.action.setBadgeText({ text: '' });
+      await chrome.action.setTitle?.({
+        title:
+          progress.status === 'up_to_date'
+            ? 'CourseSync — All UCL Moodle materials up to date'
+            : 'CourseSync for UCL Moodle (Unofficial)',
+      });
     }
   } catch {
     // Ignore badge errors
@@ -791,6 +821,33 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
             ? MOODLE_COURSES_URL
             : chrome.runtime.getURL('options/index.html?action=regrant-fsaa');
         await chrome.tabs.create({ url });
+        return { ok: true };
+      }
+      case 'UI_ACK_BADGE': {
+        const progress = await loadProgress();
+        // Clear green new-file count badge once user views the Popup; keep red `!` and blue `...`
+        if (progress.status === 'up_to_date' || progress.status === 'idle') {
+          await chrome.action.setBadgeText({ text: '' }).catch(() => {});
+        }
+        return { ok: true };
+      }
+      case 'UI_OPEN_DESTINATION': {
+        const config = await loadConfig();
+        if (config.destinationMode === 'downloads') {
+          if (typeof chrome.downloads?.showDefaultFolder === 'function') {
+            chrome.downloads.showDefaultFolder();
+            return { ok: true };
+          }
+          await chrome.tabs.create({ url: 'chrome://downloads/' });
+          return { ok: true };
+        }
+        if (config.destinationMode === 'google_drive' && config.googleDriveFolderId) {
+          await chrome.tabs.create({
+            url: `https://drive.google.com/drive/folders/${encodeURIComponent(config.googleDriveFolderId)}`,
+          });
+          return { ok: true };
+        }
+        await chrome.runtime.openOptionsPage();
         return { ok: true };
       }
       case 'UI_GOOGLE_CONNECT': {

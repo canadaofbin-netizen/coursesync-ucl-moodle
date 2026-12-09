@@ -3,13 +3,39 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
     <title>Privacy Policy — CourseSync for UCL Moodle (Unofficial)</title>
     <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #f8fafc;
+        --surface: #ffffff;
+        --border: #e2e8f0;
+        --text: #0f172a;
+        --muted: #64748b;
+        --code-bg: #f1f5f9;
+        --link: #2563eb;
+        --callout-bg: #eff6ff;
+        --callout-border: #bfdbfe;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #0f172a;
+          --surface: #1e293b;
+          --border: #334155;
+          --text: #f1f5f9;
+          --muted: #94a3b8;
+          --code-bg: #0f172a;
+          --link: #60a5fa;
+          --callout-bg: rgba(59, 130, 246, 0.14);
+          --callout-border: rgba(96, 165, 250, 0.35);
+        }
+      }
       body {
         margin: 0;
         font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, sans-serif;
-        color: #0f172a;
-        background: #f8fafc;
+        color: var(--text);
+        background: var(--bg);
         line-height: 1.65;
       }
       .wrap {
@@ -18,23 +44,23 @@
         padding: 40px 20px 64px;
       }
       .card {
-        background: #ffffff;
-        border: 1px solid #e2e8f0;
+        background: var(--surface);
+        border: 1px solid var(--border);
         border-radius: 12px;
         padding: 28px;
       }
-      h1, h2 { color: #0f172a; }
+      h1, h2 { color: var(--text); }
       h2 { margin-top: 24px; font-size: 18px; }
       code {
-        background: #f1f5f9;
+        background: var(--code-bg);
         padding: 2px 6px;
         border-radius: 5px;
         font-size: 0.9em;
       }
-      a { color: #2563eb; }
+      a { color: var(--link); }
       .callout {
-        background: #eff6ff;
-        border: 1px solid #bfdbfe;
+        background: var(--callout-bg);
+        border: 1px solid var(--callout-border);
         border-radius: 8px;
         padding: 14px 16px;
         margin: 16px 0;
@@ -45,7 +71,7 @@
     <main class="wrap">
       <div class="card">
         <h1 style="margin-top: 0">Privacy Policy — CourseSync for UCL Moodle (Unofficial)</h1>
-        <p style="color: #64748b"><strong>Last Updated:</strong> December 2026</p>
+        <p style="color: var(--muted)"><strong>Last Updated:</strong> December 2026</p>
 
         <p>
           <strong>CourseSync for UCL Moodle (Unofficial)</strong> (&ldquo;CourseSync&rdquo;) is a

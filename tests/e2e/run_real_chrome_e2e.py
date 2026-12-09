@@ -236,7 +236,14 @@ def main():
             )
             assert alarm_info is not None and alarm_info.get("scheduledTime", 0) > time.time() * 1000
             popup.screenshot(path=os.path.join(SHOT_DIR, "e2e_popup_live.png"))
-            record("E2E-2", "Popup Day-0 Welcome, Privacy Link & Daily Alarm", f"alarm={alarm_info['name']}")
+            # Verify Dark Mode rendering cleanly
+            popup.emulate_media(color_scheme="dark")
+            time.sleep(0.25)
+            popup_dark_bg = popup.evaluate("() => getComputedStyle(document.body).backgroundColor")
+            assert popup_dark_bg == "rgb(15, 23, 42)", f"Expected dark mode bg rgb(15, 23, 42), got {popup_dark_bg}"
+            popup.screenshot(path=os.path.join(SHOT_DIR, "e2e_popup_dark.png"))
+            popup.emulate_media(color_scheme="light")
+            record("E2E-2", "Popup Day-0 Welcome, Dark Mode, Privacy Link & Daily Alarm", f"alarm={alarm_info['name']}, darkBg={popup_dark_bg}")
 
             # E2E-3: Options 5 Tabs, Append-Only Default, Password-Masked Picker Key, Legacy Import
             opts = ctx.new_page()
@@ -251,7 +258,13 @@ def main():
             rev_val = opts.locator("select").first.input_value()
             assert rev_val == "manual_only", f"Expected Append-Only manual_only default, got {rev_val}"
             opts.screenshot(path=os.path.join(SHOT_DIR, "e2e_options_live.png"))
-            record("E2E-3", "Options UI, Append-Only Default & Masked Key", "revisionCheckWindow=manual_only, password input verified")
+            opts.emulate_media(color_scheme="dark")
+            time.sleep(0.25)
+            opts_dark_bg = opts.evaluate("() => getComputedStyle(document.body).backgroundColor")
+            assert opts_dark_bg == "rgb(15, 23, 42)", f"Expected options dark mode bg, got {opts_dark_bg}"
+            opts.screenshot(path=os.path.join(SHOT_DIR, "e2e_options_dark.png"))
+            opts.emulate_media(color_scheme="light")
+            record("E2E-3", "Options UI, Dark Mode, ARIA Tabs, Append-Only Default & Masked Key", "revisionCheckWindow=manual_only, password input & dark mode verified")
 
             # E2E-4: Scan Preview (real Moodle AJAX + folder + coursework + book + Ally + zero downloads!)
             ctrl_reset("normal")

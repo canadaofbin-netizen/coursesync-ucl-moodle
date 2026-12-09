@@ -254,6 +254,8 @@ export type OffscreenCommand =
 
 export type UiToSwMessage =
   | { type: 'UI_GET_STATE' }
+  | { type: 'UI_ACK_BADGE' }
+  | { type: 'UI_OPEN_DESTINATION' }
   | { type: 'UI_TRIGGER_SYNC'; mode: 'sync' | 'scan'; courseIds?: number[]; forceVerify?: boolean; forceRebuildIndex?: boolean }
   | { type: 'UI_DISCOVER_COURSES' }
   | { type: 'UI_CANCEL_SYNC' }
