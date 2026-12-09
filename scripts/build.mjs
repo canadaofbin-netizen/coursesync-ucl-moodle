@@ -115,11 +115,20 @@ async function run() {
     if (!manifest.host_permissions.includes('https://www.googleapis.com/*')) {
       manifest.host_permissions.push('https://www.googleapis.com/*');
     }
-    if (env.VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID) {
+    // Chrome Extension native OAuth2 applies to dev & cws; Edge uses Web Client ID via launchWebAuthFlow
+    const chromeClientId =
+      target === 'cws'
+        ? env.VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID_CWS || env.VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID
+        : target === 'dev'
+          ? env.VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID
+          : '';
+    if (chromeClientId) {
       manifest.oauth2 = {
-        client_id: env.VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID,
+        client_id: chromeClientId,
         scopes: ['https://www.googleapis.com/auth/drive.file'],
       };
+    } else {
+      delete manifest.oauth2;
     }
     if (env.VITE_HOSTED_PICKER_MATCH_PATTERN) {
       manifest.externally_connectable = {

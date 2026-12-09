@@ -1,11 +1,24 @@
 import { sha256 } from '@noble/hashes/sha2';
 import { bytesToHex } from '@noble/hashes/utils';
-import { STREAM_HEADER_BYTES } from '../shared/constants';
+import {
+  FETCH_TIMEOUT_MS,
+  HTML_STREAM_HEADER_BYTES,
+  STREAM_HEADER_BYTES,
+  STREAM_STALL_TIMEOUT_MS,
+} from '../shared/constants';
 import type { SyncJournalEntry } from '../shared/types';
 import type { StreamSource } from '../storage/adapter';
 import { extractS3ObjectKey, resolveFilenameFromResponse } from './filenameResolver';
 import { validateHeaderBytes } from './magicByteValidator';
-import { SyncAuthError, disambiguateFetchError, isCloudflareChallengeResponse } from './sessionDetector';
+import {
+  SyncAuthError,
+  SyncNetworkError,
+  createTimeoutController,
+  disambiguateFetchError,
+  isCloudflareChallengeResponse,
+  isLoginUrl,
+  isMoodleLoginHtml,
+} from './sessionDetector';
 
 export interface ResourceProbeResult {
   status: 'ok' | 'external_redirect' | 'not_found' | 'error';
@@ -128,6 +141,41 @@ export async function splitStreamHeader(
   return { headerChunk, restStream };
 }
 
+async function readBodyTextSnippet(resp: Response, maxBytes = 8192): Promise<string> {
+  try {
+    if (!resp.body) {
+      const text = await resp.text();
+      return text.slice(0, maxBytes);
+    }
+    const { headerChunk, restStream } = await splitStreamHeader(resp.body, maxBytes);
+    await restStream?.cancel().catch(() => {});
+    return new TextDecoder('utf-8', { fatal: false }).decode(headerChunk);
+  } catch {
+    return '';
+  }
+}
+
+async function readWithStallTimeout(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  timeoutMs = STREAM_STALL_TIMEOUT_MS
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  if (timeoutMs <= 0) return reader.read();
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      reader.read(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          void reader.cancel().catch(() => {});
+          reject(new SyncNetworkError(`Download stream stalled for ${Math.round(timeoutMs / 1000)}s`));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
 /**
  * Helper to iterate every chunk of a `StreamSource` (headerChunk followed by restStream)
  * while computing incremental SHA-256 without loading the file into RAM.
@@ -135,7 +183,8 @@ export async function splitStreamHeader(
 export async function consumeStreamWithHash(
   source: StreamSource,
   onChunk: (chunk: Uint8Array) => Promise<void>,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  stallTimeoutMs = STREAM_STALL_TIMEOUT_MS
 ): Promise<{ sha256: string; bytesWritten: number }> {
   const hasher = new IncrementalSha256();
 
@@ -153,7 +202,7 @@ export async function consumeStreamWithHash(
           await reader.cancel().catch(() => {});
           throw signal.reason ?? new DOMException('Aborted', 'AbortError');
         }
-        const { done, value } = await reader.read();
+        const { done, value } = await readWithStallTimeout(reader, stallTimeoutMs);
         if (done) break;
         if (value && value.byteLength > 0) {
           hasher.update(value);
@@ -188,16 +237,14 @@ export async function probeResourceMetadata(
   parentSignal?: AbortSignal,
   fallbackName?: string
 ): Promise<ResourceProbeResult> {
-  const controller = new AbortController();
-  const onParentAbort = () => controller.abort(parentSignal?.reason);
-  parentSignal?.addEventListener('abort', onParentAbort, { once: true });
+  const { controller, signal, cleanup } = createTimeoutController(parentSignal, FETCH_TIMEOUT_MS);
 
   try {
     const resp = await fetchImpl(url, {
       method: 'GET',
       credentials: 'include',
       redirect: 'follow',
-      signal: controller.signal,
+      signal,
     });
 
     const finalUrl = resp.url || url;
@@ -214,13 +261,44 @@ export async function probeResourceMetadata(
       throw new SyncAuthError('needs_verification', finalUrl, 'Cloudflare challenge on probe');
     }
 
+    if (status === 403 || status === 503) {
+      const snippet = await readBodyTextSnippet(resp, 8192);
+      controller.abort();
+      if (isCloudflareChallengeResponse(status, resp.headers, snippet)) {
+        throw new SyncAuthError('needs_verification', finalUrl, 'Cloudflare challenge on probe');
+      }
+      if (status === 503) {
+        throw new SyncNetworkError(`UCL Moodle temporarily unavailable on probe (HTTP 503)`, 503);
+      }
+      return {
+        status: 'error',
+        finalUrl,
+        resolvedFilename: null,
+        s3ObjectKey: null,
+        etag,
+        lastModified,
+        httpContentLength,
+        mimeType,
+        httpStatus: status,
+      };
+    }
+
+    if (status === 401 || isLoginUrl(finalUrl)) {
+      await resp.body?.cancel().catch(() => {});
+      controller.abort();
+      throw new SyncAuthError('needs_login', finalUrl, 'Moodle session expired during resource probe');
+    }
+
+    if (status === 429 || status >= 500) {
+      await resp.body?.cancel().catch(() => {});
+      controller.abort();
+      throw new SyncNetworkError(`Transient HTTP ${status} during resource probe`, status);
+    }
+
     // Cancel body FIRST, then abort controller cleanly
     await resp.body?.cancel().catch(() => {});
     controller.abort();
 
-    if (status === 401) {
-      throw new SyncAuthError('needs_login', finalUrl, 'HTTP 401 during resource probe');
-    }
     if (status === 404 || status === 410) {
       return {
         status: 'not_found',
@@ -266,7 +344,7 @@ export async function probeResourceMetadata(
       httpStatus: status,
     };
   } catch (err) {
-    if (err instanceof SyncAuthError) throw err;
+    if (err instanceof SyncAuthError || err instanceof SyncNetworkError) throw err;
     if (parentSignal?.aborted) throw err;
 
     // Catch-path MV3 disambiguation for unpermitted cross-origin redirect TypeErrors
@@ -276,6 +354,9 @@ export async function probeResourceMetadata(
     }
     if (disambig.status === 'NEEDS_VERIFICATION') {
       throw new SyncAuthError('needs_verification', disambig.url, disambig.detail ?? 'Challenge detected');
+    }
+    if (disambig.status === 'OFFLINE_OR_NETWORK_ERROR') {
+      throw new SyncNetworkError(disambig.detail ?? 'Network error during resource probe', disambig.httpStatus);
     }
     if (disambig.status === 'EXTERNAL_REDIRECT') {
       return {
@@ -291,7 +372,7 @@ export async function probeResourceMetadata(
     }
     throw err;
   } finally {
-    parentSignal?.removeEventListener('abort', onParentAbort);
+    cleanup();
   }
 }
 
@@ -344,16 +425,18 @@ export async function openValidatedDownloadStream(options: {
 }): Promise<OpenedDownloadStream | { skipped: 'external_redirect' | 'invalid_header' | 'http_error'; reason: string }> {
   const fetchImpl = options.fetchImpl ?? fetch;
 
+  const connectTimeout = createTimeoutController(options.signal, FETCH_TIMEOUT_MS);
   let resp: Response;
   try {
     resp = await fetchImpl(options.url, {
       method: 'GET',
       credentials: options.credentials ?? 'include',
       redirect: 'follow',
-      signal: options.signal,
+      signal: connectTimeout.signal,
     });
   } catch (err) {
     if (options.signal?.aborted) throw err;
+    if (err instanceof SyncNetworkError) throw err;
     if ((options.credentials ?? 'include') === 'include') {
       const disambig = await disambiguateFetchError(options.url, fetchImpl, options.signal);
       if (disambig.status === 'NEEDS_LOGIN') {
@@ -362,11 +445,17 @@ export async function openValidatedDownloadStream(options: {
       if (disambig.status === 'NEEDS_VERIFICATION') {
         throw new SyncAuthError('needs_verification', disambig.url, disambig.detail ?? 'Challenge detected');
       }
+      if (disambig.status === 'OFFLINE_OR_NETWORK_ERROR') {
+        throw new SyncNetworkError(disambig.detail ?? 'Network error during download', disambig.httpStatus);
+      }
       if (disambig.status === 'EXTERNAL_REDIRECT') {
         return { skipped: 'external_redirect', reason: disambig.detail ?? 'External host redirect' };
       }
     }
-    throw err;
+    throw new SyncNetworkError(err instanceof Error ? err.message : String(err));
+  } finally {
+    // Clear connect timeout once headers have arrived so large downloads aren't cut off at 30s
+    connectTimeout.cleanup();
   }
 
   const finalUrl = resp.url || options.url;
@@ -374,9 +463,23 @@ export async function openValidatedDownloadStream(options: {
     await resp.body?.cancel().catch(() => {});
     throw new SyncAuthError('needs_verification', finalUrl, 'Cloudflare challenge on download');
   }
-  if (resp.status === 401) {
+  if (resp.status === 403 || resp.status === 503) {
+    const snippet = await readBodyTextSnippet(resp, 8192);
+    if (isCloudflareChallengeResponse(resp.status, resp.headers, snippet)) {
+      throw new SyncAuthError('needs_verification', finalUrl, 'Cloudflare challenge on download');
+    }
+    if (resp.status === 503) {
+      throw new SyncNetworkError(`Transient HTTP 503 downloading ${options.url}`, 503);
+    }
+    return { skipped: 'http_error', reason: `HTTP ${resp.status} downloading ${options.url}` };
+  }
+  if (resp.status === 401 || isLoginUrl(finalUrl)) {
     await resp.body?.cancel().catch(() => {});
-    throw new SyncAuthError('needs_login', finalUrl, 'HTTP 401 during file download');
+    throw new SyncAuthError('needs_login', finalUrl, 'Moodle session expired during file download');
+  }
+  if (resp.status === 429 || resp.status >= 500) {
+    await resp.body?.cancel().catch(() => {});
+    throw new SyncNetworkError(`Transient HTTP ${resp.status} downloading ${options.url}`, resp.status);
   }
   if (!resp.ok) {
     await resp.body?.cancel().catch(() => {});
@@ -396,14 +499,37 @@ export async function openValidatedDownloadStream(options: {
     return { skipped: 'invalid_header', reason: `Could not resolve filename for ${finalUrl}` };
   }
 
+  const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+  const lowerName = resolvedFilename.toLowerCase();
+  const needsLargeHeaderScan =
+    contentType.includes('text/html') ||
+    lowerName.endsWith('.html') ||
+    lowerName.endsWith('.htm') ||
+    lowerName.endsWith('.svg') ||
+    lowerName.endsWith('.xml') ||
+    lowerName.endsWith('.xhtml');
+  const headerScanBytes = needsLargeHeaderScan ? HTML_STREAM_HEADER_BYTES : STREAM_HEADER_BYTES;
+
   let headerChunk: Uint8Array;
   let restStream: ReadableStream<Uint8Array> | null = null;
   if (resp.body) {
-    const split = await splitStreamHeader(resp.body, STREAM_HEADER_BYTES);
+    const split = await splitStreamHeader(resp.body, headerScanBytes);
     headerChunk = split.headerChunk;
     restStream = split.restStream;
   } else {
     headerChunk = new Uint8Array(await resp.arrayBuffer());
+  }
+
+  if (needsLargeHeaderScan) {
+    const sample = new TextDecoder('utf-8', { fatal: false }).decode(headerChunk);
+    if (isCloudflareChallengeResponse(resp.status, resp.headers, sample)) {
+      await restStream?.cancel().catch(() => {});
+      throw new SyncAuthError('needs_verification', finalUrl, 'Cloudflare challenge in HTML body');
+    }
+    if (isMoodleLoginHtml(sample)) {
+      await restStream?.cancel().catch(() => {});
+      throw new SyncAuthError('needs_login', finalUrl, 'Moodle login HTML returned instead of file');
+    }
   }
 
   const check = validateHeaderBytes(resolvedFilename, headerChunk, resp.status, resp.headers);

@@ -13,8 +13,11 @@ import { MoodleAjaxBlockedError, MoodleAjaxClient } from './moodleAjax';
 import { RateLimiter } from './rateLimiter';
 import {
   SyncAuthError,
+  SyncNetworkError,
+  createTimeoutController,
   inspectMoodleHtmlResponse,
   normalizeMoodleUrl,
+  preflightMoodleSession,
 } from './sessionDetector';
 
 interface CourseFormatStateRaw {
@@ -33,6 +36,7 @@ interface CourseFormatStateRaw {
     module: string;
     url?: string;
     visible?: boolean;
+    uservisible?: boolean;
     hascmrestrictions?: boolean;
     sectionnumber?: number;
     sectionid?: number;
@@ -131,32 +135,74 @@ async function fetchMoodleHtml(
   url: string,
   rateLimiter: RateLimiter,
   fetchImpl: typeof fetch,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  isContainerPage = false
 ): Promise<{ ok: true; html: string; finalUrl: string } | { ok: false; locked: boolean }> {
   return rateLimiter.schedule(async () => {
-    const resp = await fetchImpl(url, {
-      method: 'GET',
-      credentials: 'include',
-      redirect: 'manual',
-      signal,
-    });
+    const timeout = createTimeoutController(signal);
+    let resp: Response;
+    try {
+      resp = await fetchImpl(url, {
+        method: 'GET',
+        credentials: 'include',
+        redirect: 'manual',
+        signal: timeout.signal,
+      });
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      throw new SyncNetworkError(err instanceof Error ? err.message : String(err));
+    } finally {
+      timeout.cleanup();
+    }
 
+    // Disambiguate benign same-origin Moodle 3xx redirects (e.g. /mod/book, single-activity, /enrol) vs login expiry
     if (resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400)) {
-      throw new SyncAuthError('needs_login', url, 'Moodle session expired during course crawl');
+      const preflight = await preflightMoodleSession(fetchImpl, signal);
+      if (preflight.status === 'NEEDS_LOGIN') {
+        throw new SyncAuthError('needs_login', url, 'Moodle session expired during course crawl');
+      }
+      if (preflight.status === 'NEEDS_VERIFICATION') {
+        throw new SyncAuthError('needs_verification', preflight.url, preflight.detail ?? 'Verification required');
+      }
+      if (preflight.status !== 'OK') {
+        throw new SyncNetworkError(preflight.detail ?? 'Transient error verifying Moodle redirect', preflight.httpStatus);
+      }
+
+      // Session is still valid; follow same-origin redirect once cleanly
+      const followTimeout = createTimeoutController(signal);
+      try {
+        resp = await fetchImpl(url, {
+          method: 'GET',
+          credentials: 'include',
+          redirect: 'follow',
+          signal: followTimeout.signal,
+        });
+      } catch (err) {
+        if (signal?.aborted) throw err;
+        return { ok: false, locked: true };
+      } finally {
+        followTimeout.cleanup();
+      }
+      if ((resp.url || '').includes('/enrol/')) {
+        return { ok: false, locked: true };
+      }
     }
 
     const html = await resp.text();
-    const check = inspectMoodleHtmlResponse(resp, html);
+    const check = inspectMoodleHtmlResponse(resp, html, { isContainerPage });
     if (check.status === 'NEEDS_LOGIN') {
       throw new SyncAuthError('needs_login', check.url, check.detail ?? 'Login required');
     }
     if (check.status === 'NEEDS_VERIFICATION') {
       throw new SyncAuthError('needs_verification', check.url, check.detail ?? 'Verification required');
     }
+    if (check.status === 'OFFLINE_OR_NETWORK_ERROR') {
+      throw new SyncNetworkError(check.detail ?? 'Moodle temporarily unavailable', check.httpStatus);
+    }
     if (check.status === 'LOCKED_ACTIVITY') {
       return { ok: false, locked: true };
     }
-    if (!resp.ok) {
+    if (!resp.ok || check.status !== 'OK') {
       return { ok: false, locked: false };
     }
     return { ok: true, html, finalUrl: resp.url || url };
@@ -173,6 +219,7 @@ export function extractLinksFromCourseHtml(
   includeFeedback: boolean
 ): {
   sectionUrls: string[];
+  renderedSectionNumbers: number[];
   folderPages: Array<{ url: string; name: string; sectionNumber: number; sectionTitle: string }>;
   assignPages: Array<{ url: string; name: string; sectionNumber: number; sectionTitle: string }>;
   pageBookPages: Array<{
@@ -188,6 +235,7 @@ export function extractLinksFromCourseHtml(
   const doc = parser.parseFromString(html, 'text/html');
 
   const sectionUrls = new Set<string>();
+  const renderedSectionNumbers = new Set<number>();
   const folderPages: Array<{ url: string; name: string; sectionNumber: number; sectionTitle: string }> = [];
   const assignPages: Array<{ url: string; name: string; sectionNumber: number; sectionTitle: string }> = [];
   const pageBookPages: Array<{
@@ -201,6 +249,20 @@ export function extractLinksFromCourseHtml(
   const seenKeys = new Set<string>();
 
   const root = doc.querySelector('#region-main, .course-content') ?? doc.body ?? doc;
+
+  // Track which sections already have their activities rendered on this page (avoids redundant section.php crawls)
+  root
+    .querySelectorAll('[data-number], li.section, div.course-section, section.section, [data-for="section"]')
+    .forEach((secEl) => {
+      const attrNum =
+        secEl.getAttribute('data-number') ||
+        secEl.getAttribute('id')?.match(/section-(\d+)/)?.[1];
+      if (attrNum !== undefined && attrNum !== null && /^\d+$/.test(attrNum)) {
+        if (secEl.querySelector('.activity, a[href*="/mod/"], a[href*="pluginfile.php"]')) {
+          renderedSectionNumbers.add(Number(attrNum));
+        }
+      }
+    });
 
   // Discover distinct /course/section.php?id=... and /course/view.php?id=...&section=... links
   root.querySelectorAll('a[href]').forEach((a) => {
@@ -234,7 +296,7 @@ export function extractLinksFromCourseHtml(
       return;
     }
 
-    // Resolve enclosing section metadata
+    // Resolve enclosing section metadata (NEVER read data-sectionid which is Moodle's DB primary key!)
     const secEl = a.closest(
       '[data-sectionname], li.section, div.course-section, section.section, [data-for="section"]'
     );
@@ -242,7 +304,6 @@ export function extractLinksFromCourseHtml(
     let secTitle = defaultSection.title;
     if (secEl) {
       const attrNum =
-        secEl.getAttribute('data-sectionid') ||
         secEl.getAttribute('data-number') ||
         secEl.getAttribute('id')?.match(/section-(\d+)/)?.[1];
       if (attrNum !== undefined && attrNum !== null && /^\d+$/.test(attrNum)) {
@@ -283,7 +344,7 @@ export function extractLinksFromCourseHtml(
         sectionNumber: secNum,
         sectionTitle: secTitle,
       });
-    } else if (absUrl.includes('/mod/assign/view.php')) {
+    } else if (absUrl.includes('/mod/assign/view.php') || absUrl.includes('/mod/coursework/view.php')) {
       assignPages.push({
         url: absUrl,
         name: linkText || 'Assignment',
@@ -339,6 +400,7 @@ export function extractLinksFromCourseHtml(
 
   return {
     sectionUrls: Array.from(sectionUrls),
+    renderedSectionNumbers: Array.from(renderedSectionNumbers),
     folderPages,
     assignPages,
     pageBookPages,
@@ -407,8 +469,14 @@ export function parseAssignPageHtml(
   doc.querySelectorAll('a[href*="pluginfile.php"]').forEach((a) => {
     const rawHref = a.getAttribute('href') ?? '';
     const lower = rawHref.toLowerCase();
-    const isIntro = lower.includes('/mod_assign/introattachment/');
-    const isFeedback = includeFeedback && lower.includes('/assignfeedback_file/feedback_files/');
+    const isIntro =
+      lower.includes('/mod_assign/introattachment/') ||
+      lower.includes('/mod_assign/intro/') ||
+      (lower.includes('/mod_coursework/') && !lower.includes('/feedback'));
+    const isFeedback =
+      includeFeedback &&
+      (lower.includes('/assignfeedback_file/feedback_files/') ||
+        (lower.includes('/mod_coursework/') && lower.includes('/feedback')));
     if (!isIntro && !isFeedback) return;
 
     const absUrl = normalizeMoodleUrl(rawHref);
@@ -474,13 +542,31 @@ export function parsePageOrBookHtml(
   return items;
 }
 
+export function extractBookChapterUrls(html: string, currentUrl: string): string[] {
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(html, 'text/html');
+  const urls = new Set<string>();
+  const normCurrent = normalizeMoodleUrl(currentUrl);
+  doc.querySelectorAll('a[href*="/mod/book/view.php"]').forEach((a) => {
+    const href = a.getAttribute('href') ?? '';
+    if (!href.includes('chapterid=')) return;
+    try {
+      const abs = normalizeMoodleUrl(href);
+      if (abs !== normCurrent) urls.add(abs);
+    } catch {
+      // Ignore malformed link
+    }
+  });
+  return Array.from(urls).slice(0, 30);
+}
+
 /**
  * Full authoritative multi-format UCL Moodle course crawler:
  * 1. Fetches `/course/view.php?id={cid}`
  * 2. Calls `core_courseformat_get_state` for authoritative sections & modules across
  *    Topics, Weekly, UCL Format, Grid, Tiles, and Collapsed Topics
- * 3. Crawls distinct `/course/section.php?id={sid}` / `&section={n}` pages (and Tiles AJAX if needed)
- * 4. Expands `/mod/folder`, `/mod/assign`, `/mod/page`, `/mod/book`
+ * 3. Crawls distinct `/course/section.php?id={sid}` / `&section={n}` pages (skipping already-rendered single-page sections)
+ * 4. Expands `/mod/folder`, `/mod/assign`, `/mod/coursework`, `/mod/page`, `/mod/book` (all chapters)
  * 5. Merges per-page Blackboard Ally JWT & `ally_module_maps`
  */
 export async function parseCourse(options: ParseCourseOptions): Promise<ParsedCourseResult> {
@@ -488,7 +574,7 @@ export async function parseCourse(options: ParseCourseOptions): Promise<ParsedCo
   const fetchImpl = options.fetchImpl ?? fetch;
 
   const courseUrl = `${MOODLE_ORIGIN}/course/view.php?id=${courseId}`;
-  const mainPage = await fetchMoodleHtml(courseUrl, rateLimiter, fetchImpl, signal);
+  const mainPage = await fetchMoodleHtml(courseUrl, rateLimiter, fetchImpl, signal, true);
   if (!mainPage.ok) {
     throw new Error(`Unable to load course ${courseId} main page`);
   }
@@ -506,8 +592,12 @@ export async function parseCourse(options: ParseCourseOptions): Promise<ParsedCo
 
   const registerItems = (list: DiscoveredItem[]) => {
     for (const it of list) {
-      if (!itemsMap.has(it.resourceKey)) {
+      const existing = itemsMap.get(it.resourceKey);
+      if (!existing) {
         itemsMap.set(it.resourceKey, it);
+      } else if (!existing.allyContentHash && it.allyContentHash) {
+        // Enrich AJAX-discovered items with DOM `data-ally-content-id` attributes
+        existing.allyContentHash = it.allyContentHash;
       }
     }
   };
@@ -569,7 +659,8 @@ export async function parseCourse(options: ParseCourseOptions): Promise<ParsedCo
               subfolderSegments: [],
               url: withQueryParam(absUrl, 'redirect', '1'),
               allyContentHash: null,
-              isLocked: Boolean(cm.hascmrestrictions),
+              // Only treat as locked if Moodle explicitly marked `uservisible: false`; `hascmrestrictions: true` still allows eligible students!
+              isLocked: cm.uservisible === false,
             },
           ]);
         } else if (modName === 'folder' || absUrl.includes('/mod/folder/view.php')) {
@@ -579,7 +670,12 @@ export async function parseCourse(options: ParseCourseOptions): Promise<ParsedCo
             sectionNumber: parsedSec.number,
             sectionTitle: parsedSec.title,
           });
-        } else if (modName === 'assign' || absUrl.includes('/mod/assign/view.php')) {
+        } else if (
+          modName === 'assign' ||
+          modName === 'coursework' ||
+          absUrl.includes('/mod/assign/view.php') ||
+          absUrl.includes('/mod/coursework/view.php')
+        ) {
           assignQueue.set(absUrl, {
             url: absUrl,
             name: cm.name.trim(),
@@ -666,46 +762,80 @@ export async function parseCourse(options: ParseCourseOptions): Promise<ParsedCo
     }
   }
 
-  // Step 4: Crawl distinct multi-page section URLs (/course/section.php?id=... & /course/view.php?id=...&section=...)
+  // Step 4: Crawl distinct multi-page section URLs ONLY when not already rendered on the main page
+  const renderedSections = new Set<number>(mainExtracted.renderedSectionNumbers);
   for (const sUrl of sectionUrlsToVisit) {
     const matchedSec = Array.from(sectionsMap.values()).find((s) => s.sectionUrl === sUrl);
-    const secPage = await fetchMoodleHtml(sUrl, rateLimiter, fetchImpl, signal);
-    if (!secPage.ok) continue;
+    if (matchedSec && renderedSections.has(matchedSec.number)) {
+      continue;
+    }
+    try {
+      const secPage = await fetchMoodleHtml(sUrl, rateLimiter, fetchImpl, signal, true);
+      if (!secPage.ok) continue;
 
-    allyContext = mergeAllyContexts(allyContext, extractAllyContextFromHtml(secPage.html, courseId));
-    const secExtracted = extractLinksFromCourseHtml(
-      secPage.html,
-      courseId,
-      matchedSec ? { number: matchedSec.number, title: matchedSec.title } : { number: 0, title: 'General' },
-      includeAssignmentFeedback
-    );
-    registerItems(secExtracted.items);
-    for (const f of secExtracted.folderPages) if (!folderQueue.has(f.url)) folderQueue.set(f.url, f);
-    for (const a of secExtracted.assignPages) if (!assignQueue.has(a.url)) assignQueue.set(a.url, a);
-    for (const p of secExtracted.pageBookPages) if (!pageBookQueue.has(p.url)) pageBookQueue.set(p.url, p);
+      allyContext = mergeAllyContexts(allyContext, extractAllyContextFromHtml(secPage.html, courseId));
+      const secExtracted = extractLinksFromCourseHtml(
+        secPage.html,
+        courseId,
+        matchedSec ? { number: matchedSec.number, title: matchedSec.title } : { number: 0, title: 'General' },
+        includeAssignmentFeedback
+      );
+      registerItems(secExtracted.items);
+      for (const f of secExtracted.folderPages) if (!folderQueue.has(f.url)) folderQueue.set(f.url, f);
+      for (const a of secExtracted.assignPages) if (!assignQueue.has(a.url)) assignQueue.set(a.url, a);
+      for (const p of secExtracted.pageBookPages) if (!pageBookQueue.has(p.url)) pageBookQueue.set(p.url, p);
+    } catch (err) {
+      if (err instanceof SyncAuthError || signal?.aborted) throw err;
+    }
   }
 
   // Step 5: Expand /mod/folder pages (preserving nested subfolders & merging folder Ally maps)
   for (const folder of folderQueue.values()) {
-    const fPage = await fetchMoodleHtml(folder.url, rateLimiter, fetchImpl, signal);
-    if (!fPage.ok) continue;
-    allyContext = mergeAllyContexts(allyContext, extractAllyContextFromHtml(fPage.html, courseId));
-    registerItems(parseFolderPageHtml(fPage.html, courseId, folder));
+    try {
+      const fPage = await fetchMoodleHtml(folder.url, rateLimiter, fetchImpl, signal, false);
+      if (!fPage.ok) continue;
+      allyContext = mergeAllyContexts(allyContext, extractAllyContextFromHtml(fPage.html, courseId));
+      registerItems(parseFolderPageHtml(fPage.html, courseId, folder));
+    } catch (err) {
+      if (err instanceof SyncAuthError || signal?.aborted) throw err;
+    }
   }
 
-  // Step 6: Inspect /mod/assign pages (intro attachments + optional feedback files)
+  // Step 6: Inspect /mod/assign and /mod/coursework pages (intro attachments + optional feedback files)
   for (const assign of assignQueue.values()) {
-    const aPage = await fetchMoodleHtml(assign.url, rateLimiter, fetchImpl, signal);
-    if (!aPage.ok) continue;
-    allyContext = mergeAllyContexts(allyContext, extractAllyContextFromHtml(aPage.html, courseId));
-    registerItems(parseAssignPageHtml(aPage.html, courseId, assign, includeAssignmentFeedback));
+    try {
+      const aPage = await fetchMoodleHtml(assign.url, rateLimiter, fetchImpl, signal, false);
+      if (!aPage.ok) continue;
+      allyContext = mergeAllyContexts(allyContext, extractAllyContextFromHtml(aPage.html, courseId));
+      registerItems(parseAssignPageHtml(aPage.html, courseId, assign, includeAssignmentFeedback));
+    } catch (err) {
+      if (err instanceof SyncAuthError || signal?.aborted) throw err;
+    }
   }
 
-  // Step 7: Inspect /mod/page and /mod/book pages for embedded allowlisted pluginfile attachments
+  // Step 7: Inspect /mod/page and /mod/book (including multi-chapter TOC) for embedded allowlisted pluginfile attachments
   for (const pb of pageBookQueue.values()) {
-    const pPage = await fetchMoodleHtml(pb.url, rateLimiter, fetchImpl, signal);
-    if (!pPage.ok) continue;
-    registerItems(parsePageOrBookHtml(pPage.html, courseId, pb));
+    try {
+      const pPage = await fetchMoodleHtml(pb.url, rateLimiter, fetchImpl, signal, false);
+      if (!pPage.ok) continue;
+      allyContext = mergeAllyContexts(allyContext, extractAllyContextFromHtml(pPage.html, courseId));
+      registerItems(parsePageOrBookHtml(pPage.html, courseId, pb));
+      if (pb.kind === 'book') {
+        const chapterUrls = extractBookChapterUrls(pPage.html, pPage.finalUrl);
+        for (const chUrl of chapterUrls) {
+          try {
+            const chPage = await fetchMoodleHtml(chUrl, rateLimiter, fetchImpl, signal, false);
+            if (!chPage.ok) continue;
+            allyContext = mergeAllyContexts(allyContext, extractAllyContextFromHtml(chPage.html, courseId));
+            registerItems(parsePageOrBookHtml(chPage.html, courseId, pb));
+          } catch (chErr) {
+            if (chErr instanceof SyncAuthError || signal?.aborted) throw chErr;
+          }
+        }
+      }
+    } catch (err) {
+      if (err instanceof SyncAuthError || signal?.aborted) throw err;
+    }
   }
 
   // Ensure every item's section appears in sectionsMap

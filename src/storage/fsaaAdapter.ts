@@ -50,6 +50,30 @@ export class FsaaAdapter implements StorageAdapter {
       }
     }
 
+    // Verify selected folder still exists on disk (catches unplugged external drives or deleted folders)
+    try {
+      const keysIter = (root as unknown as { keys?: () => AsyncIterableIterator<string> }).keys?.();
+      if (keysIter) {
+        await keysIter.next();
+      }
+    } catch (err) {
+      const name = err instanceof Error ? err.name : '';
+      if (name === 'NotFoundError') {
+        return {
+          ready: false,
+          reason: 'NO_FOLDER',
+          detail: 'Selected local folder was moved, deleted, or disconnected. Pick a folder in Settings.',
+        };
+      }
+      if (name === 'NotAllowedError') {
+        return {
+          ready: false,
+          reason: 'PERMISSION_PROMPT',
+          detail: 'Local folder write permission requires 1-click re-authorization in a full tab.',
+        };
+      }
+    }
+
     return { ready: true };
   }
 

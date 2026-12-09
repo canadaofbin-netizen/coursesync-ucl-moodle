@@ -1,7 +1,12 @@
 import { MOODLE_AJAX_URL, MOODLE_COURSES_URL } from '../shared/constants';
 import {
   SyncAuthError,
+  SyncNetworkError,
+  createTimeoutController,
+  disambiguateFetchError,
   isCloudflareChallengeResponse,
+  isLoginUrl,
+  isMoodleLoginHtml,
   preflightMoodleSession,
 } from './sessionDetector';
 
@@ -67,6 +72,12 @@ export class MoodleAjaxClient {
         preflight.detail ?? 'Verification challenge detected'
       );
     }
+    if (preflight.status === 'OFFLINE_OR_NETWORK_ERROR') {
+      throw new SyncNetworkError(
+        preflight.detail ?? 'Failed to reach UCL Moodle for sesskey',
+        preflight.httpStatus
+      );
+    }
     if (preflight.status !== 'OK' || !preflight.html) {
       throw new Error(preflight.detail ?? 'Failed to fetch Moodle page for sesskey');
     }
@@ -96,18 +107,39 @@ export class MoodleAjaxClient {
     const sesskey = await this.ensureSesskey(signal);
     const url = `${MOODLE_AJAX_URL}?sesskey=${encodeURIComponent(sesskey)}&info=${encodeURIComponent(methodname)}`;
 
-    const resp = await this.fetchImpl(url, {
-      method: 'POST',
-      credentials: 'include',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-      },
-      body: JSON.stringify([{ index: 0, methodname, args }]),
-      signal,
-    });
+    const timeout = createTimeoutController(signal);
+    let resp: Response;
+    try {
+      resp = await this.fetchImpl(url, {
+        method: 'POST',
+        credentials: 'include',
+        redirect: 'manual',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify([{ index: 0, methodname, args }]),
+        signal: timeout.signal,
+      });
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      const disambig = await disambiguateFetchError(url, this.fetchImpl, signal);
+      if (disambig.status === 'NEEDS_LOGIN') {
+        throw new SyncAuthError('needs_login', disambig.url, disambig.detail ?? 'Session expired');
+      }
+      if (disambig.status === 'NEEDS_VERIFICATION') {
+        throw new SyncAuthError('needs_verification', disambig.url, disambig.detail ?? 'Challenge detected');
+      }
+      throw new SyncNetworkError(err instanceof Error ? err.message : String(err));
+    } finally {
+      timeout.cleanup();
+    }
 
-    if (resp.status === 401) {
+    if (resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400)) {
+      throw new SyncAuthError('needs_login', MOODLE_COURSES_URL, 'Moodle AJAX redirected to login');
+    }
+
+    if (resp.status === 401 || isLoginUrl(resp.url || '')) {
       throw new SyncAuthError('needs_login', MOODLE_COURSES_URL, 'Moodle AJAX returned HTTP 401');
     }
 
@@ -120,6 +152,9 @@ export class MoodleAjaxClient {
           'Cloudflare challenge detected on Moodle AJAX endpoint'
         );
       }
+      if (resp.status === 503) {
+        throw new SyncNetworkError(`Moodle AJAX temporarily unavailable (HTTP 503)`, 503);
+      }
       this.ajaxBlocked = true;
       throw new MoodleAjaxBlockedError(
         resp.status,
@@ -127,15 +162,40 @@ export class MoodleAjaxClient {
       );
     }
 
+    if (resp.status === 429 || resp.status >= 500) {
+      throw new SyncNetworkError(`Moodle AJAX ${methodname} failed with HTTP ${resp.status}`, resp.status);
+    }
+
     if (!resp.ok) {
       throw new Error(`Moodle AJAX ${methodname} failed with HTTP ${resp.status}`);
     }
 
-    const payload = (await resp.json()) as Array<{
+    const rawText = await resp.text();
+    if (isCloudflareChallengeResponse(resp.status, resp.headers, rawText)) {
+      throw new SyncAuthError(
+        'needs_verification',
+        MOODLE_COURSES_URL,
+        'Cloudflare challenge returned from Moodle AJAX'
+      );
+    }
+    if (isMoodleLoginHtml(rawText)) {
+      throw new SyncAuthError('needs_login', MOODLE_COURSES_URL, 'Moodle AJAX returned login HTML');
+    }
+
+    let payload: Array<{
       error?: boolean;
       data?: T;
       exception?: MoodleAjaxErrorInfo;
     }>;
+    try {
+      payload = JSON.parse(rawText) as Array<{
+        error?: boolean;
+        data?: T;
+        exception?: MoodleAjaxErrorInfo;
+      }>;
+    } catch {
+      throw new Error(`Invalid JSON from Moodle AJAX ${methodname}`);
+    }
 
     if (!Array.isArray(payload) || payload.length === 0) {
       throw new Error(`Unexpected Moodle AJAX response shape for ${methodname}`);

@@ -23,7 +23,9 @@ export type SyncStatusCode =
   | 'needs_verification'
   | 'needs_folder_permission'
   | 'needs_folder_selection'
+  | 'needs_google_auth'
   | 'drive_quota_full'
+  | 'partial_error'
   | 'error'
   | 'up_to_date';
 
@@ -32,6 +34,7 @@ export interface CoursePreference {
   enabled: boolean;
   categoryOverride?: CourseCategoryType;
   customFolderName?: string;
+  assignedFolderName?: string;
 }
 
 export interface DiscoveredCourse {
@@ -57,6 +60,7 @@ export interface SyncConfig {
   googleDriveFolderId: string | null;
   googleDriveFolderName: string | null;
   googleDriveSharedDriveId: string | null;
+  googleConnected?: boolean;
   googleConnectedEmail: string | null;
   googleConnectedName: string | null;
   googleWebClientId: string;
@@ -66,6 +70,7 @@ export interface SyncConfig {
 
   scheduleEnabled: boolean;
   dailyTime: string; // HH:MM (24-hour local time), default "08:00"
+  scheduleJitterMinutes?: number;
   catchUpOnWakeOrStartup: boolean;
   notificationsEnabled: boolean;
   revisionCheckWindow: RevisionCheckWindow;
@@ -214,6 +219,7 @@ export interface PendingDownloadRecord {
 export type SwRpcRequest =
   | { type: 'RPC_GET_CONFIG' }
   | { type: 'RPC_SAVE_COURSES'; courses: DiscoveredCourse[] }
+  | { type: 'RPC_SAVE_COURSE_PREFERENCES'; coursePreferences: Record<number, CoursePreference> }
   | { type: 'RPC_UPDATE_PROGRESS'; progress: Partial<SyncProgressState> }
   | { type: 'RPC_SET_DOWNLOADS_UI'; enabled: boolean }
   | {
@@ -230,6 +236,8 @@ export type SwRpcRequest =
   | { type: 'RPC_NOTIFY_AUTH_REQUIRED'; reason: 'needs_login' | 'needs_verification'; url: string }
   | { type: 'RPC_NOTIFY_FSAA_PERMISSION_REQUIRED' }
   | { type: 'RPC_NOTIFY_DRIVE_QUOTA_FULL' }
+  | { type: 'RPC_NOTIFY_DRIVE_AUTH_EXPIRED' }
+  | { type: 'RPC_DISCOVERY_FINISHED'; progress: Partial<SyncProgressState> }
   | { type: 'RPC_SYNC_FINISHED'; result: SyncProgressState; hadNetworkError: boolean };
 
 export type OffscreenCommand =

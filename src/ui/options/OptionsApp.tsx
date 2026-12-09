@@ -91,6 +91,13 @@ export const OptionsApp: React.FC = () => {
 
   useEffect(() => {
     void refreshState();
+    const onStorageChange = () => {
+      void refreshState();
+    };
+    chrome.storage?.onChanged?.addListener(onStorageChange);
+    return () => {
+      chrome.storage?.onChanged?.removeListener(onStorageChange);
+    };
   }, [refreshState]);
 
   const updateConfig = async (patch: Partial<SyncConfig>) => {
@@ -409,14 +416,18 @@ export const OptionsApp: React.FC = () => {
                     ? 'badge-success'
                     : fsaaPerm === 'prompt'
                       ? 'badge-warn'
-                      : 'badge-idle'
+                      : fsaaPerm === 'denied'
+                        ? 'badge-danger'
+                        : 'badge-idle'
                 }`}
               >
                 {fsaaPerm === 'granted'
                   ? 'Write Access Granted'
                   : fsaaPerm === 'prompt'
                     ? 'Needs 1-Click Re-grant'
-                    : 'Not Selected'}
+                    : fsaaPerm === 'denied'
+                      ? 'Access Denied — Pick Again'
+                      : 'Not Selected'}
               </span>
             </div>
             <p className="muted" style={{ margin: '6px 0 10px' }}>
@@ -428,7 +439,7 @@ export const OptionsApp: React.FC = () => {
                 <FolderOpen size={14} />{' '}
                 {config.fsaaFolderName ? `Change Folder (${config.fsaaFolderName})` : 'Choose Local Folder'}
               </button>
-              {fsaaPerm === 'prompt' && (
+              {(fsaaPerm === 'prompt' || fsaaPerm === 'denied') && (
                 <button className="btn btn-warn btn-sm" onClick={() => void handleRegrantAndResume()}>
                   <FolderKey size={14} /> Re-authorize Now
                 </button>
@@ -447,14 +458,16 @@ export const OptionsApp: React.FC = () => {
               </div>
               <span
                 className={`badge ${
-                  config.googleConnectedEmail
+                  config.googleConnected || config.googleConnectedEmail
                     ? 'badge-success'
                     : 'badge-idle'
                 }`}
               >
                 {config.googleConnectedEmail
                   ? `Connected: ${config.googleConnectedEmail}`
-                  : 'Not Connected'}
+                  : config.googleConnected
+                    ? 'Connected'
+                    : 'Not Connected'}
               </span>
             </div>
             <p className="muted" style={{ margin: '6px 0 10px' }}>
@@ -465,7 +478,7 @@ export const OptionsApp: React.FC = () => {
             </p>
             <div className="col" style={{ gap: 8 }} onClick={(e) => e.stopPropagation()}>
               <div className="row" style={{ flexWrap: 'wrap' }}>
-                {!config.googleConnectedEmail ? (
+                {!(config.googleConnected || config.googleConnectedEmail) ? (
                   <button
                     className="btn btn-primary btn-sm"
                     onClick={() =>
@@ -646,9 +659,9 @@ export const OptionsApp: React.FC = () => {
                 })
               }
             >
-              <option value="30d">Rolling 30 days (Recommended — detects updated slides cleanly)</option>
+              <option value="manual_only">Append-Only (Default — never overwrite already-synced files)</option>
+              <option value="30d">Rolling 30 days (re-check &amp; overwrite if lecturer edits slides)</option>
               <option value="all_active">All active-course files every sync</option>
-              <option value="manual_only">Only on manual Force Verify</option>
             </select>
           </div>
         </div>

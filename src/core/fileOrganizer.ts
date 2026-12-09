@@ -26,6 +26,7 @@ export interface OrganizedFilePlan {
 const READING_KEYWORDS_RE = /\b(reading|readings|literature|papers|articles|bibliography|essential reading)\b/i;
 const HOMEWORK_KEYWORDS_RE = /\b(homework|hmwk|problem[\s_-]?set|assignment[\s_-]?sheet)\b/i;
 const SOLUTION_KEYWORDS_RE = /\b(solution|solutions|model[\s_-]?answer|answers?|feedback|key)\b/i;
+const SOLUTION_EXCLUDE_TEMPLATE_RE = /\b(solution|solutions|model[\s_-]?answer|feedback|marking[\s_-]?key)\b/i;
 const BLANK_TEMPLATE_RE = /\b(blank|template|starter|worksheet)\b/i;
 
 export function isLargeMediaSkipped(
@@ -169,6 +170,7 @@ export function organizeItemPath(options: {
   allyAlwaysKeepCopy: boolean;
   maxRelativePathLength: number;
   maxSegmentLength: number;
+  effectiveCategory?: CourseCategoryType;
 }): OrganizedFilePlan {
   const {
     course,
@@ -180,11 +182,13 @@ export function organizeItemPath(options: {
     allyAlwaysKeepCopy,
     maxRelativePathLength,
     maxSegmentLength,
+    effectiveCategory,
   } = options;
 
   const sectionDir = buildSectionFolderName(item.sectionNumber, item.sectionTitle, preset);
-  const combinedContext = `${item.sectionTitle} ${item.folderName ?? ''} ${item.activityName} ${resolvedFilename}`;
-  const isHomework = HOMEWORK_KEYWORDS_RE.test(combinedContext) && !SOLUTION_KEYWORDS_RE.test(combinedContext);
+  // Check item/folder/filename (not generic sectionTitle like "Week 4: Lectures & Homework")
+  const itemContext = `${item.folderName ?? ''} ${item.activityName} ${resolvedFilename}`;
+  const isHomework = HOMEWORK_KEYWORDS_RE.test(itemContext) && !SOLUTION_KEYWORDS_RE.test(itemContext);
   const isReadingFolder =
     item.kind === 'folder_file' &&
     READING_KEYWORDS_RE.test(`${item.folderName ?? ''} ${item.activityName}`);
@@ -192,7 +196,7 @@ export function organizeItemPath(options: {
   const dirParts: string[] = [courseRootFolder];
 
   if (preset === 'ucl_strict') {
-    const effectiveCat = course.categoryType;
+    const effectiveCat = effectiveCategory ?? course.categoryType;
     if (effectiveCat === 'credit') {
       dirParts.push('02_Lectures');
     }
@@ -250,7 +254,7 @@ export function organizeItemPath(options: {
   const isHomeworkBlankTemplate =
     (isHomework || item.kind === 'assign_intro') &&
     BLANK_TEMPLATE_RE.test(`${item.activityName} ${resolvedFilename}`) &&
-    !SOLUTION_KEYWORDS_RE.test(`${item.activityName} ${resolvedFilename}`);
+    !SOLUTION_EXCLUDE_TEMPLATE_RE.test(`${item.activityName} ${resolvedFilename}`);
 
   let candidateCopyRelativePath: string | null = null;
   const cleanCand = candidateNumber.trim().replace(/[^A-Za-z0-9_-]/g, '');

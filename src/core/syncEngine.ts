@@ -1,5 +1,6 @@
 import {
   ALLY_MAX_RETRY_SYNCS,
+  COURSE_CATALOG_TTL_MS,
   INITIAL_PROGRESS,
 } from '../shared/constants';
 import {
@@ -14,6 +15,8 @@ import {
   recordCandidateCopy,
 } from '../shared/db';
 import type {
+  CourseCategoryType,
+  CoursePreference,
   DiscoveredCourse,
   DiscoveredItem,
   SyncConfig,
@@ -22,15 +25,20 @@ import type {
 } from '../shared/types';
 import type { StorageAdapter, StreamSource } from '../storage/adapter';
 import {
+  DriveAuthExpiredError,
+  DriveQuotaExceededError,
+} from '../storage/googleDriveAdapter';
+import {
   hasMatchingNativePdf,
   isAllyConvertibleExtension,
+  mergeAllyContexts,
   refreshAllyCourseContext,
   requestAllyTaggedPdfUrl,
   resolveAllyContentHash,
 } from './allyClient';
 import { discoverEnrolledCourses } from './courseDiscovery';
 import { parseCourse } from './courseParser';
-import { splitFilenameExt } from './filenameResolver';
+import { clampRelativePath, splitFilenameExt } from './filenameResolver';
 import {
   buildCourseRootFolder,
   disambiguateCollisionPath,
@@ -43,7 +51,11 @@ import {
 } from './indexGenerator';
 import { MoodleAjaxClient, extractSesskey } from './moodleAjax';
 import { RateLimiter } from './rateLimiter';
-import { SyncAuthError, preflightMoodleSession } from './sessionDetector';
+import {
+  SyncAuthError,
+  SyncNetworkError,
+  preflightMoodleSession,
+} from './sessionDetector';
 import {
   detectInPlaceRevision,
   openValidatedDownloadStream,
@@ -57,6 +69,7 @@ export interface SyncEngineDeps {
   rateLimiter?: RateLimiter;
   onProgress?: (progress: SyncProgressState) => void;
   onCoursesDiscovered?: (courses: DiscoveredCourse[]) => Promise<void>;
+  onCoursePreferencesUpdated?: (prefs: Record<number, CoursePreference>) => Promise<void>;
 }
 
 export interface RunSyncOptions {
@@ -80,22 +93,68 @@ function shouldProbeCachedEntry(
   return Date.now() - entry.syncedAt <= thirtyDaysMs;
 }
 
+function isFatalBatchError(err: unknown, signal?: AbortSignal): boolean {
+  return (
+    err instanceof SyncAuthError ||
+    err instanceof DriveQuotaExceededError ||
+    err instanceof DriveAuthExpiredError ||
+    Boolean(signal?.aborted) ||
+    (err instanceof DOMException && err.name === 'AbortError')
+  );
+}
+
+function directoryOfPath(relPath: string): string {
+  const idx = relPath.lastIndexOf('/');
+  return idx > 0 ? relPath.slice(0, idx) : '';
+}
+
+function deriveAllyPdfPathFromOriginal(
+  originalRelativePath: string,
+  allyAlwaysKeepCopy: boolean,
+  maxRelativePathLength: number,
+  maxSegmentLength: number
+): string | null {
+  const dir = directoryOfPath(originalRelativePath);
+  const base = dir ? originalRelativePath.slice(dir.length + 1) : originalRelativePath;
+  const { stem, ext } = splitFilenameExt(base);
+  if (!isAllyConvertibleExtension(ext)) return null;
+  const pdfName = allyAlwaysKeepCopy ? `${stem}_Ally.pdf` : `${stem}.pdf`;
+  return clampRelativePath(dir ? `${dir}/${pdfName}` : pdfName, maxRelativePathLength, maxSegmentLength);
+}
+
 /**
- * Buffers a small StreamSource (used strictly for tiny Homework blank templates when
+ * Buffers a small StreamSource (used strictly for tiny <= 5 MiB Homework blank templates when
  * creating an immutable Candidate Number clone in the same pass without double-fetching).
+ * Enforces a hard byte cap & AbortSignal to guarantee zero OOM risk on chunked responses.
  */
-async function bufferSmallStreamSource(source: StreamSource): Promise<Uint8Array> {
+async function bufferSmallStreamSource(
+  source: StreamSource,
+  maxBytes = 5 * 1024 * 1024,
+  signal?: AbortSignal
+): Promise<Uint8Array> {
   const chunks: Uint8Array[] = [source.headerChunk];
   let total = source.headerChunk.byteLength;
+  if (total > maxBytes) {
+    await source.restStream?.cancel().catch(() => {});
+    throw new Error(`Template exceeded ${maxBytes} B Candidate Copy buffer cap`);
+  }
   if (source.restStream) {
     const reader = source.restStream.getReader();
     try {
       while (true) {
+        if (signal?.aborted) {
+          await reader.cancel().catch(() => {});
+          throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+        }
         const { done, value } = await reader.read();
         if (done) break;
         if (value && value.byteLength > 0) {
-          chunks.push(value);
           total += value.byteLength;
+          if (total > maxBytes) {
+            await reader.cancel().catch(() => {});
+            throw new Error(`Template exceeded ${maxBytes} B Candidate Copy buffer cap`);
+          }
+          chunks.push(value);
         }
       }
     } finally {
@@ -114,6 +173,7 @@ async function bufferSmallStreamSource(source: StreamSource): Promise<Uint8Array
 export class SyncEngine {
   private readonly fetchImpl: typeof fetch;
   private readonly rateLimiter: RateLimiter;
+  public lastRunHadNetworkError = false;
 
   constructor(private readonly deps: SyncEngineDeps) {
     this.fetchImpl = deps.fetchImpl ?? fetch;
@@ -132,6 +192,9 @@ export class SyncEngine {
         preflight.detail ?? 'Cloudflare challenge detected'
       );
     }
+    if (preflight.status === 'OFFLINE_OR_NETWORK_ERROR') {
+      throw new SyncNetworkError(preflight.detail ?? 'Failed to reach UCL Moodle', preflight.httpStatus);
+    }
     if (preflight.status !== 'OK' || !preflight.html) {
       throw new Error(preflight.detail ?? 'Failed to reach UCL Moodle');
     }
@@ -148,6 +211,7 @@ export class SyncEngine {
   async run(options: RunSyncOptions): Promise<SyncProgressState> {
     const { config, adapter } = this.deps;
     const { mode, signal, forceVerify = false, forceRebuildIndex = false } = options;
+    this.lastRunHadNetworkError = false;
 
     const progress: SyncProgressState = {
       ...INITIAL_PROGRESS,
@@ -171,7 +235,9 @@ export class SyncEngine {
             ? 'needs_folder_permission'
             : readyCheck.reason === 'NO_FOLDER'
               ? 'needs_folder_selection'
-              : 'error';
+              : readyCheck.reason === 'NO_AUTH'
+                ? 'needs_google_auth'
+                : 'error';
         progress.errorMessage = readyCheck.detail ?? 'Destination not ready';
         emit();
         return progress;
@@ -192,6 +258,13 @@ export class SyncEngine {
         preflight.detail ?? 'Verification challenge detected'
       );
     }
+    if (preflight.status === 'OFFLINE_OR_NETWORK_ERROR') {
+      this.lastRunHadNetworkError = true;
+      throw new SyncNetworkError(
+        preflight.detail ?? 'Network error connecting to UCL Moodle',
+        preflight.httpStatus
+      );
+    }
     if (preflight.status !== 'OK' || !preflight.html) {
       throw new Error(preflight.detail ?? 'Network error connecting to UCL Moodle');
     }
@@ -201,25 +274,111 @@ export class SyncEngine {
       initialSesskey: extractSesskey(preflight.html),
     });
 
-    // 3. Discover enrolled courses if needed or refresh catalog
+    // 3. Discover enrolled courses if empty, forced, or stale (>24h, picks up new-term modules)
     progress.currentStep = 'Discovering enrolled courses...';
     emit();
     let catalog = config.discoveredCourses;
-    if (catalog.length === 0 || forceVerify) {
-      catalog = await discoverEnrolledCourses(ajax, preflight.html, signal);
-      await this.deps.onCoursesDiscovered?.(catalog);
+    const isCatalogStale =
+      config.lastCourseDiscoveryAt !== null &&
+      Date.now() - config.lastCourseDiscoveryAt > COURSE_CATALOG_TTL_MS;
+    if (catalog.length === 0 || forceVerify || isCatalogStale) {
+      try {
+        catalog = await discoverEnrolledCourses(ajax, preflight.html, signal);
+        await this.deps.onCoursesDiscovered?.(catalog);
+      } catch (err) {
+        if (isFatalBatchError(err, signal) || catalog.length === 0) throw err;
+        // If periodic refresh failed transiently, continue cleanly with cached catalog
+        if (err instanceof SyncNetworkError) this.lastRunHadNetworkError = true;
+      }
     }
 
-    // Select target courses (active in-progress enabled by default unless user toggled)
-    const enabledCourses = catalog.filter((c) => {
-      if (options.courseIds && options.courseIds.length > 0) {
-        return options.courseIds.includes(c.id);
-      }
+    // Compute stable root folders across ALL enabled courses FIRST so single-course sync or toggles
+    // never shift ucl_strict `01_`/`02_` numbering or drop other courses from Master INDEX.md
+    const allEnabledCourses = catalog.filter((c) => {
       const pref = config.coursePreferences[c.id];
       return pref ? pref.enabled : c.isInProgress;
     });
 
-    if (enabledCourses.length === 0) {
+    const updatedPrefs: Record<number, CoursePreference> = { ...config.coursePreferences };
+    let prefsChanged = false;
+    let creditIdx = 0;
+    let supportIdx = 0;
+
+    const allActiveCoursePlans: Array<{
+      course: DiscoveredCourse;
+      rootFolder: string;
+      effectiveCategory: CourseCategoryType;
+    }> = allEnabledCourses.map((course) => {
+      const pref = updatedPrefs[course.id];
+      const effectiveCat: CourseCategoryType = pref?.categoryOverride ?? course.categoryType;
+      const idx = effectiveCat === 'support' ? ++supportIdx : ++creditIdx;
+
+      let rootFolder: string;
+      if (pref?.customFolderName && pref.customFolderName.trim()) {
+        rootFolder = buildCourseRootFolder(
+          course,
+          config.namingPreset,
+          effectiveCat === 'credit' ? idx : 0,
+          effectiveCat === 'support' ? idx : 0,
+          effectiveCat,
+          pref.customFolderName
+        );
+      } else if (config.namingPreset === 'ucl_strict' && pref?.assignedFolderName) {
+        rootFolder = pref.assignedFolderName;
+      } else {
+        rootFolder = buildCourseRootFolder(
+          course,
+          config.namingPreset,
+          effectiveCat === 'credit' ? idx : 0,
+          effectiveCat === 'support' ? idx : 0,
+          effectiveCat,
+          undefined
+        );
+        if (config.namingPreset === 'ucl_strict') {
+          updatedPrefs[course.id] = {
+            ...(pref ?? {}),
+            courseId: course.id,
+            enabled: pref ? pref.enabled : course.isInProgress,
+            assignedFolderName: rootFolder,
+          };
+          prefsChanged = true;
+        }
+      }
+      return { course, rootFolder, effectiveCategory: effectiveCat };
+    });
+
+    // Include explicitly requested courses (even if currently toggled off) when `options.courseIds` is provided
+    const targetCoursePlans =
+      options.courseIds && options.courseIds.length > 0
+        ? options.courseIds
+            .map((cid) => {
+              const existingPlan = allActiveCoursePlans.find((p) => p.course.id === cid);
+              if (existingPlan) return existingPlan;
+              const found = catalog.find((c) => c.id === cid);
+              if (!found) return null;
+              const pref = updatedPrefs[found.id];
+              const effectiveCat: CourseCategoryType = pref?.categoryOverride ?? found.categoryType;
+              const idx = effectiveCat === 'support' ? ++supportIdx : ++creditIdx;
+              const rootFolder =
+                pref?.customFolderName?.trim() ||
+                (config.namingPreset === 'ucl_strict' && pref?.assignedFolderName) ||
+                buildCourseRootFolder(
+                  found,
+                  config.namingPreset,
+                  effectiveCat === 'credit' ? idx : 0,
+                  effectiveCat === 'support' ? idx : 0,
+                  effectiveCat
+                );
+              return { course: found, rootFolder, effectiveCategory: effectiveCat };
+            })
+            .filter((p): p is NonNullable<typeof p> => p !== null)
+        : allActiveCoursePlans;
+
+    if (prefsChanged && mode === 'sync') {
+      await this.deps.onCoursePreferencesUpdated?.(updatedPrefs);
+    }
+
+    if (targetCoursePlans.length === 0) {
       progress.status = 'up_to_date';
       progress.finishedAt = Date.now();
       progress.lastSuccessAt = progress.finishedAt;
@@ -228,48 +387,64 @@ export class SyncEngine {
       return progress;
     }
 
-    // Assign stable course root folders
-    let creditIdx = 0;
-    let supportIdx = 0;
-    const coursePlans = enabledCourses.map((course) => {
-      const pref = config.coursePreferences[course.id];
-      const effectiveCat = pref?.categoryOverride ?? course.categoryType;
-      const idx = effectiveCat === 'support' ? ++supportIdx : ++creditIdx;
-      const rootFolder = buildCourseRootFolder(
-        course,
-        config.namingPreset,
-        effectiveCat === 'credit' ? idx : 0,
-        effectiveCat === 'support' ? idx : 0,
-        pref?.categoryOverride,
-        pref?.customFolderName
-      );
-      return { course, rootFolder };
-    });
-
     if (mode === 'sync') {
       await adapter.beginBatch?.();
     }
 
     try {
-      for (const { course, rootFolder } of coursePlans) {
+      for (const { course, rootFolder, effectiveCategory } of targetCoursePlans) {
         if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
 
         progress.currentCourse = `${course.primaryCode} — ${course.cleanTitle}`;
         progress.currentStep = `Scanning ${course.primaryCode}...`;
         emit();
 
-        const parsed = await parseCourse({
-          courseId: course.id,
-          includeAssignmentFeedback: config.includeAssignmentFeedback,
-          ajax,
-          rateLimiter: this.rateLimiter,
-          fetchImpl: this.fetchImpl,
-          signal,
-        });
+        let parsed;
+        try {
+          parsed = await parseCourse({
+            courseId: course.id,
+            includeAssignmentFeedback: config.includeAssignmentFeedback,
+            ajax,
+            rateLimiter: this.rateLimiter,
+            fetchImpl: this.fetchImpl,
+            signal,
+          });
+        } catch (err) {
+          if (isFatalBatchError(err, signal)) throw err;
+          if (err instanceof SyncNetworkError) this.lastRunHadNetworkError = true;
+          progress.errorCount++;
+          await appendSyncLog({
+            timestamp: Date.now(),
+            level: 'error',
+            courseCode: course.primaryCode,
+            message: `Failed scanning course ${course.primaryCode}`,
+            detail: err instanceof Error ? err.message : String(err),
+          });
+          emit();
+          continue;
+        }
 
         let allyCtx = parsed.allyContext;
         progress.totalItems += parsed.items.length;
         emit();
+
+        // Preload ALL already-synced paths in this course so newly added same-named items NEVER overwrite cached files
+        const courseUsedPaths = new Map<string, { sha256: string | null; key: string }>();
+        const existingCourseEntries = await getJournalByCourse(course.id);
+        for (const entry of existingCourseEntries) {
+          if (entry.relativePath) {
+            courseUsedPaths.set(entry.relativePath.toLowerCase(), {
+              sha256: entry.sha256,
+              key: entry.resourceKey,
+            });
+          }
+          if (entry.allyRelativePath) {
+            courseUsedPaths.set(entry.allyRelativePath.toLowerCase(), {
+              sha256: entry.allySha256,
+              key: `${entry.resourceKey}:ally`,
+            });
+          }
+        }
 
         // Group items by sectionNumber for strict 2-Phase Per-Section Pipeline
         const bySection = new Map<number, DiscoveredItem[]>();
@@ -283,8 +458,14 @@ export class SyncEngine {
 
         for (const secNum of sortedSectionNums) {
           const sectionItems = bySection.get(secNum) ?? [];
-          const sectionNativePdfFilenames: string[] = [];
-          const sectionUsedPaths = new Map<string, { sha256: string | null; key: string }>();
+          // Track native PDFs scoped strictly by directoryPath so subfolder PDFs don't suppress root slides
+          const nativePdfsByDir = new Map<string, string[]>();
+          const recordNativePdf = (relPath: string, filename: string) => {
+            const dir = directoryOfPath(relPath).toLowerCase();
+            const list = nativePdfsByDir.get(dir) ?? [];
+            list.push(filename);
+            nativePdfsByDir.set(dir, list);
+          };
           const allyCandidates: Array<{
             item: DiscoveredItem;
             entry: SyncJournalEntry;
@@ -320,75 +501,91 @@ export class SyncEngine {
             let probedFilename: string | null = existing?.finalFilename ?? null;
             let probedContentLength: number | null = existing?.httpContentLength ?? null;
 
-            // Check in-place revision via zero-body aborted-GET probe for cached entries
+            // Check in-place revision ONLY when explicitly configured (default is pure Append-Only `manual_only`)
             if (existing && existing.originalSynced) {
               const checkWindow = shouldProbeCachedEntry(existing, config.revisionCheckWindow, forceVerify);
               if (checkWindow) {
-                const probe = await this.rateLimiter.schedule(
-                  () => probeResourceMetadata(item.url, this.fetchImpl, signal, existing.finalFilename),
-                  signal
-                );
-                if (probe.status === 'external_redirect') {
-                  progress.skippedCount++;
-                  progress.completedItems++;
-                  continue;
-                }
-                if (probe.status === 'ok') {
-                  probedFilename = probe.resolvedFilename ?? probedFilename;
-                  probedContentLength = probe.httpContentLength;
-                  if (detectInPlaceRevision(existing, probe)) {
-                    needsDownload = true;
-                    isRevision = true;
-                  } else {
-                    // Refresh lastCheckedAt silently
-                    await putJournalEntry({ ...existing, lastCheckedAt: Date.now() });
+                try {
+                  const probe = await this.rateLimiter.schedule(
+                    () => probeResourceMetadata(item.url, this.fetchImpl, signal, existing.finalFilename),
+                    signal
+                  );
+                  if (probe.status === 'external_redirect') {
+                    progress.skippedCount++;
+                    progress.completedItems++;
+                    continue;
                   }
+                  if (probe.status === 'ok') {
+                    probedFilename = probe.resolvedFilename ?? probedFilename;
+                    probedContentLength = probe.httpContentLength;
+                    if (detectInPlaceRevision(existing, probe)) {
+                      needsDownload = true;
+                      isRevision = true;
+                    } else {
+                      await putJournalEntry({ ...existing, lastCheckedAt: Date.now() });
+                    }
+                  }
+                } catch (err) {
+                  if (isFatalBatchError(err, signal)) throw err;
+                  if (err instanceof SyncNetworkError) this.lastRunHadNetworkError = true;
+                  progress.errorCount++;
+                  await appendSyncLog({
+                    timestamp: Date.now(),
+                    level: 'warn',
+                    courseCode: course.primaryCode,
+                    message: `Skipped revision check for ${existing.finalFilename}`,
+                    detail: err instanceof Error ? err.message : String(err),
+                  });
                 }
               }
 
-              // Also check destination existence when forceVerify is requested (skip for legacy_import)
+              // Check destination existence only when Force Verify is explicitly requested (skip for legacy_import)
               if (!needsDownload && forceVerify && existing.source !== 'legacy_import' && existing.relativePath) {
-                const existsAtDest = await adapter.fileExists(existing.relativePath, existing.remoteId);
-                if (!existsAtDest) needsDownload = true;
+                try {
+                  const existsAtDest = await adapter.fileExists(existing.relativePath, existing.remoteId);
+                  if (!existsAtDest) needsDownload = true;
+                } catch (err) {
+                  if (isFatalBatchError(err, signal)) throw err;
+                  if (err instanceof SyncNetworkError) this.lastRunHadNetworkError = true;
+                }
               }
             }
 
             if (!needsDownload && existing) {
               const { ext } = splitFilenameExt(existing.finalFilename);
               if (ext.toLowerCase() === '.pdf') {
-                sectionNativePdfFilenames.push(existing.finalFilename);
+                recordNativePdf(existing.relativePath, existing.finalFilename);
               }
               if (existing.relativePath) {
-                sectionUsedPaths.set(existing.relativePath.toLowerCase(), {
+                courseUsedPaths.set(existing.relativePath.toLowerCase(), {
                   sha256: existing.sha256,
                   key: existing.resourceKey,
                 });
               }
 
-              // Queue Ally retry if original exists & Ally PDF is still pending_retry
+              // Queue Ally retry OR backfill if user enabled Ally / allyAlwaysKeepCopy after initial download
+              const eligibleForAllyRetryOrBackfill =
+                existing.allyPdfStatus === 'pending_retry' ||
+                existing.allyPdfStatus === 'not_applicable' ||
+                (config.allyAlwaysKeepCopy && existing.allyPdfStatus === 'skipped_native_pdf');
               if (
                 config.allyEnabled &&
                 isAllyConvertibleExtension(ext) &&
-                existing.allyPdfStatus === 'pending_retry' &&
+                eligibleForAllyRetryOrBackfill &&
                 existing.allyRetryCount < ALLY_MAX_RETRY_SYNCS &&
                 existing.relativePath
               ) {
-                const org = organizeItemPath({
-                  course,
-                  courseRootFolder: rootFolder,
-                  item,
-                  resolvedFilename: existing.finalFilename,
-                  preset: config.namingPreset,
-                  candidateNumber: config.candidateNumber,
-                  allyAlwaysKeepCopy: config.allyAlwaysKeepCopy,
-                  maxRelativePathLength: adapter.maxRelativePathLength,
-                  maxSegmentLength: adapter.maxSegmentLength,
-                });
-                if (org.allyPdfRelativePath) {
+                const allyPath = deriveAllyPdfPathFromOriginal(
+                  existing.relativePath,
+                  config.allyAlwaysKeepCopy,
+                  adapter.maxRelativePathLength,
+                  adapter.maxSegmentLength
+                );
+                if (allyPath) {
                   allyCandidates.push({
                     item,
                     entry: existing,
-                    allyPdfRelativePath: org.allyPdfRelativePath,
+                    allyPdfRelativePath: allyPath,
                   });
                 }
               }
@@ -411,47 +608,55 @@ export class SyncEngine {
 
             // Scan Preview mode: probe metadata without downloading body
             if (mode === 'scan') {
-              const probe = await this.rateLimiter.schedule(
-                () => probeResourceMetadata(item.url, this.fetchImpl, signal, item.activityName),
-                signal
-              );
-              progress.completedItems++;
-              if (probe.status !== 'ok' || !probe.resolvedFilename) {
-                progress.skippedCount++;
-                emit();
-                continue;
+              try {
+                const probe = await this.rateLimiter.schedule(
+                  () => probeResourceMetadata(item.url, this.fetchImpl, signal, item.activityName),
+                  signal
+                );
+                progress.completedItems++;
+                if (probe.status !== 'ok' || !probe.resolvedFilename) {
+                  progress.skippedCount++;
+                  emit();
+                  continue;
+                }
+                const skipMedia = isLargeMediaSkipped(
+                  probe.resolvedFilename,
+                  probe.httpContentLength,
+                  config.skipLargeMedia,
+                  config.maxMediaSizeBytes
+                );
+                const org = organizeItemPath({
+                  course,
+                  courseRootFolder: rootFolder,
+                  item,
+                  resolvedFilename: probe.resolvedFilename,
+                  preset: config.namingPreset,
+                  candidateNumber: config.candidateNumber,
+                  allyAlwaysKeepCopy: config.allyAlwaysKeepCopy,
+                  maxRelativePathLength: adapter.maxRelativePathLength,
+                  maxSegmentLength: adapter.maxSegmentLength,
+                  effectiveCategory,
+                });
+                const { ext } = splitFilenameExt(probe.resolvedFilename);
+                if (ext.toLowerCase() === '.pdf') {
+                  recordNativePdf(org.relativePath, probe.resolvedFilename);
+                }
+                progress.scanPreview?.push({
+                  courseCode: course.primaryCode,
+                  courseTitle: course.cleanTitle,
+                  sectionTitle: item.sectionTitle,
+                  filename: probe.resolvedFilename,
+                  relativePath: org.relativePath,
+                  kind: item.kind,
+                  status: skipMedia ? 'skipped_media' : isRevision ? 'modified' : 'new',
+                  willGenerateAllyPdf: !skipMedia && config.allyEnabled && isAllyConvertibleExtension(ext),
+                });
+              } catch (err) {
+                if (isFatalBatchError(err, signal)) throw err;
+                if (err instanceof SyncNetworkError) this.lastRunHadNetworkError = true;
+                progress.errorCount++;
+                progress.completedItems++;
               }
-              const skipMedia = isLargeMediaSkipped(
-                probe.resolvedFilename,
-                probe.httpContentLength,
-                config.skipLargeMedia,
-                config.maxMediaSizeBytes
-              );
-              const org = organizeItemPath({
-                course,
-                courseRootFolder: rootFolder,
-                item,
-                resolvedFilename: probe.resolvedFilename,
-                preset: config.namingPreset,
-                candidateNumber: config.candidateNumber,
-                allyAlwaysKeepCopy: config.allyAlwaysKeepCopy,
-                maxRelativePathLength: adapter.maxRelativePathLength,
-                maxSegmentLength: adapter.maxSegmentLength,
-              });
-              const { ext } = splitFilenameExt(probe.resolvedFilename);
-              if (ext.toLowerCase() === '.pdf') {
-                sectionNativePdfFilenames.push(probe.resolvedFilename);
-              }
-              progress.scanPreview?.push({
-                courseCode: course.primaryCode,
-                courseTitle: course.cleanTitle,
-                sectionTitle: item.sectionTitle,
-                filename: probe.resolvedFilename,
-                relativePath: org.relativePath,
-                kind: item.kind,
-                status: skipMedia ? 'skipped_media' : isRevision ? 'modified' : 'new',
-                willGenerateAllyPdf: !skipMedia && config.allyEnabled && isAllyConvertibleExtension(ext),
-              });
               emit();
               continue;
             }
@@ -536,28 +741,53 @@ export class SyncEngine {
                 allyAlwaysKeepCopy: config.allyAlwaysKeepCopy,
                 maxRelativePathLength: adapter.maxRelativePathLength,
                 maxSegmentLength: adapter.maxSegmentLength,
+                effectiveCategory,
               });
 
               let targetPath = org.relativePath;
-              const collision = sectionUsedPaths.get(targetPath.toLowerCase());
+              let collision = courseUsedPaths.get(targetPath.toLowerCase());
               if (collision && collision.key !== item.resourceKey) {
+                let disambigIdx = 2;
+                let candidateTag = item.rid ? `rid${item.rid}` : `v${disambigIdx}`;
                 targetPath = disambiguateCollisionPath(
-                  targetPath,
-                  item.rid ? `rid${item.rid}` : 'v2',
+                  org.relativePath,
+                  candidateTag,
                   adapter.maxRelativePathLength,
                   adapter.maxSegmentLength
                 );
+                while (
+                  courseUsedPaths.has(targetPath.toLowerCase()) &&
+                  courseUsedPaths.get(targetPath.toLowerCase())?.key !== item.resourceKey &&
+                  disambigIdx < 50
+                ) {
+                  disambigIdx++;
+                  candidateTag = `v${disambigIdx}`;
+                  targetPath = disambiguateCollisionPath(
+                    org.relativePath,
+                    candidateTag,
+                    adapter.maxRelativePathLength,
+                    adapter.maxSegmentLength
+                  );
+                }
               }
 
-              // Only buffer tiny homework blank templates if Candidate Copy doesn't exist yet
+              // Only buffer tiny homework blank templates with known Content-Length <= 5 MiB
               const needCandidateCopy =
                 Boolean(org.candidateCopyRelativePath) &&
                 !(await hasCandidateCopy(org.candidateCopyRelativePath!));
 
               let writeRes;
               let templateBytesForCandidate: Uint8Array | null = null;
-              if (needCandidateCopy && (opened.httpContentLength ?? 0) <= 5 * 1024 * 1024) {
-                templateBytesForCandidate = await bufferSmallStreamSource(opened.source);
+              if (
+                needCandidateCopy &&
+                opened.httpContentLength !== null &&
+                opened.httpContentLength <= 5 * 1024 * 1024
+              ) {
+                templateBytesForCandidate = await bufferSmallStreamSource(
+                  opened.source,
+                  5 * 1024 * 1024,
+                  signal
+                );
                 writeRes = await adapter.writeStream(
                   targetPath,
                   {
@@ -572,14 +802,14 @@ export class SyncEngine {
                 writeRes = await adapter.writeStream(targetPath, opened.source, signal);
               }
 
-              sectionUsedPaths.set(targetPath.toLowerCase(), {
+              courseUsedPaths.set(targetPath.toLowerCase(), {
                 sha256: writeRes.sha256,
                 key: item.resourceKey,
               });
 
               const { ext } = splitFilenameExt(opened.resolvedFilename);
               if (ext.toLowerCase() === '.pdf') {
-                sectionNativePdfFilenames.push(opened.resolvedFilename);
+                recordNativePdf(targetPath, opened.resolvedFilename);
               }
 
               // Create-once Candidate Number anonymous submission copy (NEVER overwrites!)
@@ -645,12 +875,20 @@ export class SyncEngine {
               };
               await putJournalEntry(newEntry);
 
-              if (convertible && config.allyEnabled && org.allyPdfRelativePath) {
-                allyCandidates.push({
-                  item,
-                  entry: newEntry,
-                  allyPdfRelativePath: org.allyPdfRelativePath,
-                });
+              if (convertible && config.allyEnabled) {
+                const allyPath = deriveAllyPdfPathFromOriginal(
+                  targetPath,
+                  config.allyAlwaysKeepCopy,
+                  adapter.maxRelativePathLength,
+                  adapter.maxSegmentLength
+                );
+                if (allyPath) {
+                  allyCandidates.push({
+                    item,
+                    entry: newEntry,
+                    allyPdfRelativePath: allyPath,
+                  });
+                }
               }
 
               if (isRevision) progress.updatedFilesCount++;
@@ -668,7 +906,8 @@ export class SyncEngine {
               progress.completedItems++;
               emit();
             } catch (err) {
-              if (err instanceof SyncAuthError || signal?.aborted) throw err;
+              if (isFatalBatchError(err, signal)) throw err;
+              if (err instanceof SyncNetworkError) this.lastRunHadNetworkError = true;
               progress.errorCount++;
               progress.completedItems++;
               await appendSyncLog({
@@ -682,113 +921,135 @@ export class SyncEngine {
             }
           }
 
-          // --- PHASE B: Blackboard Ally Tagged PDFs (strictly after all section native PDFs are known) ---
+          // --- PHASE B: Blackboard Ally Tagged PDFs (strictly after all directory native PDFs are known) ---
           if (mode === 'sync' && config.allyEnabled && allyCandidates.length > 0) {
             for (const cand of allyCandidates) {
               if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
 
-              if (
-                !config.allyAlwaysKeepCopy &&
-                hasMatchingNativePdf(cand.entry.finalFilename, sectionNativePdfFilenames)
-              ) {
+              try {
+                const dirKey = directoryOfPath(cand.entry.relativePath).toLowerCase();
+                const dirNativePdfs = nativePdfsByDir.get(dirKey) ?? [];
+                if (
+                  !config.allyAlwaysKeepCopy &&
+                  hasMatchingNativePdf(cand.entry.finalFilename, dirNativePdfs)
+                ) {
+                  await putJournalEntry({
+                    ...cand.entry,
+                    allyPdfStatus: 'skipped_native_pdf',
+                  });
+                  continue;
+                }
+
+                const contentHash = resolveAllyContentHash(allyCtx, {
+                  rid: cand.item.rid,
+                  url: cand.item.url,
+                  domHash: cand.item.allyContentHash,
+                });
+
+                if (!contentHash) {
+                  const nextRetry = cand.entry.allyRetryCount + 1;
+                  await putJournalEntry({
+                    ...cand.entry,
+                    allyPdfStatus: nextRetry >= ALLY_MAX_RETRY_SYNCS ? 'failed_permanent' : 'pending_retry',
+                    allyRetryCount: nextRetry,
+                  });
+                  continue;
+                }
+
+                progress.currentStep = `${course.primaryCode}: Ally Tagged PDF for ${cand.entry.finalFilename}`;
+                emit();
+
+                const allyRes = await requestAllyTaggedPdfUrl({
+                  ctx: allyCtx,
+                  contentHash,
+                  originalBytes: cand.entry.bytesWritten,
+                  refreshCourseContext: async () => {
+                    const refreshed = await refreshAllyCourseContext(course.id, this.fetchImpl, signal);
+                    // Preserve folder/section/assign hash maps merged from subpages!
+                    allyCtx = mergeAllyContexts(allyCtx, refreshed);
+                    return allyCtx;
+                  },
+                  fetchImpl: this.fetchImpl,
+                  signal,
+                });
+
+                if (!allyRes.ok) {
+                  const nextRetry = cand.entry.allyRetryCount + 1;
+                  const finalStatus =
+                    allyRes.status === 'pending_retry' && nextRetry >= ALLY_MAX_RETRY_SYNCS
+                      ? 'failed_permanent'
+                      : allyRes.status;
+                  await putJournalEntry({
+                    ...cand.entry,
+                    allyPdfStatus: finalStatus,
+                    allyRetryCount: nextRetry,
+                  });
+                  await appendSyncLog({
+                    timestamp: Date.now(),
+                    level: 'warn',
+                    courseCode: course.primaryCode,
+                    message: `Ally PDF ${finalStatus} for ${cand.entry.finalFilename}: ${allyRes.reason}`,
+                  });
+                  continue;
+                }
+
+                // Stream validated %PDF- from Ally S3 URL
+                const pdfName = cand.allyPdfRelativePath.split('/').pop() ?? 'slides.pdf';
+                const pdfStream = await openValidatedDownloadStream({
+                  url: allyRes.pdfDownloadUrl,
+                  credentials: 'omit',
+                  forceFilename: pdfName,
+                  fetchImpl: this.fetchImpl,
+                  signal,
+                });
+
+                if ('skipped' in pdfStream) {
+                  const nextRetry = cand.entry.allyRetryCount + 1;
+                  await putJournalEntry({
+                    ...cand.entry,
+                    allyPdfStatus: nextRetry >= ALLY_MAX_RETRY_SYNCS ? 'failed_permanent' : 'pending_retry',
+                    allyRetryCount: nextRetry,
+                  });
+                  continue;
+                }
+
+                const pdfWrite = await adapter.writeStream(cand.allyPdfRelativePath, pdfStream.source, signal);
                 await putJournalEntry({
                   ...cand.entry,
-                  allyPdfStatus: 'skipped_native_pdf',
+                  allyPdfStatus: 'synced',
+                  allyRelativePath: cand.allyPdfRelativePath,
+                  allySha256: pdfWrite.sha256,
                 });
-                continue;
-              }
 
-              const contentHash = resolveAllyContentHash(allyCtx, {
-                rid: cand.item.rid,
-                url: cand.item.url,
-                domHash: cand.item.allyContentHash,
-              });
-
-              if (!contentHash) {
+                progress.allyPdfsCount++;
+                progress.bytesDownloaded += pdfWrite.bytesWritten;
+                progress.recentFiles = [
+                  {
+                    path: cand.allyPdfRelativePath,
+                    bytes: pdfWrite.bytesWritten,
+                    kind: 'ally_pdf' as const,
+                    timestamp: Date.now(),
+                  },
+                  ...progress.recentFiles,
+                ].slice(0, 10);
+                emit();
+              } catch (err) {
+                if (isFatalBatchError(err, signal)) throw err;
+                if (err instanceof SyncNetworkError) this.lastRunHadNetworkError = true;
                 const nextRetry = cand.entry.allyRetryCount + 1;
                 await putJournalEntry({
                   ...cand.entry,
                   allyPdfStatus: nextRetry >= ALLY_MAX_RETRY_SYNCS ? 'failed_permanent' : 'pending_retry',
-                  allyRetryCount: nextRetry,
-                });
-                continue;
-              }
-
-              progress.currentStep = `${course.primaryCode}: Ally Tagged PDF for ${cand.entry.finalFilename}`;
-              emit();
-
-              const allyRes = await requestAllyTaggedPdfUrl({
-                ctx: allyCtx,
-                contentHash,
-                originalBytes: cand.entry.bytesWritten,
-                refreshCourseContext: async () => {
-                  allyCtx = await refreshAllyCourseContext(course.id, this.fetchImpl, signal);
-                  return allyCtx;
-                },
-                fetchImpl: this.fetchImpl,
-                signal,
-              });
-
-              if (!allyRes.ok) {
-                const nextRetry = cand.entry.allyRetryCount + 1;
-                const finalStatus =
-                  allyRes.status === 'pending_retry' && nextRetry >= ALLY_MAX_RETRY_SYNCS
-                    ? 'failed_permanent'
-                    : allyRes.status;
-                await putJournalEntry({
-                  ...cand.entry,
-                  allyPdfStatus: finalStatus,
                   allyRetryCount: nextRetry,
                 });
                 await appendSyncLog({
                   timestamp: Date.now(),
                   level: 'warn',
                   courseCode: course.primaryCode,
-                  message: `Ally PDF ${finalStatus} for ${cand.entry.finalFilename}: ${allyRes.reason}`,
+                  message: `Ally PDF failed for ${cand.entry.finalFilename} (will retry on next sync)`,
+                  detail: err instanceof Error ? err.message : String(err),
                 });
-                continue;
               }
-
-              // Stream validated %PDF- from Ally S3 URL
-              const pdfName = cand.allyPdfRelativePath.split('/').pop() ?? 'slides.pdf';
-              const pdfStream = await openValidatedDownloadStream({
-                url: allyRes.pdfDownloadUrl,
-                credentials: 'omit',
-                forceFilename: pdfName,
-                fetchImpl: this.fetchImpl,
-                signal,
-              });
-
-              if ('skipped' in pdfStream) {
-                const nextRetry = cand.entry.allyRetryCount + 1;
-                await putJournalEntry({
-                  ...cand.entry,
-                  allyPdfStatus: nextRetry >= ALLY_MAX_RETRY_SYNCS ? 'failed_permanent' : 'pending_retry',
-                  allyRetryCount: nextRetry,
-                });
-                continue;
-              }
-
-              const pdfWrite = await adapter.writeStream(cand.allyPdfRelativePath, pdfStream.source, signal);
-              await putJournalEntry({
-                ...cand.entry,
-                allyPdfStatus: 'synced',
-                allyRelativePath: cand.allyPdfRelativePath,
-                allySha256: pdfWrite.sha256,
-              });
-
-              progress.allyPdfsCount++;
-              progress.bytesDownloaded += pdfWrite.bytesWritten;
-              progress.recentFiles = [
-                {
-                  path: cand.allyPdfRelativePath,
-                  bytes: pdfWrite.bytesWritten,
-                  kind: 'ally_pdf' as const,
-                  timestamp: Date.now(),
-                },
-                ...progress.recentFiles,
-              ].slice(0, 10);
-              emit();
             }
           }
         }
@@ -810,10 +1071,10 @@ export class SyncEngine {
         }
       }
 
-      // Dirty-hash-gated Master INDEX.md & SHA-256 Manifest
+      // Dirty-hash-gated Master INDEX.md & SHA-256 Manifest across ALL active courses
       if (mode === 'sync' && (config.generateIndexMd || config.namingPreset === 'ucl_strict')) {
         const allEntries = await getAllJournalEntries();
-        const { masterIndex, masterManifest } = buildMasterIndexAndManifest(coursePlans, allEntries);
+        const { masterIndex, masterManifest } = buildMasterIndexAndManifest(allActiveCoursePlans, allEntries);
 
         const prevMaster = await getIndexHash(masterIndex.relativePath);
         if (forceRebuildIndex || prevMaster?.contentHash !== masterIndex.inventoryHash) {
@@ -838,21 +1099,26 @@ export class SyncEngine {
         }
       }
 
-      progress.status = 'up_to_date';
+      progress.status = progress.errorCount > 0 ? 'partial_error' : 'up_to_date';
       progress.currentCourse = null;
-      progress.currentStep = mode === 'scan' ? 'Scan preview complete' : 'Sync complete';
+      progress.currentStep =
+        mode === 'scan'
+          ? 'Scan preview complete'
+          : progress.errorCount > 0
+            ? `Sync finished with ${progress.errorCount} error(s)`
+            : 'Sync complete';
       progress.finishedAt = Date.now();
-      if (mode === 'sync') {
+      if (mode === 'sync' && progress.errorCount === 0) {
         progress.lastSuccessAt = progress.finishedAt;
       }
 
       await appendSyncLog({
         timestamp: Date.now(),
-        level: 'success',
+        level: progress.errorCount > 0 ? 'warn' : 'success',
         message:
           mode === 'scan'
             ? `Scan complete: ${progress.scanPreview?.filter((i) => i.status === 'new' || i.status === 'modified').length ?? 0} new/updated items found`
-            : `Sync complete: ${progress.newFilesCount} new, ${progress.updatedFilesCount} updated, ${progress.allyPdfsCount} Ally PDFs`,
+            : `Sync complete: ${progress.newFilesCount} new, ${progress.updatedFilesCount} updated, ${progress.allyPdfsCount} Ally PDFs${progress.errorCount > 0 ? `, ${progress.errorCount} errors` : ''}`,
       });
       emit();
       return progress;

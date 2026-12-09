@@ -4,7 +4,8 @@
 
 ## Features
 - **Zero-Hardcoding Enrolled Course Discovery:** Automatically discovers your enrolled UCL Moodle courses via Moodle 4.x AJAX (`core_course_get_enrolled_courses_by_timeline_classification`, paginated) with a `GET`-only HTML fallback. Current/in-progress courses are enabled by default while past academic years stay unchecked.
-- **Full UCL Moodle 4.x Format Support:** Authoritatively maps Topics, Weekly, UCL Format (`/course/section.php`), Grid, and Tiles courses via `core_courseformat_get_state`, expands `/mod/folder` (preserving nested subfolders), harvests `/mod/assign` briefs/rubrics + `/mod/page` + `/mod/book` attachments, and filters out peer media dumps via a strict `pluginfile.php` allowlist.
+- **Full UCL Moodle 4.x Format Support:** Authoritatively maps Topics, Weekly, UCL Format (`/course/section.php`), Grid, and Tiles courses via `core_courseformat_get_state`, expands `/mod/folder` (preserving nested subfolders), harvests `/mod/assign` & `/mod/coursework` briefs/rubrics + `/mod/page` + `/mod/book` (multi-chapter) attachments, and filters out peer media dumps via a strict `pluginfile.php` allowlist.
+- **Daily Append-Only Sync (Default):** Scrapes new Moodle materials once per day on your schedule into one organized folder and never overwrites or fights files you edit, move, or delete afterward (optional revision re-checking remains available in Settings).
 - **Blackboard Ally (`A↓`) Tagged PDF Dual-Format Conversion:** Generates searchable Tagged PDFs alongside `.pptx`/`.ppt`/`.docx` decks using a 2-phase per-section pipeline (skips redundant conversion whenever a lecturer already uploaded a native `.pdf`, proactively refreshes expiring JWTs, and retries freshly uploaded slides automatically).
 - **3-Tier Pluggable Streaming Storage (`<= 16 MiB` Peak RAM):**
   1. **Mode A — Google Drive (`drive.file` scope + Google Picker):** Unattended 8 MiB Resumable Uploads to My Drive or Shared Drives (`supportsAllDrives=true`) with zero CASA audit overhead.
@@ -27,7 +28,7 @@
 ## Build & Verification Commands
 ```bash
 npm run typecheck          # Strict TypeScript check
-npm run test               # Full Vitest unit & integration suite (35 tests)
+npm run test               # Full Vitest unit, UI & regression suite (47 tests)
 npm run build:dev          # Development build (optional .env.local CWS key)
 npm run build:cws          # Production Chrome Web Store build (strips "key")
 npm run build:edge         # Production Microsoft Edge Add-ons build (strips "key")

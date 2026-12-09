@@ -8,6 +8,11 @@ import {
 } from '../shared/constants';
 import type { AllyPdfStatus } from '../shared/types';
 import { computeBackoffMs, parseRetryAfterMs, sleep } from './rateLimiter';
+import {
+  SyncAuthError,
+  createTimeoutController,
+  inspectMoodleHtmlResponse,
+} from './sessionDetector';
 
 export interface AllyCourseContext {
   courseId: number;
@@ -76,6 +81,9 @@ export function extractAllyContextFromHtml(html: string, courseId: number): Ally
     domContentHashes: {},
   };
 
+  let foundBaseUrlInMain = false;
+  let foundClientIdInMain = false;
+
   // 1. Anchored JWT extraction near filter_ally/main
   const allyBlockRe = /filter_ally\/main[\s\S]{0,1200}?amd\.init\(([\s\S]{0,800}?)\)/;
   const allyBlock = html.match(allyBlockRe);
@@ -87,11 +95,13 @@ export function extractAllyContextFromHtml(html: string, courseId: number): Ally
         ctx.jwt = val;
       } else if (/^https:\/\/[a-z0-9.-]+\.ally\.ac/i.test(val)) {
         ctx.baseUrl = val.replace(/\/+$/, '');
+        foundBaseUrlInMain = true;
       }
     }
     const clientIdMatch = argStr.match(/\b(\d{2,6})\b/);
     if (clientIdMatch && argStr.includes('ally.ac')) {
       ctx.clientId = clientIdMatch[1];
+      foundClientIdInMain = true;
     }
   }
 
@@ -106,14 +116,18 @@ export function extractAllyContextFromHtml(html: string, courseId: number): Ally
     }
   }
 
-  // Dynamic Ally base URL / clientId from script config if present
-  const allyConfigUrl = html.match(/https:\/\/[a-z0-9.-]+\.ally\.ac/i);
-  if (allyConfigUrl) {
-    ctx.baseUrl = allyConfigUrl[0].replace(/\/+$/, '');
+  // Dynamic Ally base URL / clientId fallback ONLY if not already extracted from filter_ally/main
+  if (!foundBaseUrlInMain) {
+    const allyProdUrl = html.match(/https:\/\/prod-[a-z0-9.-]+\.ally\.ac/i);
+    if (allyProdUrl) {
+      ctx.baseUrl = allyProdUrl[0].replace(/\/+$/, '');
+    }
   }
-  const allyClientCfg = html.match(/["']clientId["']\s*:\s*["']?(\d+)["']?/i);
-  if (allyClientCfg) {
-    ctx.clientId = allyClientCfg[1];
+  if (!foundClientIdInMain && allyBlock) {
+    const allyClientCfg = allyBlock[0].match(/["']clientId["']\s*:\s*["']?(\d+)["']?/i);
+    if (allyClientCfg) {
+      ctx.clientId = allyClientCfg[1];
+    }
   }
 
   // 2. Brace-balanced `ally_module_maps` extraction
@@ -231,11 +245,16 @@ export function resolveAllyContentHash(
   }
   if (opts.domHash) return opts.domHash;
   const cleanPath = opts.url.split('?')[0];
+  const matchesKeyBoundary = (path: string, key: string): boolean => {
+    const normKey = key.replace(/^\/+/, '');
+    if (!normKey) return false;
+    return path === normKey || path.endsWith(`/${normKey}`) || path.includes(`/${normKey}/`);
+  };
   for (const [k, h] of Object.entries(ctx.folderFiles)) {
-    if (cleanPath.endsWith(k) || cleanPath.includes(k)) return h;
+    if (matchesKeyBoundary(cleanPath, k)) return h;
   }
   for (const [k, h] of Object.entries(ctx.assignmentFiles)) {
-    if (cleanPath.endsWith(k) || cleanPath.includes(k)) return h;
+    if (matchesKeyBoundary(cleanPath, k)) return h;
   }
   return null;
 }
@@ -291,13 +310,16 @@ export async function requestAllyTaggedPdfUrl(options: {
       signal,
     });
 
-    if (resp.status === 401 && !refreshedOnce) {
-      refreshedOnce = true;
-      ctx = await refreshCourseContext();
-      if (!ctx.jwt) {
-        return { ok: false, status: 'pending_retry', reason: 'Ally JWT refresh failed after 401' };
+    if (resp.status === 401) {
+      if (!refreshedOnce) {
+        refreshedOnce = true;
+        ctx = await refreshCourseContext();
+        if (!ctx.jwt) {
+          return { ok: false, status: 'pending_retry', reason: 'Ally JWT refresh failed after 401' };
+        }
+        continue;
       }
-      continue;
+      return { ok: false, status: 'pending_retry', reason: 'Ally API rejected refreshed JWT (HTTP 401)' };
     }
 
     if (resp.status === 403) {
@@ -355,11 +377,28 @@ export async function refreshAllyCourseContext(
   fetchImpl: typeof fetch = fetch,
   signal?: AbortSignal
 ): Promise<AllyCourseContext> {
-  const resp = await fetchImpl(`${MOODLE_ORIGIN}/course/view.php?id=${courseId}`, {
-    method: 'GET',
-    credentials: 'include',
-    signal,
-  });
-  const html = await resp.text();
-  return extractAllyContextFromHtml(html, courseId);
+  const url = `${MOODLE_ORIGIN}/course/view.php?id=${courseId}`;
+  const timeout = createTimeoutController(signal);
+  try {
+    const resp = await fetchImpl(url, {
+      method: 'GET',
+      credentials: 'include',
+      redirect: 'manual',
+      signal: timeout.signal,
+    });
+    if (resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400)) {
+      throw new SyncAuthError('needs_login', url, 'Moodle session expired while refreshing Ally JWT');
+    }
+    const html = await resp.text();
+    const check = inspectMoodleHtmlResponse(resp, html, { isContainerPage: true });
+    if (check.status === 'NEEDS_LOGIN') {
+      throw new SyncAuthError('needs_login', check.url, check.detail ?? 'Login required');
+    }
+    if (check.status === 'NEEDS_VERIFICATION') {
+      throw new SyncAuthError('needs_verification', check.url, check.detail ?? 'Verification required');
+    }
+    return extractAllyContextFromHtml(html, courseId);
+  } finally {
+    timeout.cleanup();
+  }
 }

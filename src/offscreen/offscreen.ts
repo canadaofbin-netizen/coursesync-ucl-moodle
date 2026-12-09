@@ -1,8 +1,8 @@
-import { SYNC_WEB_LOCK_NAME } from '../shared/constants';
+import { DOWNLOAD_COMPLETION_TIMEOUT_MS, SYNC_WEB_LOCK_NAME } from '../shared/constants';
 import { appendSyncLog, requestPersistentStorage } from '../shared/db';
 import { OffscreenHeartbeat, callSwRpc } from '../shared/messaging';
 import type { OffscreenCommand, SyncConfig, SyncProgressState } from '../shared/types';
-import { SyncAuthError } from '../core/sessionDetector';
+import { SyncAuthError, SyncNetworkError } from '../core/sessionDetector';
 import { SyncEngine } from '../core/syncEngine';
 import type { StorageAdapter } from '../storage/adapter';
 import {
@@ -12,6 +12,7 @@ import {
 } from '../storage/downloadsAdapter';
 import { FsaaAdapter } from '../storage/fsaaAdapter';
 import {
+  DriveAuthExpiredError,
   DriveQuotaExceededError,
   GoogleDriveAdapter,
   createSwRpcTokenProvider,
@@ -25,16 +26,60 @@ const pendingDownloadResolvers = new Map<
   {
     resolve: (res: { downloadId: number; state: 'complete' | 'interrupted'; error?: string }) => void;
     reject: (err: Error) => void;
+    cleanup: () => void;
   }
 >();
 
-function waitForDownloadCompletion(requestId: string): Promise<{
+function cancelPendingDownloadWait(requestId: string): void {
+  const entry = pendingDownloadResolvers.get(requestId);
+  if (entry) {
+    entry.cleanup();
+    pendingDownloadResolvers.delete(requestId);
+  }
+}
+
+function waitForDownloadCompletion(
+  requestId: string,
+  signal?: AbortSignal
+): Promise<{
   downloadId: number;
   state: 'complete' | 'interrupted';
   error?: string;
 }> {
   return new Promise((resolve, reject) => {
-    pendingDownloadResolvers.set(requestId, { resolve, reject });
+    if (signal?.aborted) {
+      reject(signal.reason ?? new DOMException('Cancelled by user', 'AbortError'));
+      return;
+    }
+
+    const onAbort = () => {
+      cancelPendingDownloadWait(requestId);
+      reject(signal?.reason ?? new DOMException('Cancelled by user', 'AbortError'));
+    };
+
+    const timer = setTimeout(() => {
+      cancelPendingDownloadWait(requestId);
+      reject(new SyncNetworkError('Chrome download timed out waiting for completion'));
+    }, DOWNLOAD_COMPLETION_TIMEOUT_MS);
+
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    };
+
+    pendingDownloadResolvers.set(requestId, {
+      resolve: (res) => {
+        cleanup();
+        resolve(res);
+      },
+      reject: (err) => {
+        cleanup();
+        reject(err);
+      },
+      cleanup,
+    });
   });
 }
 
@@ -50,7 +95,7 @@ function buildAdapterForConfig(config: SyncConfig): StorageAdapter {
   }
   return new DownloadsAdapter(
     config.downloadsSubfolder,
-    createOffscreenDownloadsTransport(waitForDownloadCompletion)
+    createOffscreenDownloadsTransport(waitForDownloadCompletion, cancelPendingDownloadWait)
   );
 }
 
@@ -89,6 +134,9 @@ async function handleStartSync(cmd: Extract<OffscreenCommand, { type: 'OFFSCREEN
       onCoursesDiscovered: async (courses) => {
         await callSwRpc({ type: 'RPC_SAVE_COURSES', courses });
       },
+      onCoursePreferencesUpdated: async (coursePreferences) => {
+        await callSwRpc({ type: 'RPC_SAVE_COURSE_PREFERENCES', coursePreferences });
+      },
       onProgress: (progress) => {
         const now = Date.now();
         if (now - lastEmittedAt >= 300 || progress.finishedAt !== null) {
@@ -112,10 +160,15 @@ async function handleStartSync(cmd: Extract<OffscreenCommand, { type: 'OFFSCREEN
         return;
       }
 
+      if (result.status === 'needs_google_auth') {
+        await callSwRpc({ type: 'RPC_NOTIFY_DRIVE_AUTH_EXPIRED' });
+        return;
+      }
+
       await callSwRpc({
         type: 'RPC_SYNC_FINISHED',
         result,
-        hadNetworkError: false,
+        hadNetworkError: engine.lastRunHadNetworkError,
       });
     } catch (err) {
       if (err instanceof DriveQuotaExceededError) {
@@ -125,6 +178,16 @@ async function handleStartSync(cmd: Extract<OffscreenCommand, { type: 'OFFSCREEN
           message: err.message,
         });
         await callSwRpc({ type: 'RPC_NOTIFY_DRIVE_QUOTA_FULL' });
+        return;
+      }
+
+      if (err instanceof DriveAuthExpiredError) {
+        await appendSyncLog({
+          timestamp: Date.now(),
+          level: 'warn',
+          message: err.message,
+        });
+        await callSwRpc({ type: 'RPC_NOTIFY_DRIVE_AUTH_EXPIRED' });
         return;
       }
 
@@ -178,7 +241,11 @@ async function handleStartSync(cmd: Extract<OffscreenCommand, { type: 'OFFSCREEN
       await callSwRpc({
         type: 'RPC_SYNC_FINISHED',
         result: failedState,
-        hadNetworkError: !isAbort && /network|fetch|offline|timeout/i.test(errMsg),
+        hadNetworkError:
+          !isAbort &&
+          (err instanceof SyncNetworkError ||
+            engine.lastRunHadNetworkError ||
+            /network|fetch|offline|timeout|ERR_INTERNET_DISCONNECTED/i.test(errMsg)),
       });
     }
   });
@@ -221,7 +288,7 @@ async function handleDiscoverCourses(): Promise<void> {
         message: `Discovered ${courses.length} enrolled Moodle courses`,
       });
       await callSwRpc({
-        type: 'RPC_UPDATE_PROGRESS',
+        type: 'RPC_DISCOVERY_FINISHED',
         progress: {
           status: 'idle',
           mode: null,
@@ -249,7 +316,7 @@ async function handleDiscoverCourses(): Promise<void> {
         return;
       }
       await callSwRpc({
-        type: 'RPC_UPDATE_PROGRESS',
+        type: 'RPC_DISCOVERY_FINISHED',
         progress: {
           status: 'error',
           mode: null,
@@ -277,10 +344,11 @@ chrome.runtime.onMessage.addListener((cmd: OffscreenCommand, _sender, sendRespon
   }
 
   if (cmd.type === 'OFFSCREEN_CANCEL_SYNC') {
-    currentAbortController?.abort(new DOMException('Cancelled by user', 'AbortError'));
+    const abortErr = new DOMException('Cancelled by user', 'AbortError');
+    currentAbortController?.abort(abortErr);
     for (const [reqId, r] of pendingDownloadResolvers.entries()) {
-      r.reject(new Error('Sync cancelled'));
       pendingDownloadResolvers.delete(reqId);
+      r.reject(abortErr);
     }
     sendResponse({ ok: true });
     return false;

@@ -1,6 +1,7 @@
 import { MOODLE_ORIGIN, SUPPORT_COURSE_KEYWORDS } from '../shared/constants';
 import type { CourseCategoryType, DiscoveredCourse } from '../shared/types';
-import { MoodleAjaxBlockedError, MoodleAjaxClient } from './moodleAjax';
+import { MoodleAjaxClient } from './moodleAjax';
+import { SyncAuthError } from './sessionDetector';
 
 interface MoodleAjaxCourse {
   id: number;
@@ -20,6 +21,8 @@ interface MoodleTimelineResponse {
  * Extracts UCL module codes using non-underscore boundaries so shortnames like
  * `BASC0047_26-27`, cross-listed `COMP0010 / COMP0101`, and `PALSTUT2` all match cleanly.
  */
+const NON_MODULE_CODE_RE = /^(?:(?:UCL|MSC|BSC|PHD|YEAR|TERM|WEEK)20\d{2}|(?:ROOM|LAB|HALL|BLDG|FLAT)\d{3,4})$/i;
+
 export function extractUclCourseCodes(text: string): string[] {
   const re = /(?:^|[^A-Za-z0-9])([A-Z]{3,5}\d{3,4}[A-Z]?|PALSTUT\d+)(?=$|[^A-Za-z0-9])/gi;
   const codes: string[] = [];
@@ -27,8 +30,8 @@ export function extractUclCourseCodes(text: string): string[] {
   let match: RegExpExecArray | null;
   while ((match = re.exec(text)) !== null) {
     const code = match[1].toUpperCase();
-    // Skip bare year patterns like 2026 or 2627
-    if (/^\d+$/.test(code)) continue;
+    // Skip bare year patterns or common non-module tokens like UCL2026 / MSC2026 / ROOM305
+    if (/^\d+$/.test(code) || NON_MODULE_CODE_RE.test(code)) continue;
     if (!seen.has(code)) {
       seen.add(code);
       codes.push(code);
@@ -156,7 +159,8 @@ async function fetchPaginatedClassification(
       }
     }
 
-    if (batch.length < limit) break;
+    // Do NOT break on `batch.length < limit` because Moodle SQL LIMIT + PHP filtering can return fewer items before EOF
+    if (batch.length === 0) break;
     const nextOffset = typeof res?.nextoffset === 'number' ? res.nextoffset : offset + batch.length;
     if (nextOffset <= offset) break;
     offset = nextOffset;
@@ -227,8 +231,10 @@ export async function discoverEnrolledCourses(
         return a.primaryCode.localeCompare(b.primaryCode);
       });
   } catch (err) {
-    if (err instanceof MoodleAjaxBlockedError) {
-      return parseCoursesFromHtml(coursesPageHtml);
+    if (err instanceof SyncAuthError || signal?.aborted) throw err;
+    const htmlCourses = parseCoursesFromHtml(coursesPageHtml);
+    if (htmlCourses.length > 0) {
+      return htmlCourses;
     }
     throw err;
   }

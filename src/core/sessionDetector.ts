@@ -1,4 +1,4 @@
-import { MOODLE_COURSES_URL, MOODLE_ORIGIN } from '../shared/constants';
+import { FETCH_TIMEOUT_MS, MOODLE_COURSES_URL, MOODLE_ORIGIN } from '../shared/constants';
 
 export type SessionCheckStatus =
   | 'OK'
@@ -6,6 +6,7 @@ export type SessionCheckStatus =
   | 'NEEDS_VERIFICATION'
   | 'LOCKED_ACTIVITY'
   | 'EXTERNAL_REDIRECT'
+  | 'HTTP_ERROR'
   | 'OFFLINE_OR_NETWORK_ERROR';
 
 export interface SessionCheckResult {
@@ -25,6 +26,50 @@ export class SyncAuthError extends Error {
     super(message);
     this.name = 'SyncAuthError';
   }
+}
+
+export class SyncNetworkError extends Error {
+  constructor(
+    message: string,
+    public readonly httpStatus?: number
+  ) {
+    super(message);
+    this.name = 'SyncNetworkError';
+  }
+}
+
+/**
+ * Creates a combined AbortController that aborts either when `parentSignal` aborts
+ * or when `timeoutMs` elapses. Call `cleanup()` as soon as the awaited phase finishes.
+ */
+export function createTimeoutController(
+  parentSignal?: AbortSignal,
+  timeoutMs = FETCH_TIMEOUT_MS
+): { controller: AbortController; signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController();
+  const onParentAbort = () => controller.abort(parentSignal?.reason);
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      controller.abort(parentSignal.reason);
+    } else {
+      parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
+  const timer =
+    timeoutMs > 0
+      ? setTimeout(() => {
+          controller.abort(new SyncNetworkError(`Request timed out after ${Math.round(timeoutMs / 1000)}s`));
+        }, timeoutMs)
+      : null;
+
+  return {
+    controller,
+    signal: controller.signal,
+    cleanup: () => {
+      if (timer !== null) clearTimeout(timer);
+      parentSignal?.removeEventListener('abort', onParentAbort);
+    },
+  };
 }
 
 const LOGIN_URL_PATTERNS = [
@@ -87,17 +132,35 @@ export function isMoodleLoginHtml(html: string): boolean {
     lower.includes('id="page-login-index"') ||
     lower.includes("id='page-login-index'") ||
     lower.includes('action="https://moodle.ucl.ac.uk/login/index.php"') ||
-    (lower.includes('login/index.php') && lower.includes('auth/oidc'))
+    lower.includes('action="https://login.microsoftonline.com/') ||
+    (lower.includes('login/index.php') && (lower.includes('auth/oidc') || lower.includes('id="loginbtn"'))) ||
+    lower.includes('"userid":0,') ||
+    lower.includes('"userid": 0,') ||
+    lower.includes('you are not logged in')
   );
 }
 
+/**
+ * Detects an individual locked/hidden activity error page.
+ * NEVER triggers on course/section container pages that happen to list one restricted future activity.
+ */
 export function isLockedActivityHtml(html: string): boolean {
   const lower = html.toLowerCase();
+  const isContainerDom =
+    lower.includes('class="course-content') ||
+    lower.includes("class='course-content") ||
+    lower.includes('id="page-course-view') ||
+    lower.includes('id="page-my-index') ||
+    lower.includes('data-for="section"');
+  if (isContainerDom || lower.includes('pluginfile.php')) {
+    return false;
+  }
   return (
-    lower.includes('class="availabilityinfo') ||
-    lower.includes('not available unless:') ||
     lower.includes('this activity is currently hidden') ||
-    lower.includes('sorry, this activity is currently hidden')
+    lower.includes('sorry, this activity is currently hidden') ||
+    (lower.includes('class="availabilityinfo') && lower.includes('not available unless:')) ||
+    (lower.includes('not available unless:') &&
+      (lower.includes('errormessage') || lower.includes('alert-danger') || lower.includes('generalbox')))
   );
 }
 
@@ -119,7 +182,8 @@ export function isMoodleErrorHtml(html: string): boolean {
  */
 export function inspectMoodleHtmlResponse(
   response: Response,
-  html: string
+  html: string,
+  options: { isContainerPage?: boolean } = {}
 ): SessionCheckResult {
   const finalUrl = response.url || MOODLE_COURSES_URL;
 
@@ -150,6 +214,32 @@ export function inspectMoodleHtmlResponse(
     };
   }
 
+  if (response.status === 429 || response.status >= 500) {
+    return {
+      status: 'OFFLINE_OR_NETWORK_ERROR',
+      url: finalUrl,
+      httpStatus: response.status,
+      detail: `UCL Moodle temporarily unavailable (HTTP ${response.status})`,
+    };
+  }
+
+  if (!response.ok) {
+    if (response.status === 403 && !options.isContainerPage) {
+      return {
+        status: 'LOCKED_ACTIVITY',
+        url: finalUrl,
+        httpStatus: response.status,
+        detail: 'Access restricted (HTTP 403)',
+      };
+    }
+    return {
+      status: 'HTTP_ERROR',
+      url: finalUrl,
+      httpStatus: response.status,
+      detail: `UCL Moodle returned HTTP ${response.status}`,
+    };
+  }
+
   if (finalUrl && !isAllowedMoodleOrStorageHost(finalUrl)) {
     return {
       status: 'EXTERNAL_REDIRECT',
@@ -159,7 +249,7 @@ export function inspectMoodleHtmlResponse(
     };
   }
 
-  if (isLockedActivityHtml(html)) {
+  if (!options.isContainerPage && isLockedActivityHtml(html)) {
     return {
       status: 'LOCKED_ACTIVITY',
       url: finalUrl,
@@ -186,12 +276,13 @@ export async function preflightMoodleSession(
   fetchImpl: typeof fetch = fetch,
   signal?: AbortSignal
 ): Promise<SessionCheckResult> {
+  const timeout = createTimeoutController(signal);
   try {
     const resp = await fetchImpl(MOODLE_COURSES_URL, {
       method: 'GET',
       credentials: 'include',
       redirect: 'manual',
-      signal,
+      signal: timeout.signal,
     });
 
     if (resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400)) {
@@ -204,7 +295,7 @@ export async function preflightMoodleSession(
     }
 
     const html = await resp.text();
-    return inspectMoodleHtmlResponse(resp, html);
+    return inspectMoodleHtmlResponse(resp, html, { isContainerPage: true });
   } catch (err) {
     if (signal?.aborted) throw err;
     return {
@@ -212,6 +303,8 @@ export async function preflightMoodleSession(
       url: MOODLE_COURSES_URL,
       detail: err instanceof Error ? err.message : String(err),
     };
+  } finally {
+    timeout.cleanup();
   }
 }
 

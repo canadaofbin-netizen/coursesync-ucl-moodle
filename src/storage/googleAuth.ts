@@ -48,26 +48,25 @@ function hasManifestOAuth2(): boolean {
   }
 }
 
-async function tryNativeChromeAuthToken(interactive: boolean): Promise<string | null> {
+async function tryNativeChromeAuthToken(
+  interactive: boolean
+): Promise<{ token: string | null; fallbackAllowed: boolean }> {
   if (!chrome.identity?.getAuthToken || !hasManifestOAuth2()) {
-    return null;
+    return { token: null, fallbackAllowed: true };
   }
   try {
     const result = await chrome.identity.getAuthToken({ interactive });
     const token = typeof result === 'string' ? result : result?.token;
-    return token ?? null;
+    return { token: token ?? null, fallbackAllowed: false };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    // Expected on Brave, Edge, Naver Whale, or when user hasn't signed into Chrome
-    if (
-      /not supported|turned off browser signin|oauth2 not granted|custom scheme|bad client id/i.test(
-        msg
-      )
-    ) {
-      return null;
+    // If the user explicitly clicked Cancel in Chrome's sign-in dialog, stop immediately
+    if (/user did not approve|cancell?ed/i.test(msg)) {
+      if (!interactive) return { token: null, fallbackAllowed: false };
+      throw err;
     }
-    if (!interactive) return null;
-    throw err;
+    // On Edge, Brave, Naver Whale, or Chrome with browser sign-in disabled, fall back cleanly to launchWebAuthFlow
+    return { token: null, fallbackAllowed: true };
   }
 }
 
@@ -154,8 +153,9 @@ export async function getGoogleAccessToken(
   config: SyncConfig,
   interactive: boolean
 ): Promise<string | null> {
-  const nativeToken = await tryNativeChromeAuthToken(interactive);
-  if (nativeToken) return nativeToken;
+  const native = await tryNativeChromeAuthToken(interactive);
+  if (native.token) return native.token;
+  if (!native.fallbackAllowed) return null;
   return launchWebAuthFallback(config, interactive);
 }
 

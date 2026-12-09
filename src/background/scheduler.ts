@@ -22,9 +22,11 @@ export function parseDailyTime(dailyTime: string): ParsedTimeOfDay {
  */
 export function computeNextDailyAlarmTimestamp(
   dailyTime: string,
-  now: Date = new Date()
+  now: Date = new Date(),
+  jitterMinutes = 0
 ): number {
   const { hours, minutes } = parseDailyTime(dailyTime);
+  const jitterMs = Math.max(0, Math.min(15, jitterMinutes)) * 60_000;
   const candidate = new Date(
     now.getFullYear(),
     now.getMonth(),
@@ -34,8 +36,8 @@ export function computeNextDailyAlarmTimestamp(
     0,
     0
   );
-  if (candidate.getTime() <= now.getTime() + 5_000) {
-    // Schedule for tomorrow at the exact same local wall-clock time
+  if (candidate.getTime() + jitterMs <= now.getTime() + 5_000) {
+    // Schedule for tomorrow at the exact same local wall-clock time (+ per-install jitter)
     const tomorrow = new Date(
       now.getFullYear(),
       now.getMonth(),
@@ -45,9 +47,9 @@ export function computeNextDailyAlarmTimestamp(
       0,
       0
     );
-    return tomorrow.getTime();
+    return tomorrow.getTime() + jitterMs;
   }
-  return candidate.getTime();
+  return candidate.getTime() + jitterMs;
 }
 
 /**

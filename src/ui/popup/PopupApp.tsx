@@ -75,10 +75,22 @@ function renderStatusBadge(status: SyncProgressState['status']) {
           <FolderKey size={12} /> Folder Needed
         </span>
       );
+    case 'needs_google_auth':
+      return (
+        <span className="badge badge-warn">
+          <LogIn size={12} /> Drive Sign-In
+        </span>
+      );
     case 'drive_quota_full':
       return (
         <span className="badge badge-danger">
           <AlertTriangle size={12} /> Drive Full
+        </span>
+      );
+    case 'partial_error':
+      return (
+        <span className="badge badge-warn">
+          <AlertTriangle size={12} /> Partial Errors
         </span>
       );
     case 'error':
@@ -191,8 +203,7 @@ export const PopupApp: React.FC = () => {
         </div>
       )}
 
-      {(progress.status === 'needs_folder_permission' ||
-        progress.status === 'needs_folder_selection') && (
+      {progress.status === 'needs_folder_permission' && (
         <div className="alert alert-warn">
           <div>
             <strong>Local folder access needed</strong>
@@ -207,6 +218,70 @@ export const PopupApp: React.FC = () => {
           >
             <FolderKey size={13} /> Authorize Folder in Tab
           </button>
+        </div>
+      )}
+
+      {progress.status === 'needs_folder_selection' && (
+        <div className="alert alert-warn">
+          <div>
+            <strong>
+              {config.destinationMode === 'google_drive'
+                ? 'Google Drive folder required'
+                : 'Local folder required'}
+            </strong>
+            <div style={{ marginTop: 2 }}>
+              {progress.errorMessage ||
+                (config.destinationMode === 'google_drive'
+                  ? 'Select or create a destination folder in Google Drive Settings.'
+                  : 'Choose a destination folder in CourseSync Settings.')}
+            </div>
+          </div>
+          <button
+            className="btn btn-warn btn-sm"
+            onClick={() => {
+              if (config.destinationMode === 'google_drive') {
+                void chrome.runtime.openOptionsPage();
+              } else {
+                void openRecoveryTab('regrant-fsaa');
+              }
+            }}
+          >
+            <FolderKey size={13} /> Open Settings
+          </button>
+        </div>
+      )}
+
+      {progress.status === 'needs_google_auth' && (
+        <div className="alert alert-warn">
+          <div>
+            <strong>Google Drive reconnect needed</strong>
+            <div style={{ marginTop: 2 }}>
+              Your Google Drive authorization expired. Reconnect in Settings to resume syncing.
+            </div>
+          </div>
+          <button
+            className="btn btn-warn btn-sm"
+            onClick={() => void chrome.runtime.openOptionsPage()}
+          >
+            <LogIn size={13} /> Reconnect Drive
+          </button>
+        </div>
+      )}
+
+      {progress.status === 'drive_quota_full' && (
+        <div className="alert alert-danger">
+          <strong>Google Drive storage is full</strong>
+          <span>
+            {progress.errorMessage ||
+              'Free up space in Google Drive or switch to a local folder in Settings.'}
+          </span>
+        </div>
+      )}
+
+      {progress.status === 'partial_error' && (
+        <div className="alert alert-warn">
+          <strong>Sync finished with {progress.errorCount} item error(s)</strong>
+          <span>New items were saved; open Settings → Activity Log to view skipped/failed files.</span>
         </div>
       )}
 

@@ -11,13 +11,16 @@ import { computeStringSha256, consumeStreamWithHash } from '../core/streamPipeli
 import type { AdapterReadyCheck, StorageAdapter, StreamSource, WriteResult } from './adapter';
 
 export interface DownloadsRpcTransport {
-  downloadBlob(params: {
-    requestId: string;
-    blobUrl: string;
-    filename: string;
-    conflictAction: 'overwrite' | 'uniquify';
-    opfsTempName: string | null;
-  }): Promise<{ downloadId: number; state: 'complete' | 'interrupted'; error?: string }>;
+  downloadBlob(
+    params: {
+      requestId: string;
+      blobUrl: string;
+      filename: string;
+      conflictAction: 'overwrite' | 'uniquify';
+      opfsTempName: string | null;
+    },
+    signal?: AbortSignal
+  ): Promise<{ downloadId: number; state: 'complete' | 'interrupted'; error?: string }>;
   setDownloadsUi(enabled: boolean): Promise<void>;
   searchDownloadExists(downloadId: number): Promise<boolean>;
 }
@@ -238,16 +241,34 @@ export class DownloadsAdapter implements StorageAdapter {
 
       const requestId = crypto.randomUUID();
       const fullFilename = `${this.rootSubfolder}/${relativePath}`.replace(/\/+/g, '/');
-      const res = await this.transport.downloadBlob({
-        requestId,
-        blobUrl,
-        filename: fullFilename,
-        conflictAction,
-        opfsTempName,
-      });
+      const res = await this.transport.downloadBlob(
+        {
+          requestId,
+          blobUrl,
+          filename: fullFilename,
+          conflictAction,
+          opfsTempName,
+        },
+        signal
+      );
 
       if (res.state !== 'complete') {
-        throw new Error(`Chrome download interrupted for ${relativePath}: ${res.error ?? 'unknown'}`);
+        const errCode = res.error ?? 'unknown';
+        if (errCode === 'FILE_NO_SPACE') {
+          throw new Error(`Disk full (FILE_NO_SPACE) saving ${relativePath}`);
+        }
+        if (errCode === 'USER_CANCELED') {
+          throw new DOMException(
+            'Download cancelled by user (check Chrome "Ask where to save each file" setting)',
+            'AbortError'
+          );
+        }
+        if (errCode === 'FILE_FAILED' || errCode === 'FILE_ACCESS_DENIED') {
+          throw new Error(
+            `Could not write ${relativePath} (${errCode} — close the file if open in Word/PowerPoint/PDF viewer)`
+          );
+        }
+        throw new Error(`Chrome download interrupted for ${relativePath}: ${errCode}`);
       }
 
       return {
@@ -267,16 +288,28 @@ export class DownloadsAdapter implements StorageAdapter {
  * Builds the default SW RPC transport used inside the Offscreen Document.
  */
 export function createOffscreenDownloadsTransport(
-  waitForCompletion: (requestId: string) => Promise<{
+  waitForCompletion: (
+    requestId: string,
+    signal?: AbortSignal
+  ) => Promise<{
     downloadId: number;
     state: 'complete' | 'interrupted';
     error?: string;
-  }>
+  }>,
+  cancelPendingWait?: (requestId: string) => void
 ): DownloadsRpcTransport {
   return {
-    async downloadBlob(params) {
-      const pendingPromise = waitForCompletion(params.requestId);
-      const startRes = await callSwRpc<{ ok: boolean; downloadId?: number; error?: string }>({
+    async downloadBlob(params, signal) {
+      const pendingPromise = waitForCompletion(params.requestId, signal);
+      // Prevent unhandled rejection if RPC start fails before awaiting pendingPromise
+      pendingPromise.catch(() => {});
+      const startRes = await callSwRpc<{
+        ok: boolean;
+        downloadId?: number;
+        completedState?: 'complete' | 'interrupted';
+        completedError?: string;
+        error?: string;
+      }>({
         type: 'RPC_DOWNLOAD_BLOB',
         requestId: params.requestId,
         blobUrl: params.blobUrl,
@@ -285,7 +318,17 @@ export function createOffscreenDownloadsTransport(
         opfsTempName: params.opfsTempName,
       });
       if (!startRes?.ok) {
+        cancelPendingWait?.(params.requestId);
         throw new Error(startRes?.error ?? 'Service Worker rejected chrome.downloads.download');
+      }
+      // Fast-path: tiny local blob downloads can finish before onChanged fires
+      if (startRes.completedState && startRes.downloadId !== undefined) {
+        cancelPendingWait?.(params.requestId);
+        return {
+          downloadId: startRes.downloadId,
+          state: startRes.completedState,
+          error: startRes.completedError,
+        };
       }
       return pendingPromise;
     },

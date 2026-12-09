@@ -1,4 +1,4 @@
-import { isCloudflareChallengeResponse, isMoodleErrorHtml } from './sessionDetector';
+import { isCloudflareChallengeResponse, isMoodleErrorHtml, isMoodleLoginHtml } from './sessionDetector';
 
 export interface MagicByteValidationResult {
   valid: boolean;
@@ -23,7 +23,8 @@ const OLE2_EXTENSIONS = new Set(['.ppt', '.doc', '.xls']);
 
 const ISO_BMFF_EXTENSIONS = new Set(['.mp4', '.m4v', '.m4a', '.mov']);
 
-const HTML_EXTENSIONS = new Set(['.html', '.htm', '.xhtml', '.xml', '.svg']);
+const HTML_EXTENSIONS = new Set(['.html', '.htm']);
+const MARKUP_XML_EXTENSIONS = new Set(['.xhtml', '.xml', '.svg']);
 
 function startsWithBytes(buf: Uint8Array, sig: number[]): boolean {
   if (buf.length < sig.length) return false;
@@ -73,21 +74,36 @@ export function validateHeaderBytes(
 
   const dot = filename.lastIndexOf('.');
   const ext = dot > 0 ? filename.slice(dot).toLowerCase() : '';
+  const contentType = (headers?.get('content-type') || '').toLowerCase();
 
-  // For HTML downloads, verify we didn't capture a Moodle login page, error banner, or Cloudflare challenge
-  if (ext === '.html' || ext === '.htm') {
+  // For HTML downloads, inspect the buffered header (up to 16 KiB) for Moodle login, error, or Cloudflare challenge
+  if (HTML_EXTENSIONS.has(ext)) {
     const sampleText = new TextDecoder('utf-8', { fatal: false }).decode(header);
     if (isCloudflareChallengeResponse(httpStatus, headers, sampleText)) {
       return { valid: false, reason: 'HTML download contains Cloudflare verification challenge' };
     }
-    if (isMoodleErrorHtml(sampleText)) {
+    if (isMoodleLoginHtml(sampleText) || isMoodleErrorHtml(sampleText)) {
       return { valid: false, reason: 'HTML download contains Moodle login/error/restricted page' };
     }
     return { valid: true };
   }
 
+  // For XML/SVG/XHTML files, reject if server actually sent text/html or a Moodle login/Cloudflare wrapper
+  if (MARKUP_XML_EXTENSIONS.has(ext)) {
+    const sampleText = new TextDecoder('utf-8', { fatal: false }).decode(header);
+    if (
+      contentType.includes('text/html') ||
+      isCloudflareChallengeResponse(httpStatus, headers, sampleText) ||
+      isMoodleLoginHtml(sampleText) ||
+      looksLikeHtmlWrapper(header)
+    ) {
+      return { valid: false, reason: `Received HTML/login wrapper instead of ${ext} file` };
+    }
+    return { valid: true };
+  }
+
   // Reject HTML wrappers disguised under non-HTML binary/text extensions
-  if (!HTML_EXTENSIONS.has(ext) && looksLikeHtmlWrapper(header)) {
+  if (looksLikeHtmlWrapper(header)) {
     return { valid: false, reason: `Received HTML wrapper instead of ${ext || 'binary'} file` };
   }
 
@@ -99,20 +115,25 @@ export function validateHeaderBytes(
     return { valid: true };
   }
 
-  // OOXML / ODF / ZIP: PK\x03\x04 or empty ZIP PK\x05\x06
+  // OOXML / ODF / ZIP: PK\x03\x04, empty ZIP PK\x05\x06, or OLE2 (\xd0\xcf\x11\xe0 for password-protected Office docs)
   if (ZIP_OOXML_EXTENSIONS.has(ext)) {
-    const isZip =
+    const isZipOrEncryptedOffice =
       startsWithBytes(header, [0x50, 0x4b, 0x03, 0x04]) ||
-      startsWithBytes(header, [0x50, 0x4b, 0x05, 0x06]);
-    if (!isZip) {
+      startsWithBytes(header, [0x50, 0x4b, 0x05, 0x06]) ||
+      startsWithBytes(header, [0xd0, 0xcf, 0x11, 0xe0]);
+    if (!isZipOrEncryptedOffice) {
       return { valid: false, reason: `Invalid ZIP/OOXML magic bytes for ${ext}` };
     }
     return { valid: true };
   }
 
-  // Legacy Office OLE2: \xd0\xcf\x11\xe0
+  // Legacy Office OLE2: \xd0\xcf\x11\xe0 (also allow ZIP for modern renamed .doc/.xls or RTF {\rtf for .doc)
   if (OLE2_EXTENSIONS.has(ext)) {
-    if (!startsWithBytes(header, [0xd0, 0xcf, 0x11, 0xe0])) {
+    const isValidLegacy =
+      startsWithBytes(header, [0xd0, 0xcf, 0x11, 0xe0]) ||
+      startsWithBytes(header, [0x50, 0x4b, 0x03, 0x04]) ||
+      (ext === '.doc' && startsWithBytes(header, [0x7b, 0x5c, 0x72, 0x74, 0x66]));
+    if (!isValidLegacy) {
       return { valid: false, reason: `Invalid OLE2 magic bytes for ${ext}` };
     }
     return { valid: true };

@@ -11,6 +11,11 @@ export const ALLY_MAX_POLL_MS = 90_000;
 export const ALLY_MAX_RETRY_SYNCS = 5;
 
 export const STREAM_HEADER_BYTES = 1024;
+export const HTML_STREAM_HEADER_BYTES = 16 * 1024; // 16 KiB to scan past Moodle's 3-6 KiB <head>
+export const FETCH_TIMEOUT_MS = 30_000;
+export const STREAM_STALL_TIMEOUT_MS = 60_000;
+export const DOWNLOAD_COMPLETION_TIMEOUT_MS = 5 * 60 * 1000;
+export const COURSE_CATALOG_TTL_MS = 24 * 60 * 60 * 1000;
 export const OPFS_SPOOL_THRESHOLD_BYTES = 10 * 1024 * 1024; // 10 MiB
 export const OPFS_TEMP_PREFIX = 'opfs-spool-';
 
@@ -29,7 +34,7 @@ export const ALARM_OFFLINE_RETRY = 'offline-retry-sync';
 export const OFFLINE_RETRY_DELAYS_MINUTES = [2, 10, 30];
 export const WAKE_LATE_THRESHOLD_MS = 60_000;
 export const HEARTBEAT_INTERVAL_MS = 20_000;
-export const OFFSCREEN_IDLE_CLOSE_MS = 30_000;
+export const OFFSCREEN_IDLE_CLOSE_MS = 8_000;
 export const SYNC_WEB_LOCK_NAME = 'ucl-moodle-sync';
 
 export const DRIVE_RESUMABLE_CHUNK_BYTES = 8 * 1024 * 1024; // 8 MiB = 8,388,608 B (exact multiple of 256 KiB)
@@ -50,13 +55,18 @@ export const STORAGE_KEYS = {
 
 export const PLUGINFILE_ALLOWLIST = [
   '/mod_folder/content/',
+  '/mod_folder/intro/',
   '/mod_resource/content/',
   '/mod_assign/introattachment/',
+  '/mod_assign/intro/',
   '/assignfeedback_file/feedback_files/',
+  '/mod_coursework/',
   '/course/section/',
   '/mod_label/intro/',
   '/mod_page/content/',
+  '/mod_page/intro/',
   '/mod_book/chapter/',
+  '/mod_book/intro/',
 ] as const;
 
 export const PLUGINFILE_DENYLIST = [
@@ -166,6 +176,7 @@ export const DEFAULT_CONFIG: SyncConfig = {
   googleDriveFolderId: null,
   googleDriveFolderName: null,
   googleDriveSharedDriveId: null,
+  googleConnected: false,
   googleConnectedEmail: null,
   googleConnectedName: null,
   googleWebClientId: '293867263851-hohbfqmbjavlqit59otllqka40tskhsf.apps.googleusercontent.com',
@@ -178,7 +189,7 @@ export const DEFAULT_CONFIG: SyncConfig = {
   dailyTime: '08:00',
   catchUpOnWakeOrStartup: true,
   notificationsEnabled: true,
-  revisionCheckWindow: '30d',
+  revisionCheckWindow: 'manual_only',
 
   namingPreset: 'clean_mirror',
   generateIndexMd: false,

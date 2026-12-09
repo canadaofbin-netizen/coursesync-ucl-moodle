@@ -41,8 +41,8 @@ function decodeMimeWord(input: string): string {
 export function parseContentDispositionFilename(disposition: string | null | undefined): string | null {
   if (!disposition) return null;
 
-  // 1. RFC 5987 filename*=UTF-8''...
-  const starMatch = disposition.match(/filename\*\s*=\s*(?:UTF-8|utf-8)?''([^;]+)/i);
+  // 1. RFC 5987 filename*=UTF-8'<optional-lang>'...
+  const starMatch = disposition.match(/filename\*\s*=\s*(?:UTF-8|utf-8)?'[^']*'([^;]+)/i);
   if (starMatch?.[1]) {
     try {
       return cleanRawFilename(decodeURIComponent(starMatch[1].trim().replace(/^["']|["']$/g, '')));
@@ -78,9 +78,13 @@ export function parseContentDispositionFilename(disposition: string | null | und
   return null;
 }
 
+const VALID_EXT_RE = /^\.[A-Za-z0-9]{1,10}$/;
+
 /**
- * Splits a filename strictly at `lastIndexOf('.')`, trimming trailing spaces before
- * the extension (e.g., `"BASC0047 Lecture 5 .pptx"` -> stem `"BASC0047 Lecture 5"`, ext `".pptx"`).
+ * Splits a filename strictly at `lastIndexOf('.')` when the trailing part is a genuine
+ * short extension (1-10 alphanumeric chars), trimming trailing spaces before the extension
+ * (e.g., `"BASC0047 Lecture 5 .pptx"` -> stem `"BASC0047 Lecture 5"`, ext `".pptx"`).
+ * Prevents titles like `"Dr. Smith Lecture Notes"` from turning 70 chars into a fake extension.
  */
 export function splitFilenameExt(filename: string): { stem: string; ext: string } {
   const trimmed = filename.trim();
@@ -88,8 +92,11 @@ export function splitFilenameExt(filename: string): { stem: string; ext: string 
   if (dot <= 0 || dot === trimmed.length - 1) {
     return { stem: trimmed, ext: '' };
   }
-  const stem = trimmed.slice(0, dot).trimEnd();
   const rawExt = trimmed.slice(dot).trim();
+  if (!VALID_EXT_RE.test(rawExt)) {
+    return { stem: trimmed, ext: '' };
+  }
+  const stem = trimmed.slice(0, dot).trimEnd();
   // Preserve original casing for code/dataset extensions; normalize common doc/media extensions safely
   const ext = PRESERVED_DATASET_EXTENSIONS.has(rawExt.toLowerCase()) ? rawExt : rawExt;
   return { stem, ext };
@@ -166,6 +173,15 @@ export function extractS3ObjectKey(finalUrl: string): string | null {
   }
 }
 
+function guardWindowsReservedName(base: string, suffix: string): string {
+  const firstDot = base.indexOf('.');
+  const lead = (firstDot > 0 ? base.slice(0, firstDot) : base).trim();
+  if (WINDOWS_RESERVED_NAMES.has(lead.toUpperCase())) {
+    return firstDot > 0 ? `${lead}${suffix}${base.slice(firstDot)}` : `${lead}${suffix}`;
+  }
+  return base;
+}
+
 /**
  * Sanitizes a single path segment (folder name or filename) across Windows, macOS, and Linux.
  */
@@ -175,6 +191,7 @@ export function sanitizePathSegment(
 ): string {
   const maxLen = options.maxLength ?? MAX_LOCAL_SEGMENT_LENGTH;
   let cleaned = segment
+    .normalize('NFC')
     .replace(/[\x00-\x1f\x7f]/g, '')
     .replace(/[<>:"/\\|?*]+/g, '_')
     .replace(/\s+/g, ' ')
@@ -193,10 +210,7 @@ export function sanitizePathSegment(
   // Strip trailing dots/spaces (Windows forbidden)
   if (options.isFile) {
     const { stem, ext } = splitFilenameExt(cleaned);
-    let safeStem = stem.replace(/[. ]+$/g, '').trim() || 'file';
-    if (WINDOWS_RESERVED_NAMES.has(safeStem.toUpperCase())) {
-      safeStem = `${safeStem}_file`;
-    }
+    let safeStem = guardWindowsReservedName(stem.replace(/[. ]+$/g, '').trim() || 'file', '_file');
     const maxStemLen = Math.max(8, maxLen - ext.length);
     if (safeStem.length > maxStemLen) {
       const suffixMatch = safeStem.match(/(_(?:rid\d+|v\d+|Ally))$/i);
@@ -210,15 +224,14 @@ export function sanitizePathSegment(
       } else {
         safeStem = safeStem.slice(0, maxStemLen).replace(/[._ -]+$/g, '');
       }
+      safeStem = guardWindowsReservedName(safeStem || 'file', '_file');
     }
     return `${safeStem}${ext}`;
   } else {
-    let safeDir = cleaned.replace(/[. ]+$/g, '').trim() || 'Folder';
-    if (WINDOWS_RESERVED_NAMES.has(safeDir.toUpperCase())) {
-      safeDir = `${safeDir}_dir`;
-    }
+    let safeDir = guardWindowsReservedName(cleaned.replace(/[. ]+$/g, '').trim() || 'Folder', '_dir');
     if (safeDir.length > maxLen) {
       safeDir = safeDir.slice(0, maxLen).replace(/[._ -]+$/g, '');
+      safeDir = guardWindowsReservedName(safeDir || 'Folder', '_dir');
     }
     return safeDir || 'Folder';
   }
@@ -266,7 +279,10 @@ export function clampRelativePath(
     const coreStem = preservedSuffix ? stem.slice(0, -preservedSuffix.length) : stem;
     const dirPrefixLen = fileIdx > 0 ? segments.slice(0, fileIdx).join('/').length + 1 : 0;
     const availForCore = Math.max(8, maxTotalLength - dirPrefixLen - ext.length - preservedSuffix.length);
-    const trimmedCore = coreStem.slice(0, availForCore).replace(/[._ -]+$/g, '') || 'file';
+    const trimmedCore = guardWindowsReservedName(
+      coreStem.slice(0, availForCore).replace(/[._ -]+$/g, '') || 'file',
+      '_file'
+    );
     segments[fileIdx] = `${trimmedCore}${preservedSuffix}${ext}`;
   }
 

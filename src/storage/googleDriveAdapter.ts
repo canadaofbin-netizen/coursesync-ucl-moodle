@@ -5,6 +5,7 @@ import {
   MAX_DRIVE_SEGMENT_LENGTH,
 } from '../shared/constants';
 import {
+  clearDriveCacheStore,
   deleteDriveCacheEntry,
   getDriveCacheEntry,
   hasCandidateCopy,
@@ -12,6 +13,7 @@ import {
 } from '../shared/db';
 import { callSwRpc } from '../shared/messaging';
 import { computeBackoffMs, parseRetryAfterMs, sleep } from '../core/rateLimiter';
+import { createTimeoutController } from '../core/sessionDetector';
 import {
   IncrementalSha256,
   computeStringSha256,
@@ -163,30 +165,91 @@ export class GoogleDriveAdapter implements StorageAdapter {
         detail: 'Google Drive is not connected or your token expired. Sign in via Settings.',
       };
     }
+
+    // Verify selected root folder still exists, is not trashed, and allows creating files
+    try {
+      const metaResp = await this.driveFetch(
+        `${DRIVE_API_BASE}/files/${encodeURIComponent(this.rootFolderId)}?fields=id,trashed,capabilities(canAddChildren)&supportsAllDrives=true`,
+        (tok) => ({
+          method: 'GET',
+          headers: { Authorization: `Bearer ${tok}` },
+        })
+      );
+      if (metaResp.status === 404) {
+        await clearDriveCacheStore().catch(() => {});
+        return {
+          ready: false,
+          reason: 'NO_FOLDER',
+          detail: 'Selected Google Drive folder was deleted or is no longer accessible. Pick a folder in Settings.',
+        };
+      }
+      if (metaResp.ok) {
+        const meta = (await metaResp.json()) as {
+          id?: string;
+          trashed?: boolean;
+          capabilities?: { canAddChildren?: boolean };
+        };
+        if (meta.trashed) {
+          await clearDriveCacheStore().catch(() => {});
+          return {
+            ready: false,
+            reason: 'NO_FOLDER',
+            detail: 'Selected Google Drive folder is in Trash. Restore it or select a new folder in Settings.',
+          };
+        }
+        if (meta.capabilities?.canAddChildren === false) {
+          return {
+            ready: false,
+            reason: 'NO_FOLDER',
+            detail: 'Selected Google Drive folder is read-only. Choose a folder where you have edit access.',
+          };
+        }
+      }
+    } catch (err) {
+      if (err instanceof DriveAuthExpiredError) {
+        return {
+          ready: false,
+          reason: 'NO_AUTH',
+          detail: err.message,
+        };
+      }
+      // Transient network errors shouldn't misreport folder deletion
+    }
+
     return { ready: true };
   }
 
   /**
    * Executes a Google Drive API request with:
    * - Automatic 401 token invalidation & single refresh retry
-   * - HTTP 429 & HTTP 403 (`userRateLimitExceeded` / `rateLimitExceeded`) exponential backoff
-   * - Terminal HTTP 403 `storageQuotaExceeded` immediate halt
+   * - HTTP 429 & HTTP 403 (`userRateLimitExceeded` / `rateLimitExceeded` / `quotaExceeded`) exponential backoff
+   * - Terminal HTTP 403 `storageQuotaExceeded` / `teamDriveFileLimitExceeded` immediate halt
    */
   private async driveFetch(
     url: string,
     initFactory: (token: string) => RequestInit,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options: { retryServerErrors?: boolean; timeoutMs?: number } = {}
   ): Promise<Response> {
+    const retryServerErrors = options.retryServerErrors ?? true;
+    const timeoutMs = options.timeoutMs ?? 45_000;
+
     let token = await this.tokenProvider.getAccessToken(false);
     if (!token) throw new DriveAuthExpiredError();
 
     let refreshedOn401 = false;
 
     for (let attempt = 0; attempt <= MAX_DRIVE_RETRIES; attempt++) {
-      const resp = await this.fetchImpl(url, {
-        ...initFactory(token),
-        signal,
-      });
+      const timeout = createTimeoutController(signal, timeoutMs);
+      let resp: Response;
+      try {
+        resp = await this.fetchImpl(url, {
+          ...initFactory(token),
+          signal: timeout.signal,
+        });
+      } finally {
+        timeout.cleanup();
+      }
 
       if (resp.status === 401 && !refreshedOn401) {
         refreshedOn401 = true;
@@ -198,11 +261,17 @@ export class GoogleDriveAdapter implements StorageAdapter {
 
       if (resp.status === 403) {
         const reason = await parseDriveErrorReason(resp);
-        if (reason === 'storageQuotaExceeded') {
-          throw new DriveQuotaExceededError();
+        if (reason === 'storageQuotaExceeded' || reason === 'teamDriveFileLimitExceeded') {
+          throw new DriveQuotaExceededError(
+            reason === 'teamDriveFileLimitExceeded'
+              ? 'Google Shared Drive file limit reached.'
+              : 'Google Drive storage quota is full.'
+          );
         }
         if (
-          (reason === 'userRateLimitExceeded' || reason === 'rateLimitExceeded') &&
+          (reason === 'userRateLimitExceeded' ||
+            reason === 'rateLimitExceeded' ||
+            reason === 'quotaExceeded') &&
           attempt < MAX_DRIVE_RETRIES
         ) {
           const waitMs =
@@ -212,7 +281,10 @@ export class GoogleDriveAdapter implements StorageAdapter {
         }
       }
 
-      if ((resp.status === 429 || resp.status >= 500) && attempt < MAX_DRIVE_RETRIES) {
+      if (
+        (resp.status === 429 || (retryServerErrors && resp.status >= 500)) &&
+        attempt < MAX_DRIVE_RETRIES
+      ) {
         const waitMs =
           parseRetryAfterMs(resp.headers.get('retry-after')) ?? computeBackoffMs(attempt);
         await sleep(waitMs, signal);
@@ -566,7 +638,9 @@ export class GoogleDriveAdapter implements StorageAdapter {
               },
               body: slice as Uint8Array<ArrayBuffer>,
             }),
-            signal
+            signal,
+            // Avoid 36x retry amplification: let this loop run the `bytes */<total>` recovery probe on 5xx
+            { retryServerErrors: false, timeoutMs: 90_000 }
           );
 
           // CRITICAL: HTTP 308 Resume Incomplete has `resp.ok === false`! Handle BEFORE `!resp.ok`.
@@ -586,9 +660,24 @@ export class GoogleDriveAdapter implements StorageAdapter {
                 localStart = persistedNext - uploadedOffset;
                 continue;
               }
+              // persistedNext <= uploadedOffset: chunk was not stored yet; retry cleanly
+              localStart = 0;
+              if (retry < MAX_DRIVE_RETRIES) {
+                await sleep(computeBackoffMs(retry), signal);
+                continue;
+              }
+              throw new Error(`Google Drive resumable chunk made no progress at byte ${uploadedOffset}`);
             } else {
-              uploadedOffset += payload.byteLength;
-              return;
+              // Per Google Drive Resumable spec, 308 with NO Range header means 0 bytes persisted so far!
+              if (uploadedOffset === 0) {
+                localStart = 0;
+                if (retry < MAX_DRIVE_RETRIES) {
+                  await sleep(computeBackoffMs(retry), signal);
+                  continue;
+                }
+                throw new Error('Google Drive returned HTTP 308 without Range header repeatedly');
+              }
+              throw new Error(`Google Drive returned HTTP 308 without Range at offset ${uploadedOffset}`);
             }
           }
 
@@ -616,35 +705,54 @@ export class GoogleDriveAdapter implements StorageAdapter {
 
           // Query persisted byte offset via `Content-Range: bytes */<total>` after transient error
           await sleep(computeBackoffMs(retry), signal);
-          const probeResp = await this.driveFetch(
-            sessionUri!,
-            (token) => ({
-              method: 'PUT',
-              headers: {
-                Authorization: `Bearer ${token}`,
-                'Content-Range': `bytes */${totalSizeStr}`,
-              },
-            }),
-            signal
-          );
-          if (probeResp.status === 200 || probeResp.status === 201) {
-            const data = (await probeResp.json()) as { id: string };
-            finalFileId = data.id;
-            uploadedOffset += payload.byteLength;
-            return;
-          }
-          if (probeResp.status === 308) {
-            const persistedNext = parseDriveRangeNextOffset(probeResp.headers.get('range'));
-            if (persistedNext !== null && persistedNext >= uploadedOffset) {
-              const targetNext = uploadedOffset + payload.byteLength;
-              if (persistedNext >= targetNext) {
-                uploadedOffset = targetNext;
-                return;
-              }
-              localStart = persistedNext - uploadedOffset;
+          try {
+            const probeResp = await this.driveFetch(
+              sessionUri!,
+              (token) => ({
+                method: 'PUT',
+                headers: {
+                  Authorization: `Bearer ${token}`,
+                  'Content-Range': `bytes */${totalSizeStr}`,
+                },
+              }),
+              signal,
+              { retryServerErrors: false }
+            );
+            if (probeResp.status === 200 || probeResp.status === 201) {
+              const data = (await probeResp.json()) as { id: string };
+              finalFileId = data.id;
+              uploadedOffset += payload.byteLength;
+              return;
             }
-          } else if (probeResp.status === 404 || probeResp.status === 410) {
-            throw new Error(`Resumable upload session lost during recovery probe (HTTP ${probeResp.status})`);
+            if (probeResp.status === 308) {
+              const rotatedLoc = probeResp.headers.get('location');
+              if (isTrustedGoogleUploadLocation(rotatedLoc)) {
+                sessionUri = rotatedLoc;
+              }
+              const persistedNext = parseDriveRangeNextOffset(probeResp.headers.get('range'));
+              if (persistedNext !== null && persistedNext >= uploadedOffset) {
+                const targetNext = uploadedOffset + payload.byteLength;
+                if (persistedNext >= targetNext) {
+                  uploadedOffset = targetNext;
+                  return;
+                }
+                localStart = persistedNext - uploadedOffset;
+              } else if (persistedNext === null && uploadedOffset === 0) {
+                localStart = 0;
+              }
+            } else if (probeResp.status === 404 || probeResp.status === 410) {
+              throw new Error(`Resumable upload session lost during recovery probe (HTTP ${probeResp.status})`);
+            }
+          } catch (probeErr) {
+            if (
+              probeErr instanceof DriveQuotaExceededError ||
+              probeErr instanceof DriveAuthExpiredError ||
+              signal?.aborted ||
+              (probeErr instanceof Error && probeErr.message.includes('session lost'))
+            ) {
+              throw probeErr;
+            }
+            // Probe itself hit transient network error; continue remaining retry attempts
           }
         }
       }
@@ -675,6 +783,7 @@ export class GoogleDriveAdapter implements StorageAdapter {
 
     if (source.restStream) {
       const reader = source.restStream.getReader();
+      let streamCompleted = false;
       try {
         while (true) {
           if (signal?.aborted) {
@@ -682,7 +791,10 @@ export class GoogleDriveAdapter implements StorageAdapter {
             throw signal.reason ?? new DOMException('Aborted', 'AbortError');
           }
           const { done, value } = await reader.read();
-          if (done) break;
+          if (done) {
+            streamCompleted = true;
+            break;
+          }
           if (value && value.byteLength > 0) {
             if (chunkLen === DRIVE_RESUMABLE_CHUNK_BYTES) {
               await sendChunk(chunkBuf, false);
@@ -693,6 +805,9 @@ export class GoogleDriveAdapter implements StorageAdapter {
           }
         }
       } finally {
+        if (!streamCompleted) {
+          await reader.cancel().catch(() => {});
+        }
         reader.releaseLock();
       }
     }

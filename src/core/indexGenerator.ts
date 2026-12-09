@@ -13,6 +13,10 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+function escapeMarkdownCodeCell(val: string): string {
+  return val.replace(/\|/g, '\\|').replace(/`/g, "'");
+}
+
 /**
  * Builds deterministic per-course `INDEX.md` with an inventory-only hash
  * (excluding volatile timestamps so unchanged days skip rewriting the file).
@@ -60,7 +64,7 @@ export function buildCourseIndexMarkdown(
           : e.allyPdfStatus === 'pending_retry'
             ? 'Pending'
             : '-';
-    lines.push(`| \`${relFromCourse}\` | ${formatBytes(e.bytesWritten)} | ${allyBadge} | ${shaPrefix} |`);
+    lines.push(`| \`${escapeMarkdownCodeCell(relFromCourse)}\` | ${formatBytes(e.bytesWritten)} | ${allyBadge} | ${shaPrefix} |`);
     fingerprintParts.push(`${e.relativePath}|${e.sha256 ?? ''}|${e.allyPdfStatus}|${e.allySha256 ?? ''}`);
 
     if (e.allyPdfStatus === 'synced' && e.allyRelativePath) {
@@ -68,7 +72,7 @@ export function buildCourseIndexMarkdown(
         ? e.allyRelativePath.slice(courseRootFolder.length + 1)
         : e.allyRelativePath;
       lines.push(
-        `| \`${allyRel}\` | *(Ally PDF)* | Tagged | ${e.allySha256 ? `\`${e.allySha256.slice(0, 12)}\`` : '-'} |`
+        `| \`${escapeMarkdownCodeCell(allyRel)}\` | *(Ally PDF)* | Tagged | ${e.allySha256 ? `\`${e.allySha256.slice(0, 12)}\`` : '-'} |`
       );
     }
   }
@@ -84,7 +88,7 @@ export function buildCourseIndexMarkdown(
  * Builds deterministic master `INDEX.md` and `99_System_and_Reports/00_COURSE_MATERIALS_MASTER_MANIFEST.md`.
  */
 export function buildMasterIndexAndManifest(
-  courses: Array<{ course: DiscoveredCourse; rootFolder: string }>,
+  courses: Array<{ course: DiscoveredCourse; rootFolder: string; effectiveCategory?: 'credit' | 'support' }>,
   allEntries: SyncJournalEntry[],
   nowIso = new Date().toISOString()
 ): { masterIndex: GeneratedMarkdownDoc; masterManifest: GeneratedMarkdownDoc } {
@@ -101,8 +105,8 @@ export function buildMasterIndexAndManifest(
       courses.map((c) => `${c.course.id}:${c.rootFolder}`).join('\n')
   );
 
-  const credit = courses.filter((c) => c.course.categoryType === 'credit');
-  const support = courses.filter((c) => c.course.categoryType === 'support');
+  const credit = courses.filter((c) => (c.effectiveCategory ?? c.course.categoryType) === 'credit');
+  const support = courses.filter((c) => (c.effectiveCategory ?? c.course.categoryType) === 'support');
 
   const masterLines: string[] = [
     '---',

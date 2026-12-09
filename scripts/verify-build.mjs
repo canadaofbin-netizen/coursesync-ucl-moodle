@@ -34,6 +34,9 @@ if (allPerms.includes('tabs')) errors.push('Unused "tabs" permission must not be
 if ((target === 'cws' || target === 'edge') && 'key' in manifest) {
   errors.push(`"key" must be stripped for target=${target}`);
 }
+if (target === 'edge' && 'oauth2' in manifest) {
+  errors.push(`"oauth2" must be omitted for target=edge (Edge uses launchWebAuthFlow Web Client ID)`);
+}
 
 // 3. Validate all referenced files exist in dist/
 const referenced = [
