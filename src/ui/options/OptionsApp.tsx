@@ -15,7 +15,7 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import { DEFAULT_CONFIG } from '../../shared/constants';
+import { DEFAULT_CONFIG, PRIVACY_POLICY_URL } from '../../shared/constants';
 import {
   clearFsaaRootHandle,
   clearSyncCachesOnly,
@@ -62,6 +62,7 @@ export const OptionsApp: React.FC = () => {
   );
 
   const isRegrantMode = new URLSearchParams(window.location.search).get('action') === 'regrant-fsaa';
+  const isGDriveEnabled = typeof __ENABLE_GDRIVE__ === 'undefined' ? true : __ENABLE_GDRIVE__;
 
   const showToast = (kind: 'success' | 'warn' | 'danger', text: string) => {
     setToast({ kind, text });
@@ -447,35 +448,45 @@ export const OptionsApp: React.FC = () => {
             </div>
           </div>
 
-          <div
-            className={`radio-card ${config.destinationMode === 'google_drive' ? 'selected' : ''}`}
-            onClick={() => void updateConfig({ destinationMode: 'google_drive' })}
-          >
-            <div className="row-between">
-              <div className="row">
-                <Cloud size={18} color="#2563eb" />
-                <strong>Mode A — Google Drive Folder (`drive.file` + Google Picker)</strong>
+          {isGDriveEnabled && (
+            <div
+              className={`radio-card ${config.destinationMode === 'google_drive' ? 'selected' : ''}`}
+              onClick={() => void updateConfig({ destinationMode: 'google_drive' })}
+            >
+              <div className="row-between">
+                <div className="row">
+                  <Cloud size={18} color="#2563eb" />
+                  <strong>Mode A — Google Drive Folder (drive.file + Google Picker)</strong>
+                </div>
+                <span
+                  className={`badge ${
+                    config.googleConnected || config.googleConnectedEmail
+                      ? 'badge-success'
+                      : 'badge-idle'
+                  }`}
+                >
+                  {config.googleConnectedEmail
+                    ? `Connected: ${config.googleConnectedEmail}`
+                    : config.googleConnected
+                      ? 'Connected'
+                      : 'Not Connected'}
+                </span>
               </div>
-              <span
-                className={`badge ${
-                  config.googleConnected || config.googleConnectedEmail
-                    ? 'badge-success'
-                    : 'badge-idle'
-                }`}
-              >
-                {config.googleConnectedEmail
-                  ? `Connected: ${config.googleConnectedEmail}`
-                  : config.googleConnected
-                    ? 'Connected'
-                    : 'Not Connected'}
-              </span>
-            </div>
-            <p className="muted" style={{ margin: '6px 0 10px' }}>
-              100% unattended 8 MiB Resumable Uploads directly to your Google Drive (My Drive or
-              Shared Drives). Uses strictly the non-sensitive <code>drive.file</code> scope (can
-              only access folders &amp; files created or selected via CourseSync — never your other
-              Drive files; zero relay servers).
-            </p>
+              <p className="muted" style={{ margin: '6px 0 10px' }}>
+                Unattended daily uploads directly to your own Google Drive (My Drive or Shared
+                Drives). Uses strictly the least-privilege <code>drive.file</code> scope — CourseSync
+                can only access folders &amp; files it creates or that you select, never your other
+                Drive files.{' '}
+                <a
+                  href={PRIVACY_POLICY_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(e) => e.stopPropagation()}
+                  style={{ color: '#2563eb' }}
+                >
+                  Privacy Policy &amp; Google Limited Use
+                </a>
+              </p>
             <div className="col" style={{ gap: 8 }} onClick={(e) => e.stopPropagation()}>
               <div className="row" style={{ flexWrap: 'wrap' }}>
                 {!(config.googleConnected || config.googleConnectedEmail) ? (
@@ -534,8 +545,8 @@ export const OptionsApp: React.FC = () => {
               )}
 
               <details style={{ marginTop: 4 }}>
-                <summary className="muted" style={{ cursor: 'pointer', fontWeight: 600 }}>
-                  Advanced GCP / Hosted Picker &amp; Non-Chrome OAuth Settings
+                <summary className="muted" style={{ cursor: 'pointer', fontSize: 12 }}>
+                  Developer / Self-Hosting Overrides (Not needed for normal use)
                 </summary>
                 <div className="col" style={{ gap: 8, marginTop: 8, maxWidth: 520 }}>
                   <label className="muted">
@@ -569,6 +580,7 @@ export const OptionsApp: React.FC = () => {
                   <label className="muted">
                     Google Picker API Key (restricted strictly to Google Picker API)
                     <input
+                      type="password"
                       className="input"
                       placeholder="AIza..."
                       value={config.googlePickerApiKey}
@@ -594,6 +606,7 @@ export const OptionsApp: React.FC = () => {
               </details>
             </div>
           </div>
+          )}
         </div>
       )}
 
@@ -794,7 +807,7 @@ export const OptionsApp: React.FC = () => {
           </div>
 
           <div className="card col" style={{ gap: 10 }}>
-            <strong>Blackboard Ally (`A↓`) Tagged PDF Dual-Format Conversion</strong>
+            <strong>Blackboard Ally (A↓) Tagged PDF Dual-Format Conversion</strong>
             <label className="row" style={{ cursor: 'pointer' }}>
               <input
                 type="checkbox"
@@ -875,26 +888,8 @@ export const OptionsApp: React.FC = () => {
       {activeTab === 'logs' && (
         <div className="col" style={{ gap: 14 }}>
           <div className="card col" style={{ gap: 10 }}>
-            <strong>Migration Tool: Import Legacy <code>.moodle_rid_cache.json</code></strong>
-            <span className="muted">
-              Migrating from Python <code>ucl_sync.py</code>? Paste your{' '}
-              <code>.moodle_rid_cache.json</code> below to mark existing resource IDs as already
-              synced (<code>source: legacy_import</code>) without re-downloading duplicates.
-            </span>
-            <textarea
-              className="textarea"
-              placeholder='{"8850997": "BASC0047 Lecture 5 .pptx", ...}'
-              value={ridJsonInput}
-              onChange={(e) => setRidJsonInput(e.target.value)}
-            />
-            <div className="row">
-              <button
-                className="btn btn-primary btn-sm"
-                disabled={!ridJsonInput.trim()}
-                onClick={() => void handleImportRidJson()}
-              >
-                <Upload size={13} /> Import Resource IDs
-              </button>
+            <strong>Maintenance &amp; Tools</strong>
+            <div className="row" style={{ flexWrap: 'wrap' }}>
               <button
                 className="btn btn-sm"
                 onClick={() => {
@@ -916,6 +911,32 @@ export const OptionsApp: React.FC = () => {
                 <Trash2 size={13} /> Reset All Data
               </button>
             </div>
+            <details style={{ marginTop: 4 }}>
+              <summary className="muted" style={{ cursor: 'pointer', fontSize: 12 }}>
+                Migrating from Python <code>ucl_sync.py</code>? Import legacy <code>.moodle_rid_cache.json</code>
+              </summary>
+              <div className="col" style={{ gap: 8, marginTop: 8 }}>
+                <span className="muted">
+                  Paste your <code>.moodle_rid_cache.json</code> below to mark existing resource IDs
+                  as already synced without re-downloading duplicates.
+                </span>
+                <textarea
+                  className="textarea"
+                  placeholder='{"8850997": "BASC0047 Lecture 5 .pptx", ...}'
+                  value={ridJsonInput}
+                  onChange={(e) => setRidJsonInput(e.target.value)}
+                />
+                <div className="row">
+                  <button
+                    className="btn btn-primary btn-sm"
+                    disabled={!ridJsonInput.trim()}
+                    onClick={() => void handleImportRidJson()}
+                  >
+                    <Upload size={13} /> Import Resource IDs
+                  </button>
+                </div>
+              </div>
+            </details>
           </div>
 
           <div className="card col" style={{ gap: 10 }}>

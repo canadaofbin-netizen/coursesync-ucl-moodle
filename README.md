@@ -28,7 +28,8 @@
 ## Build & Verification Commands
 ```bash
 npm run typecheck          # Strict TypeScript check
-npm run test               # Full Vitest unit, UI & regression suite (47 tests)
+npm run test                    # Full Vitest unit, UI, hardening & multi-env matrix suite (54 tests)
+node scripts/test-env-matrix.mjs # 8-cell build env-var & CWS/OAuth negative compliance verifier
 npm run build:dev          # Development build (optional .env.local CWS key)
 npm run build:cws          # Production Chrome Web Store build (strips "key")
 npm run build:edge         # Production Microsoft Edge Add-ons build (strips "key")

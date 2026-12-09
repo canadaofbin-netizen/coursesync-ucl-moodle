@@ -17,6 +17,7 @@ jobs:
       - run: npm install --no-audit --no-fund
       - run: npm run typecheck
       - run: npm run test
+      - run: node scripts/test-env-matrix.mjs
       - run: npm run build:cws && node scripts/verify-build.mjs --target=cws
       - run: npm run build:edge && node scripts/verify-build.mjs --target=edge
       - run: npm run build:dev && node scripts/verify-build.mjs --target=dev

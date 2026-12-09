@@ -75,6 +75,7 @@ export class DownloadsAdapter implements StorageAdapter {
   readonly maxRelativePathLength: number;
   private readonly rootSubfolder: string;
   private readonly transport: DownloadsRpcTransport;
+  private downloadsUiSuppressed = false;
 
   constructor(rootSubfolder: string, transport: DownloadsRpcTransport) {
     this.rootSubfolder = sanitizePathSegment(rootSubfolder || 'UCL_Moodle_Sync', { maxLength: 35 });
@@ -90,12 +91,23 @@ export class DownloadsAdapter implements StorageAdapter {
     return { ready: true };
   }
 
-  async beginBatch(): Promise<void> {
+  private async suppressDownloadsUiOnce(): Promise<void> {
+    if (this.downloadsUiSuppressed) return;
+    this.downloadsUiSuppressed = true;
     await this.transport.setDownloadsUi(false).catch(() => {});
   }
 
+  async beginBatch(): Promise<void> {
+    // Lazy suppression: do NOT hide Chrome's download shelf until an actual file write occurs
+    // so 0-new-file mornings never interfere with the user's normal browser downloads!
+    this.downloadsUiSuppressed = false;
+  }
+
   async endBatch(): Promise<void> {
-    await this.transport.setDownloadsUi(true).catch(() => {});
+    if (this.downloadsUiSuppressed) {
+      this.downloadsUiSuppressed = false;
+      await this.transport.setDownloadsUi(true).catch(() => {});
+    }
   }
 
   async fileExists(_relativePath: string, remoteId?: string): Promise<boolean> {
@@ -149,6 +161,7 @@ export class DownloadsAdapter implements StorageAdapter {
     const fullFilename = `${this.rootSubfolder}/${relativePath}`.replace(/\/+/g, '/');
 
     try {
+      await this.suppressDownloadsUiOnce();
       const res = await this.transport.downloadBlob({
         requestId,
         blobUrl,
@@ -241,6 +254,7 @@ export class DownloadsAdapter implements StorageAdapter {
 
       const requestId = crypto.randomUUID();
       const fullFilename = `${this.rootSubfolder}/${relativePath}`.replace(/\/+/g, '/');
+      await this.suppressDownloadsUiOnce();
       const res = await this.transport.downloadBlob(
         {
           requestId,

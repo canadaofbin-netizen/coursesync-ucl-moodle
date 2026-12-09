@@ -57,7 +57,7 @@ export class FsaaAdapter implements StorageAdapter {
         await keysIter.next();
       }
     } catch (err) {
-      const name = err instanceof Error ? err.name : '';
+      const name = (err as { name?: string } | null)?.name ?? '';
       if (name === 'NotFoundError') {
         return {
           ready: false,

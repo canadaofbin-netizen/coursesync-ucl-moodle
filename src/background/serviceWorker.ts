@@ -2,6 +2,7 @@ import {
   ALARM_DAILY_SYNC,
   ALARM_OFFLINE_RETRY,
   ALARM_WAKE_STABILIZE,
+  AUTH_NOTIF_COOLDOWN_MS,
   DEFAULT_CONFIG,
   INITIAL_PROGRESS,
   MOODLE_COURSES_URL,
@@ -172,6 +173,20 @@ async function saveProgress(
     await updateActionBadge(next);
     return next;
   });
+}
+
+async function shouldShowThrottledAuthNotification(): Promise<boolean> {
+  const res = await chrome.storage.local.get(STORAGE_KEYS.LAST_AUTH_NOTIF_AT);
+  const lastAt = Number(res[STORAGE_KEYS.LAST_AUTH_NOTIF_AT] ?? 0);
+  if (Date.now() - lastAt < AUTH_NOTIF_COOLDOWN_MS) {
+    return false;
+  }
+  await chrome.storage.local.set({ [STORAGE_KEYS.LAST_AUTH_NOTIF_AT]: Date.now() });
+  return true;
+}
+
+async function clearAuthNotificationThrottle(): Promise<void> {
+  await chrome.storage.local.remove(STORAGE_KEYS.LAST_AUTH_NOTIF_AT).catch(() => {});
 }
 
 async function getPendingDownloads(): Promise<Record<string, PendingDownloadRecord>> {
@@ -652,7 +667,7 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
           },
           true
         );
-        if (config.notificationsEnabled) {
+        if (config.notificationsEnabled && (await shouldShowThrottledAuthNotification())) {
           const isCf = rawMsg.reason === 'needs_verification';
           await chrome.notifications.create(NOTIF_AUTH_ID, {
             type: 'basic',
@@ -704,6 +719,9 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
         } else {
           await chrome.storage.session.set({ [STORAGE_KEYS.RETRY_ATTEMPT]: 0 });
           await chrome.alarms.clear(ALARM_OFFLINE_RETRY);
+          if (rawMsg.result.status === 'up_to_date') {
+            await clearAuthNotificationThrottle();
+          }
           if (
             config.notificationsEnabled &&
             rawMsg.result.mode === 'sync' &&

@@ -10,7 +10,7 @@ import {
   Settings,
   Square,
 } from 'lucide-react';
-import { DEFAULT_CONFIG, INITIAL_PROGRESS } from '../../shared/constants';
+import { DEFAULT_CONFIG, INITIAL_PROGRESS, PRIVACY_POLICY_URL } from '../../shared/constants';
 import { sendUiMessage } from '../../shared/messaging';
 import type { SyncConfig, SyncProgressState } from '../../shared/types';
 
@@ -121,13 +121,25 @@ export const PopupApp: React.FC = () => {
     }
   }, []);
 
+  const isRunning = progress.status === 'running' || progress.status === 'scanning';
+
   useEffect(() => {
     void refresh();
-    const timer = setInterval(() => void refresh(), 1200);
-    return () => clearInterval(timer);
+    const onStorageChanged = () => {
+      void refresh();
+    };
+    chrome.storage?.onChanged?.addListener(onStorageChanged);
+    return () => {
+      chrome.storage?.onChanged?.removeListener(onStorageChanged);
+    };
   }, [refresh]);
 
-  const isRunning = progress.status === 'running' || progress.status === 'scanning';
+  // Zero idle CPU polling: poll only while a sync/scan is actively running
+  useEffect(() => {
+    if (!isRunning) return;
+    const timer = setInterval(() => void refresh(), 1000);
+    return () => clearInterval(timer);
+  }, [isRunning, refresh]);
   const pct =
     progress.totalItems > 0
       ? Math.min(100, Math.round((progress.completedItems / progress.totalItems) * 100))
@@ -312,6 +324,18 @@ export const PopupApp: React.FC = () => {
         </div>
       )}
 
+      {/* Calm Day-0 Set-and-Forget Welcome */}
+      {!isRunning && progress.status === 'idle' && progress.lastSuccessAt === null && (
+        <div className="card col" style={{ gap: 4, background: '#f8fafc' }}>
+          <strong style={{ fontSize: 12 }}>Ready for automatic daily sync</strong>
+          <span className="muted" style={{ fontSize: 11.5 }}>
+            {config.scheduleEnabled
+              ? `Checks UCL Moodle daily at ${config.dailyTime} and organizes new files into ${destLabel} automatically.`
+              : `Click Sync Now to organize your UCL Moodle files into ${destLabel}.`}
+          </span>
+        </div>
+      )}
+
       {/* Primary Action Buttons */}
       <div className="row">
         {!isRunning ? (
@@ -404,6 +428,20 @@ export const PopupApp: React.FC = () => {
         <button className="btn btn-sm" onClick={() => chrome.runtime.openOptionsPage()}>
           <Settings size={13} /> Settings
         </button>
+      </div>
+      <div
+        className="row-between muted"
+        style={{ fontSize: 10.5, borderTop: '1px solid #e2e8f0', paddingTop: 6 }}
+      >
+        <span>100% On-Device • Zero Servers</span>
+        <a
+          href={PRIVACY_POLICY_URL}
+          target="_blank"
+          rel="noopener noreferrer"
+          style={{ color: '#2563eb', textDecoration: 'none' }}
+        >
+          Privacy Policy
+        </a>
       </div>
     </div>
   );

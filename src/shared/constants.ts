@@ -34,8 +34,11 @@ export const ALARM_OFFLINE_RETRY = 'offline-retry-sync';
 export const OFFLINE_RETRY_DELAYS_MINUTES = [2, 10, 30];
 export const WAKE_LATE_THRESHOLD_MS = 60_000;
 export const HEARTBEAT_INTERVAL_MS = 20_000;
-export const OFFSCREEN_IDLE_CLOSE_MS = 8_000;
+export const OFFSCREEN_IDLE_CLOSE_MS = 5_000;
 export const SYNC_WEB_LOCK_NAME = 'ucl-moodle-sync';
+export const PRIVACY_POLICY_URL =
+  'https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/privacy.html';
+export const AUTH_NOTIF_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 
 export const DRIVE_RESUMABLE_CHUNK_BYTES = 8 * 1024 * 1024; // 8 MiB = 8,388,608 B (exact multiple of 256 KiB)
 export const DRIVE_SIMPLE_UPLOAD_MAX_BYTES = 5 * 1024 * 1024; // 5 MiB
@@ -49,6 +52,7 @@ export const STORAGE_KEYS = {
   PENDING_DOWNLOADS: 'coursesync_pending_downloads_v1',
   RETRY_ATTEMPT: 'coursesync_retry_attempt_v1',
   LAST_SUCCESS_AT: 'coursesync_last_success_at_v1',
+  LAST_AUTH_NOTIF_AT: 'coursesync_last_auth_notif_at_v1',
   WEB_AUTH_TOKEN: 'coursesync_web_auth_token_v1',
   PICKER_NONCES: 'coursesync_picker_nonces_v1',
 } as const;
