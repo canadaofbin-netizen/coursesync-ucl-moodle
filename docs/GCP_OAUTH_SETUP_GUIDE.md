@@ -4,10 +4,19 @@ This guide walks through configuring the **\$0 Google Cloud Platform (GCP)** res
 
 ---
 
-## Live Hosted Pages (Already Deployed — \$0 via GitHub Pages)
-- **Homepage:** `https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/`
+## Live Deployed & Configured Resources (\$0 Free Tier)
+- **Root Site (Search Console Verified):** `https://canadaofbin-netizen.github.io/`
+- **Homepage (Search Console Verified):** `https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/`
 - **Privacy Policy:** `https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/privacy.html`
 - **Google Picker Page:** `https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/picker.html`
+- **GCP Project:** `CourseSync UCL Moodle` (`project_id`: `coursesync-ucl-moodle`, **Project Number / Picker `appId`**: `293867263851`)
+- **Enabled APIs:** `Google Drive API` (`drive.googleapis.com`), `Google Picker API` (`picker.googleapis.com`)
+- **OAuth Publishing Status:** **`In production`** — Google confirmed: *"Verification is not required since your app is not requesting any sensitive or restricted scopes"* (only `https://www.googleapis.com/auth/drive.file`, zero CASA audit)
+- **Chrome Extension OAuth Client ID (Dev/Pinned Key `ihdjdhmhjpcillaemfepegfbgjbpjoef`):** `293867263851-67t1fhups00b54na2ccggl6kig1v4bc5.apps.googleusercontent.com`
+- **Web Application OAuth Client ID (Edge / Brave / Whale fallback):** `293867263851-hohbfqmbjavlqit59otllqka40tskhsf.apps.googleusercontent.com`
+- **Google Picker API Key:** Created (`CourseSync Google Picker Key`), strictly restricted to `Google Picker API` + HTTP referrers `https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/*` and `https://docs.google.com/*`, injected locally at build time via gitignored `.env.local` (never committed to GitHub).
+
+> **Note when publishing to Chrome Web Store / Edge Add-ons Store:** Once a store assigns a final store Extension ID (different from the dev unpacked ID `ihdjdhmhjpcillaemfepegfbgjbpjoef`), add a Chrome Extension OAuth Client ID for the CWS Item ID and append `https://<store-ext-id>.chromiumapp.org/` to the Web Application Client ID's Authorized Redirect URIs.
 
 ---
 
