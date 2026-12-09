@@ -5,6 +5,7 @@ import {
   HTML_STREAM_HEADER_BYTES,
   STREAM_HEADER_BYTES,
   STREAM_STALL_TIMEOUT_MS,
+  resolveFetch,
 } from '../shared/constants';
 import type { SyncJournalEntry } from '../shared/types';
 import type { StreamSource } from '../storage/adapter';
@@ -233,14 +234,15 @@ function parseContentLength(headers: Headers): number | null {
  */
 export async function probeResourceMetadata(
   url: string,
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl?: typeof fetch,
   parentSignal?: AbortSignal,
   fallbackName?: string
 ): Promise<ResourceProbeResult> {
+  const safeFetch = resolveFetch(fetchImpl);
   const { controller, signal, cleanup } = createTimeoutController(parentSignal, FETCH_TIMEOUT_MS);
 
   try {
-    const resp = await fetchImpl(url, {
+    const resp = await safeFetch(url, {
       method: 'GET',
       credentials: 'include',
       redirect: 'follow',
@@ -348,7 +350,7 @@ export async function probeResourceMetadata(
     if (parentSignal?.aborted) throw err;
 
     // Catch-path MV3 disambiguation for unpermitted cross-origin redirect TypeErrors
-    const disambig = await disambiguateFetchError(url, fetchImpl, parentSignal);
+    const disambig = await disambiguateFetchError(url, safeFetch, parentSignal);
     if (disambig.status === 'NEEDS_LOGIN') {
       throw new SyncAuthError('needs_login', disambig.url, disambig.detail ?? 'Session expired');
     }
@@ -423,7 +425,7 @@ export async function openValidatedDownloadStream(options: {
   fetchImpl?: typeof fetch;
   signal?: AbortSignal;
 }): Promise<OpenedDownloadStream | { skipped: 'external_redirect' | 'invalid_header' | 'http_error'; reason: string }> {
-  const fetchImpl = options.fetchImpl ?? fetch;
+  const fetchImpl = resolveFetch(options.fetchImpl);
 
   const connectTimeout = createTimeoutController(options.signal, FETCH_TIMEOUT_MS);
   let resp: Response;

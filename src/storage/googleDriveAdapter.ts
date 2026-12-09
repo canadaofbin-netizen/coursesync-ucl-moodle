@@ -3,6 +3,7 @@ import {
   DRIVE_SIMPLE_UPLOAD_MAX_BYTES,
   MAX_DRIVE_RELATIVE_PATH_LENGTH,
   MAX_DRIVE_SEGMENT_LENGTH,
+  resolveFetch,
 } from '../shared/constants';
 import {
   clearDriveCacheStore,
@@ -96,12 +97,13 @@ async function parseDriveErrorReason(resp: Response): Promise<string | null> {
 export async function createDefaultDriveRootFolder(
   accessToken: string,
   folderName = 'UCL_Moodle_Sync',
-  fetchImpl: typeof fetch = fetch
+  fetchImpl?: typeof fetch
 ): Promise<{ id: string; name: string }> {
+  const safeFetch = resolveFetch(fetchImpl);
   // Reuse existing app-created folder of same name in My Drive root if already present
   const q = `name = '${escapeDriveQueryValue(folderName)}' and 'root' in parents and mimeType = '${DRIVE_FOLDER_MIME}' and trashed = false`;
   const listUrl = `${DRIVE_API_BASE}/files?q=${encodeURIComponent(q)}&fields=files(id,name)&supportsAllDrives=true&includeItemsFromAllDrives=true`;
-  const listResp = await fetchImpl(listUrl, {
+  const listResp = await safeFetch(listUrl, {
     method: 'GET',
     headers: { Authorization: `Bearer ${accessToken}` },
   });
@@ -112,7 +114,7 @@ export async function createDefaultDriveRootFolder(
     }
   }
 
-  const createResp = await fetchImpl(`${DRIVE_API_BASE}/files?supportsAllDrives=true&fields=id,name`, {
+  const createResp = await safeFetch(`${DRIVE_API_BASE}/files?supportsAllDrives=true&fields=id,name`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${accessToken}`,
@@ -146,7 +148,7 @@ export class GoogleDriveAdapter implements StorageAdapter {
   }) {
     this.rootFolderId = options.rootFolderId;
     this.tokenProvider = options.tokenProvider;
-    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.fetchImpl = resolveFetch(options.fetchImpl);
   }
 
   async checkReady(): Promise<AdapterReadyCheck> {

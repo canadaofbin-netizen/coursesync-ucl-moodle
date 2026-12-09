@@ -1,4 +1,4 @@
-import { MOODLE_AJAX_URL, MOODLE_COURSES_URL } from '../shared/constants';
+import { MOODLE_AJAX_URL, MOODLE_COURSES_URL, resolveFetch } from '../shared/constants';
 import {
   SyncAuthError,
   SyncNetworkError,
@@ -43,7 +43,7 @@ export class MoodleAjaxClient {
   private ajaxBlocked = false;
 
   constructor(options: MoodleAjaxClientOptions = {}) {
-    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.fetchImpl = resolveFetch(options.fetchImpl);
     this.sesskey = options.initialSesskey ?? null;
   }
 

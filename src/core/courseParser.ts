@@ -2,6 +2,7 @@ import {
   MOODLE_ORIGIN,
   PLUGINFILE_ALLOWLIST,
   PLUGINFILE_DENYLIST,
+  resolveFetch,
 } from '../shared/constants';
 import type { DiscoveredItem, ParsedSection } from '../shared/types';
 import {
@@ -571,7 +572,7 @@ export function extractBookChapterUrls(html: string, currentUrl: string): string
  */
 export async function parseCourse(options: ParseCourseOptions): Promise<ParsedCourseResult> {
   const { courseId, includeAssignmentFeedback, ajax, rateLimiter, signal } = options;
-  const fetchImpl = options.fetchImpl ?? fetch;
+  const fetchImpl = resolveFetch(options.fetchImpl);
 
   const courseUrl = `${MOODLE_ORIGIN}/course/view.php?id=${courseId}`;
   const mainPage = await fetchMoodleHtml(courseUrl, rateLimiter, fetchImpl, signal, true);

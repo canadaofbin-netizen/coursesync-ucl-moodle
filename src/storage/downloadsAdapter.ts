@@ -151,11 +151,13 @@ export class DownloadsAdapter implements StorageAdapter {
   async writeText(
     relativePath: string,
     content: string,
-    mimeType = 'text/markdown;charset=utf-8'
+    _mimeType = 'text/markdown;charset=utf-8'
   ): Promise<WriteResult> {
     const bytes = new TextEncoder().encode(content);
     const sha256 = computeStringSha256(content);
-    const blob = new Blob([bytes], { type: mimeType });
+    // Always use application/octet-stream for chrome.downloads blob URLs so Chromium's
+    // EnsureSafeExtension never rewrites .md/.Rmd/.R/.py/.ipynb extensions to .txt.
+    const blob = new Blob([bytes], { type: 'application/octet-stream' });
     const blobUrl = URL.createObjectURL(blob);
     const requestId = crypto.randomUUID();
     const fullFilename = `${this.rootSubfolder}/${relativePath}`.replace(/\/+/g, '/');
@@ -247,9 +249,15 @@ export class DownloadsAdapter implements StorageAdapter {
 
     let blobUrl: string | null = null;
     try {
-      const blob: Blob = opfsHandle
-        ? await opfsHandle.getFile() // Disk-backed File — near-zero RAM footprint
-        : new Blob(memChunks as BlobPart[], { type: source.mimeType });
+      // Always tag chrome.downloads blob URLs with application/octet-stream (zero-copy .slice()
+      // for disk-backed OPFS Files!) so Chromium never rewrites .pptx/.Rmd/.R/.py/.md to .txt.
+      let blob: Blob;
+      if (opfsHandle) {
+        const opfsFile = await opfsHandle.getFile();
+        blob = opfsFile.slice(0, opfsFile.size, 'application/octet-stream');
+      } else {
+        blob = new Blob(memChunks as BlobPart[], { type: 'application/octet-stream' });
+      }
       blobUrl = URL.createObjectURL(blob);
 
       const requestId = crypto.randomUUID();

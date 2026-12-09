@@ -2,6 +2,7 @@ import {
   ALLY_MAX_RETRY_SYNCS,
   COURSE_CATALOG_TTL_MS,
   INITIAL_PROGRESS,
+  resolveFetch,
 } from '../shared/constants';
 import {
   appendSyncLog,
@@ -176,7 +177,7 @@ export class SyncEngine {
   public lastRunHadNetworkError = false;
 
   constructor(private readonly deps: SyncEngineDeps) {
-    this.fetchImpl = deps.fetchImpl ?? fetch;
+    this.fetchImpl = resolveFetch(deps.fetchImpl);
     this.rateLimiter = deps.rateLimiter ?? new RateLimiter();
   }
 

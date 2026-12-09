@@ -482,4 +482,87 @@ describe('Multi-Environment Matrix — Storage Modes, Presets, Browsers, OS, and
       container.remove();
     }
   });
+
+  it('Browser Strict-This Fetch Guard: never throws "Illegal invocation" when globalThis.fetch enforces Window binding', async () => {
+    const origFetch = globalThis.fetch;
+    const strictFetch = function (this: unknown, url: RequestInfo | URL): Promise<Response> {
+      if (this !== globalThis) {
+        throw new TypeError("Failed to execute 'fetch' on 'Window': Illegal invocation");
+      }
+      const s = String(url);
+      if (s.includes('/my/courses.php')) {
+        return Promise.resolve(
+          new Response('<body id="page-my-index"><script>M.cfg={"sesskey":"STRICT_SK","userid":1};</script></body>', {
+            status: 200,
+          })
+        );
+      }
+      if (s.includes('/lib/ajax/service.php')) {
+        return Promise.resolve(
+          new Response(JSON.stringify([{ error: false, data: { courses: [], nextoffset: 0 } }]), { status: 200 })
+        );
+      }
+      if (s.includes('/drive/v3/files/root-strict')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ id: 'root-strict', trashed: false, capabilities: { canAddChildren: true } }), {
+            status: 200,
+          })
+        );
+      }
+      return Promise.resolve(new Response('', { status: 200 }));
+    } as unknown as typeof fetch;
+
+    globalThis.fetch = strictFetch;
+    try {
+      const ajax = new MoodleAjaxClient();
+      const sk = await ajax.ensureSesskey();
+      expect(sk).toBe('STRICT_SK');
+      const courses = await ajax.call<{ courses: unknown[] }>(
+        'core_course_get_enrolled_courses_by_timeline_classification',
+        { classification: 'inprogress', limit: 24, offset: 0 }
+      );
+      expect(courses.courses).toEqual([]);
+
+      const drive = new GoogleDriveAdapter({
+        rootFolderId: 'root-strict',
+        tokenProvider: {
+          getAccessToken: async () => 'strict-tok',
+          invalidateAccessToken: async () => {},
+        },
+      });
+      expect((await drive.checkReady()).ready).toBe(true);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('Chrome Downloads Extension Preservation: tags Blob URLs with application/octet-stream so .Rmd/.md/.pptx are never renamed to .txt', async () => {
+    const capturedTypes: string[] = [];
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = ((blob: Blob) => {
+      capturedTypes.push(blob.type);
+      return 'blob:chrome-extension://test/1';
+    }) as typeof URL.createObjectURL;
+    URL.revokeObjectURL = () => {};
+
+    try {
+      const adapter = new DownloadsAdapter('UCL_Moodle_Sync', {
+        downloadBlob: async () => ({ downloadId: 77, state: 'complete' }),
+        setDownloadsUi: async () => {},
+        searchDownloadExists: async () => true,
+      });
+      await adapter.writeStream('Course/Week1_homework_blank.Rmd', {
+        headerChunk: new TextEncoder().encode('# Rmd homework'),
+        restStream: null,
+        mimeType: 'text/plain; charset=utf-8',
+        expectedBytes: 14,
+      });
+      await adapter.writeText('INDEX.md', '# Master Index', 'text/markdown;charset=utf-8');
+      expect(capturedTypes).toEqual(['application/octet-stream', 'application/octet-stream']);
+    } finally {
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+    }
+  });
 });

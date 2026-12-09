@@ -5,6 +5,7 @@ import {
   DEFAULT_ALLY_BASE_URL,
   DEFAULT_ALLY_CLIENT_ID,
   MOODLE_ORIGIN,
+  resolveFetch,
 } from '../shared/constants';
 import type { AllyPdfStatus } from '../shared/types';
 import { computeBackoffMs, parseRetryAfterMs, sleep } from './rateLimiter';
@@ -272,7 +273,7 @@ export async function requestAllyTaggedPdfUrl(options: {
   signal?: AbortSignal;
 }): Promise<AllyConversionResult> {
   const { contentHash, originalBytes, refreshCourseContext, signal } = options;
-  const fetchImpl = options.fetchImpl ?? fetch;
+  const fetchImpl = resolveFetch(options.fetchImpl);
 
   if (originalBytes > ALLY_MAX_FILE_BYTES) {
     return {
@@ -374,13 +375,14 @@ export async function requestAllyTaggedPdfUrl(options: {
 
 export async function refreshAllyCourseContext(
   courseId: number,
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl?: typeof fetch,
   signal?: AbortSignal
 ): Promise<AllyCourseContext> {
+  const safeFetch = resolveFetch(fetchImpl);
   const url = `${MOODLE_ORIGIN}/course/view.php?id=${courseId}`;
   const timeout = createTimeoutController(signal);
   try {
-    const resp = await fetchImpl(url, {
+    const resp = await safeFetch(url, {
       method: 'GET',
       credentials: 'include',
       redirect: 'manual',

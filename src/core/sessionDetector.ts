@@ -1,4 +1,4 @@
-import { FETCH_TIMEOUT_MS, MOODLE_COURSES_URL, MOODLE_ORIGIN } from '../shared/constants';
+import { FETCH_TIMEOUT_MS, MOODLE_COURSES_URL, MOODLE_ORIGIN, resolveFetch } from '../shared/constants';
 
 export type SessionCheckStatus =
   | 'OK'
@@ -273,12 +273,13 @@ export function inspectMoodleHtmlResponse(
  * avoiding unpermitted cross-origin redirect TypeErrors to login.microsoftonline.com.
  */
 export async function preflightMoodleSession(
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl?: typeof fetch,
   signal?: AbortSignal
 ): Promise<SessionCheckResult> {
+  const safeFetch = resolveFetch(fetchImpl);
   const timeout = createTimeoutController(signal);
   try {
-    const resp = await fetchImpl(MOODLE_COURSES_URL, {
+    const resp = await safeFetch(MOODLE_COURSES_URL, {
       method: 'GET',
       credentials: 'include',
       redirect: 'manual',
@@ -316,10 +317,10 @@ export async function preflightMoodleSession(
  */
 export async function disambiguateFetchError(
   failedUrl: string,
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl?: typeof fetch,
   signal?: AbortSignal
 ): Promise<SessionCheckResult> {
-  const preflight = await preflightMoodleSession(fetchImpl, signal);
+  const preflight = await preflightMoodleSession(resolveFetch(fetchImpl), signal);
   if (preflight.status === 'NEEDS_LOGIN' || preflight.status === 'NEEDS_VERIFICATION') {
     return preflight;
   }

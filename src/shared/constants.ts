@@ -228,3 +228,17 @@ export const INITIAL_PROGRESS: SyncProgressState = {
   bytesDownloaded: 0,
   recentFiles: [],
 };
+
+/**
+ * Browser-safe `fetch` wrapper that preserves `globalThis` (`Window` / `ServiceWorkerGlobalScope`)
+ * binding even when stored on a class instance (`this.fetchImpl(...)`), preventing Chrome's
+ * `TypeError: Failed to execute 'fetch' on 'Window': Illegal invocation`.
+ */
+export const boundGlobalFetch: typeof fetch = (input, init) => globalThis.fetch(input, init);
+
+export function resolveFetch(fetchImpl?: typeof fetch): typeof fetch {
+  if (!fetchImpl || fetchImpl === globalThis.fetch) {
+    return boundGlobalFetch;
+  }
+  return (input, init) => fetchImpl(input, init);
+}

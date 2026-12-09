@@ -1,4 +1,4 @@
-import { DRIVE_SCOPE, STORAGE_KEYS } from '../shared/constants';
+import { DRIVE_SCOPE, STORAGE_KEYS, resolveFetch } from '../shared/constants';
 import type { SyncConfig } from '../shared/types';
 
 export interface StoredWebAuthToken {
@@ -177,9 +177,10 @@ export async function invalidateGoogleAccessToken(staleToken: string): Promise<v
  */
 export async function fetchConnectedGoogleUser(
   accessToken: string,
-  fetchImpl: typeof fetch = fetch
+  fetchImpl?: typeof fetch
 ): Promise<ConnectedGoogleUser> {
-  const resp = await fetchImpl(
+  const safeFetch = resolveFetch(fetchImpl);
+  const resp = await safeFetch(
     'https://www.googleapis.com/drive/v3/about?fields=user(displayName,emailAddress)',
     {
       method: 'GET',
@@ -208,8 +209,9 @@ export async function fetchConnectedGoogleUser(
  */
 export async function disconnectAndRevokeGoogleAuth(
   config: SyncConfig,
-  fetchImpl: typeof fetch = fetch
+  fetchImpl?: typeof fetch
 ): Promise<void> {
+  const safeFetch = resolveFetch(fetchImpl);
   let tokenToRevoke: string | null = null;
   try {
     tokenToRevoke = await getGoogleAccessToken(config, false);
@@ -233,7 +235,7 @@ export async function disconnectAndRevokeGoogleAuth(
 
   if (tokenToRevoke) {
     try {
-      await fetchImpl('https://oauth2.googleapis.com/revoke', {
+      await safeFetch('https://oauth2.googleapis.com/revoke', {
         method: 'POST',
         mode: 'no-cors',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
