@@ -168,10 +168,11 @@ export const DEFAULT_CONFIG: SyncConfig = {
   googleDriveSharedDriveId: null,
   googleConnectedEmail: null,
   googleConnectedName: null,
-  googleWebClientId: '',
+  googleWebClientId: '293867263851-hohbfqmbjavlqit59otllqka40tskhsf.apps.googleusercontent.com',
   googlePickerBaseUrl: 'https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/picker.html',
-  googleGcpProjectNumber: '',
-  googlePickerApiKey: '',
+  googleGcpProjectNumber: '293867263851',
+  googlePickerApiKey:
+    typeof __DEFAULT_PICKER_API_KEY__ !== 'undefined' ? __DEFAULT_PICKER_API_KEY__ : '',
 
   scheduleEnabled: true,
   dailyTime: '08:00',

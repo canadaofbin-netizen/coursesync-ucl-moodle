@@ -49,6 +49,7 @@ async function run() {
     define: {
       __BUILD_TARGET__: JSON.stringify(target),
       __ENABLE_GDRIVE__: JSON.stringify(env.VITE_ENABLE_GDRIVE === 'true'),
+      __DEFAULT_PICKER_API_KEY__: JSON.stringify(env.VITE_GOOGLE_PICKER_API_KEY || ''),
     },
     build: {
       outDir: distDir,
@@ -77,6 +78,7 @@ async function run() {
     define: {
       __BUILD_TARGET__: JSON.stringify(target),
       __ENABLE_GDRIVE__: JSON.stringify(env.VITE_ENABLE_GDRIVE === 'true'),
+      __DEFAULT_PICKER_API_KEY__: JSON.stringify(env.VITE_GOOGLE_PICKER_API_KEY || ''),
     },
     build: {
       outDir: distDir,
