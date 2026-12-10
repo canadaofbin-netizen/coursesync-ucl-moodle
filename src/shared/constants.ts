@@ -36,8 +36,7 @@ export const WAKE_LATE_THRESHOLD_MS = 60_000;
 export const HEARTBEAT_INTERVAL_MS = 20_000;
 export const OFFSCREEN_IDLE_CLOSE_MS = 5_000;
 export const SYNC_WEB_LOCK_NAME = 'ucl-moodle-sync';
-export const PRIVACY_POLICY_URL =
-  'https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/privacy.html';
+export const PRIVACY_POLICY_URL = 'https://coursesync.me/privacy.html';
 export const AUTH_NOTIF_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 
 export const DRIVE_RESUMABLE_CHUNK_BYTES = 8 * 1024 * 1024; // 8 MiB = 8,388,608 B (exact multiple of 256 KiB)
@@ -184,7 +183,7 @@ export const DEFAULT_CONFIG: SyncConfig = {
   googleConnectedEmail: null,
   googleConnectedName: null,
   googleWebClientId: '293867263851-hohbfqmbjavlqit59otllqka40tskhsf.apps.googleusercontent.com',
-  googlePickerBaseUrl: 'https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/picker.html',
+  googlePickerBaseUrl: 'https://coursesync.me/picker.html',
   googleGcpProjectNumber: '293867263851',
   googlePickerApiKey:
     typeof __DEFAULT_PICKER_API_KEY__ !== 'undefined' ? __DEFAULT_PICKER_API_KEY__ : '',

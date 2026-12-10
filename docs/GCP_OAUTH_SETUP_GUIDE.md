@@ -5,18 +5,18 @@ This guide walks through configuring the **\$0 Google Cloud Platform (GCP)** res
 ---
 
 ## Live Deployed & Configured Resources (\$0 Free Tier)
-- **Root Site (Search Console Verified):** `https://canadaofbin-netizen.github.io/`
-- **Homepage (Search Console Verified):** `https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/`
-- **Privacy Policy:** `https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/privacy.html`
-- **Google Picker Page:** `https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/picker.html`
+- **Custom Domain (Namecheap Education Pack, \$0/yr):** `https://coursesync.me/` (`sc-domain:coursesync.me` DNS-verified in Google Search Console)
+- **Homepage:** `https://coursesync.me/` (fallback GitHub Pages mirror: `https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/`)
+- **Privacy Policy:** `https://coursesync.me/privacy.html`
+- **Google Picker Page:** `https://coursesync.me/picker.html`
 - **GCP Project:** `CourseSync UCL Moodle` (`project_id`: `coursesync-ucl-moodle`, **Project Number / Picker `appId`**: `293867263851`)
 - **Enabled APIs:** `Google Drive API` (`drive.googleapis.com`), `Google Picker API` (`picker.googleapis.com`)
 - **OAuth Publishing Status:** **`In production`** — Google confirmed: *"Verification is not required since your app is not requesting any sensitive or restricted scopes"* (only `https://www.googleapis.com/auth/drive.file`, zero CASA audit)
 - **Chrome Extension OAuth Client ID (Dev/Pinned Key `ihdjdhmhjpcillaemfepegfbgjbpjoef`):** `293867263851-67t1fhups00b54na2ccggl6kig1v4bc5.apps.googleusercontent.com`
-- **Web Application OAuth Client ID (Edge / Brave / Whale fallback):** `293867263851-hohbfqmbjavlqit59otllqka40tskhsf.apps.googleusercontent.com`
-- **Google Picker API Key:** Created (`CourseSync Google Picker Key`), strictly restricted to `Google Picker API` + HTTP referrers `https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/*` and `https://docs.google.com/*`, injected locally at build time via gitignored `.env.local` (never committed to GitHub).
+- **Web Application OAuth Client ID (Edge / Brave / Whale fallback):** `293867263851-hohbfqmbjavlqit59otllqka40tskhsf.apps.googleusercontent.com` (Authorized Redirect URIs include both Dev ID `ihdjdhmhjpcillaemfepegfbgjbpjoef` and permanent Microsoft Edge Add-ons Store CRX ID `gnglnkmoiheahjhdnfiljgdplmpnlmla`)
+- **Google Picker API Key:** Created (`CourseSync Google Picker Key`), strictly restricted to `Google Picker API` + HTTP referrers `https://coursesync.me/*`, `https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/*`, and `https://docs.google.com/*`, injected locally at build time via gitignored `.env.local` (never committed to GitHub).
 
-> **Note when publishing to Chrome Web Store / Edge Add-ons Store:** Once a store assigns a final store Extension ID (different from the dev unpacked ID `ihdjdhmhjpcillaemfepegfbgjbpjoef`), add a Chrome Extension OAuth Client ID for the CWS Item ID and append `https://<store-ext-id>.chromiumapp.org/` to the Web Application Client ID's Authorized Redirect URIs.
+> **Note when publishing to Chrome Web Store:** Once CWS assigns its final store Extension ID (different from the dev unpacked ID `ihdjdhmhjpcillaemfepegfbgjbpjoef`), add a Chrome Extension OAuth Client ID for the CWS Item ID and append `https://<cws-ext-id>.chromiumapp.org/` to the Web Application Client ID's Authorized Redirect URIs. (Microsoft Edge Add-ons Store CRX ID `gnglnkmoiheahjhdnfiljgdplmpnlmla` is already registered!)
 
 ---
 
@@ -33,8 +33,8 @@ This guide walks through configuring the **\$0 Google Cloud Platform (GCP)** res
    - **User Type:** External
    - **App Name:** `CourseSync for UCL Moodle (Unofficial)`
    - **Support Email & Developer Contact Email:** your email
-   - **Application Home Page:** `https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/`
-   - **Privacy Policy Link:** `https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/privacy.html`
+   - **Application Home Page:** `https://coursesync.me/`
+   - **Privacy Policy Link:** `https://coursesync.me/privacy.html`
 2. Under **Data Access (Scopes)**:
    - Add **ONLY** `https://www.googleapis.com/auth/drive.file` (Non-Sensitive).
    - Do **NOT** add `drive`, `drive.readonly`, or `userinfo.email` (account display uses `drive/v3/about` under `drive.file` alone!).
@@ -53,7 +53,7 @@ Go to **Google Auth Platform → Clients → Create Client**:
   ```env
   VITE_ENABLE_GDRIVE=true
   VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID=<chrome-ext-client-id>.apps.googleusercontent.com
-  VITE_HOSTED_PICKER_MATCH_PATTERN=https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/*
+  VITE_HOSTED_PICKER_MATCH_PATTERN=https://coursesync.me/*,https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/*
   ```
 
 ### B. Web Application Client ID (Fallback for Edge, Brave & Naver Whale)
@@ -66,14 +66,15 @@ Go to **Google Auth Platform → Clients → Create Client**:
 ## Step 4: Create Restricted Google Picker API Key (\$0)
 Go to **APIs & Services → Credentials → Create Credentials → API Key**:
 1. **API restrictions:** Select **Restrict key** → check **ONLY `Google Picker API`**.
-2. **Application restrictions:** Select **Websites (HTTP referrers)** and add **BOTH**:
+2. **Application restrictions:** Select **Websites (HTTP referrers)** and add:
+   - `https://coursesync.me/*`
    - `https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/*`
    - `https://docs.google.com/*` *(MANDATORY — Google Picker renders inside a `docs.google.com` iframe!)*
 3. Paste the **GCP Project Number** (`appId`) and **Picker API Key** into **CourseSync Settings → Destination → Advanced GCP / Hosted Picker Settings** (or bake defaults into `hosted-pages/picker.html`).
 
 ## Step 5: Phase 3 Public Production Launch (>100 Users)
 - In **Testing** mode (free GitHub Pages), up to **100 test users** work immediately at **\$0**.
-- When ready to publish **"In Production"** for all UCL students without the *"Google hasn't verified this app"* screen:
-  1. Point a low-cost custom domain (~\$10/yr via Cloudflare Registrar) at your \$0 GitHub Pages / Cloudflare Pages site.
-  2. Verify the custom domain in **Google Search Console** (same Google account as GCP Project Owner) and add it under **Authorized Domains**.
-  3. Click **Google Auth Platform → Branding → Verify Branding → Publish Branding** (automated Brand Verification — no CASA audit and no demo video required for `drive.file`).
+- For public production launch without the *"Google hasn't verified this app"* screen:
+  1. Point a custom domain (`coursesync.me`, \$0/yr via GitHub Student Developer Pack / Namecheap Education) at your \$0 GitHub Pages site.
+  2. Verify the custom domain (`sc-domain:coursesync.me`) in **Google Search Console** (same Google account as GCP Project Owner) and add `coursesync.me` under **Authorized Domains**.
+  3. Click **Google Auth Platform → Branding / Verification centre → Verify Branding** (automated Brand Verification — no CASA audit and no demo video required for `drive.file`).

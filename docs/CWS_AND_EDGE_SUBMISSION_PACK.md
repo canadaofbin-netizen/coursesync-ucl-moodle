@@ -12,8 +12,8 @@ All store packages are pre-built and verified inside `release/`:
 - **Short Name:** `CourseSync`
 - **Category:** `Productivity` (or `Education`)
 - **Language:** `English (UK)`
-- **Homepage URL:** `https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/`
-- **Privacy Policy URL:** `https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/privacy.html`
+- **Homepage URL:** `https://coursesync.me/`
+- **Privacy Policy URL:** `https://coursesync.me/privacy.html`
 
 ### Short Summary (<= 132 chars)
 > Unofficial student utility to automatically organize and sync UCL Moodle lecture slides, Ally PDFs, and readings locally or to Drive.
@@ -73,10 +73,10 @@ All store packages are pre-built and verified inside `release/`:
 
 ---
 
-## 5. Free Store Submission Available Today (\$0)
-- **Microsoft Edge Add-ons Partner Center** ([partner.microsoft.com/dashboard/microsoftedge](https://partner.microsoft.com/dashboard/microsoftedge)):
-  - Registration is **100% FREE (\$0)** with any Microsoft Account (no credit card required).
-  - Upload `release/coursesync-ucl-moodle-edge-v0.1.0.zip` directly and paste the metadata above.
+## 5. Store Submission Status
+- **Microsoft Edge Add-ons Partner Center** ([partner.microsoft.com/dashboard/microsoftedge](https://partner.microsoft.com/dashboard/microsoftedge)) — **SUBMITTED (`In review`, \$0 FREE):**
+  - Store ID: `0RDCKDPRBBBZ` | Permanent Edge CRX ID: `gnglnkmoiheahjhdnfiljgdplmpnlmla` (already bound in GCP Web OAuth Client Redirect URIs).
+  - Package uploaded: `release/coursesync-ucl-moodle-edge-v0.1.0.zip` (`Complete`, 0 warnings).
 - **Chrome Web Store Developer Dashboard** ([chrome.google.com/webstore/devconsole](https://chrome.google.com/webstore/devconsole)):
   - Requires a **\$5 one-time** Google developer registration fee (held for your manual approval/payment).
   - Once registered, upload `release/coursesync-ucl-moodle-cws-v0.1.0.zip` directly and paste the metadata above.

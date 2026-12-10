@@ -132,7 +132,9 @@ async function run() {
     }
     if (env.VITE_HOSTED_PICKER_MATCH_PATTERN) {
       manifest.externally_connectable = {
-        matches: [env.VITE_HOSTED_PICKER_MATCH_PATTERN],
+        matches: env.VITE_HOSTED_PICKER_MATCH_PATTERN.split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
       };
     }
   }
