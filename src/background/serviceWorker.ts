@@ -12,12 +12,17 @@ import {
 import { clearAllDbStores, clearDriveCacheStore, clearSyncCachesOnly } from '../shared/db';
 import { KEEPALIVE_PORT_NAME } from '../shared/messaging';
 import type {
+  CoursePreference,
   OffscreenCommand,
+  OffscreenStartResponse,
+  OffscreenSyncActiveResponse,
   PendingDownloadRecord,
   SwRpcRequest,
   SyncConfig,
   SyncProgressState,
+  SyncStatusCode,
   UiToSwMessage,
+  UiTriggerResponse,
 } from '../shared/types';
 import {
   disconnectAndRevokeGoogleAuth,
@@ -35,6 +40,7 @@ import {
 } from './externalBridge';
 import {
   computeNextDailyAlarmTimestamp,
+  generateScheduleJitterMinutes,
   getNextOfflineRetryDelayMinutes,
   isMissedTodaysSchedule,
   isWakeFromSleepAlarm,
@@ -47,8 +53,21 @@ const NOTIF_QUOTA_ID = 'coursesync-drive-quota';
 const NOTIF_DRIVE_AUTH_ID = 'coursesync-drive-auth';
 const NOTIF_COMPLETE_ID = 'coursesync-sync-complete';
 
+/** Session key holding recently finished offscreen run ids (late progress from these is dropped). */
+const FINISHED_RUN_IDS_KEY = 'coursesync_finished_run_ids_v1';
+const MAX_FINISHED_RUN_IDS = 20;
+const EARLY_COMPLETION_TTL_MS = 60_000;
+
+export const SYNC_ALREADY_RUNNING_ERROR = 'A sync is already running.';
+export const DEST_CHANGE_WHILE_SYNCING_ERROR =
+  'Cannot change the destination while a sync is running. Cancel the sync (or wait for it to finish) and try again.';
+
 let creatingOffscreen: Promise<void> | null = null;
 let idleCloseTimer: ReturnType<typeof setTimeout> | null = null;
+/** Bumped on every offscreen dispatch; the idle-close timer re-checks it right before closing. */
+let dispatchGeneration = 0;
+/** Number of RPC_DOWNLOAD_BLOB requests queued or running. */
+let inFlightDownloadRpcs = 0;
 
 // Promise-based serializer queues preventing RMW races on config, progress, and pendingDownloads
 let configQueue: Promise<unknown> = Promise.resolve();
@@ -56,10 +75,44 @@ let progressQueue: Promise<unknown> = Promise.resolve();
 let pendingDownloadsQueue: Promise<unknown> = Promise.resolve();
 
 // In-memory fast-path map for tiny local blob downloads that fire onChanged before storage write finishes
+// Only recorded while an RPC_DOWNLOAD_BLOB is in flight, and entries expire after 60s so unrelated
+// browser downloads can't grow the map forever.
 const earlyCompletedDownloads = new Map<
   number,
-  { state: 'complete' | 'interrupted'; error?: string }
+  { state: 'complete' | 'interrupted'; error?: string; at: number }
 >();
+
+function pruneEarlyCompletedDownloads(now = Date.now()): void {
+  for (const [id, entry] of earlyCompletedDownloads) {
+    if (now - entry.at > EARLY_COMPLETION_TTL_MS) earlyCompletedDownloads.delete(id);
+  }
+}
+
+function isActiveStatus(status: SyncStatusCode): boolean {
+  return status === 'running' || status === 'scanning';
+}
+
+/**
+ * Shallow-merges per-course preference updates into the stored map. Courses not listed in
+ * `updates` are untouched, so a partial map (or a stale engine snapshot) can't drop other edits.
+ */
+export function mergeCoursePreferences(
+  current: Record<number, CoursePreference>,
+  updates: Record<number, Partial<CoursePreference>>,
+  defaultEnabled: (courseId: number) => boolean = () => false
+): Record<number, CoursePreference> {
+  const next: Record<number, CoursePreference> = { ...current };
+  for (const [key, update] of Object.entries(updates)) {
+    const courseId = Number(key);
+    if (!Number.isFinite(courseId) || !update || typeof update !== 'object') continue;
+    const base: CoursePreference = next[courseId] ?? {
+      courseId,
+      enabled: defaultEnabled(courseId),
+    };
+    next[courseId] = { ...base, ...update, courseId };
+  }
+  return next;
+}
 
 function enqueue<T>(queueRef: 'config' | 'progress' | 'downloads', fn: () => Promise<T>): Promise<T> {
   const prev =
@@ -89,7 +142,7 @@ async function saveConfig(patch: Partial<SyncConfig>): Promise<SyncConfig> {
     const jitter =
       patch.scheduleJitterMinutes ??
       current.scheduleJitterMinutes ??
-      Math.floor(Math.random() * 11); // Deterministic per-install 0-10 min jitter
+      generateScheduleJitterMinutes(); // Persisted per-install 0-10 min jitter
     const next: SyncConfig = {
       ...current,
       ...patch,
@@ -97,11 +150,17 @@ async function saveConfig(patch: Partial<SyncConfig>): Promise<SyncConfig> {
       schemaVersion: 1,
     };
 
+    const modeChanged = next.destinationMode !== current.destinationMode;
     const destChanged =
-      next.destinationMode !== current.destinationMode ||
-      next.downloadsSubfolder !== current.downloadsSubfolder ||
-      next.fsaaFolderName !== current.fsaaFolderName ||
-      next.googleDriveFolderId !== current.googleDriveFolderId;
+      modeChanged ||
+      (next.destinationMode === 'downloads' && next.downloadsSubfolder !== current.downloadsSubfolder) ||
+      (next.destinationMode === 'local_fsaa' && next.fsaaFolderName !== current.fsaaFolderName) ||
+      (next.destinationMode === 'google_drive' && next.googleDriveFolderId !== current.googleDriveFolderId);
+
+    if (destChanged) {
+      // Clearing sync caches under a running engine corrupts its journal: reject instead.
+      await assertNoActiveSync(DEST_CHANGE_WHILE_SYNCING_ERROR);
+    }
 
     await chrome.storage.local.set({ [STORAGE_KEYS.CONFIG]: next });
 
@@ -121,6 +180,50 @@ async function saveConfig(patch: Partial<SyncConfig>): Promise<SyncConfig> {
   });
 }
 
+/** Applies per-course preference updates inside the config write queue. */
+async function saveCoursePreferences(
+  updates: Record<number, Partial<CoursePreference>>
+): Promise<SyncConfig> {
+  return enqueue('config', async () => {
+    const current = await loadConfig();
+    const inProgress = new Map(current.discoveredCourses.map((c) => [c.id, c.isInProgress]));
+    const next: SyncConfig = {
+      ...current,
+      coursePreferences: mergeCoursePreferences(
+        current.coursePreferences ?? {},
+        updates,
+        (id) => inProgress.get(id) ?? false
+      ),
+      schemaVersion: 1,
+    };
+    await chrome.storage.local.set({ [STORAGE_KEYS.CONFIG]: next });
+    return next;
+  });
+}
+
+/** Throws `message` if a sync/scan is genuinely running (stale `running` states are healed first). */
+async function assertNoActiveSync(message: string): Promise<void> {
+  const progress = await loadProgress();
+  if (!isActiveStatus(progress.status)) return;
+  const healed = await healStuckProgressIfOffscreenGone();
+  if (isActiveStatus(healed.status)) {
+    throw new Error(message);
+  }
+}
+
+async function loadFinishedRunIds(): Promise<string[]> {
+  const res = await chrome.storage.session.get(FINISHED_RUN_IDS_KEY);
+  const ids = res[FINISHED_RUN_IDS_KEY];
+  return Array.isArray(ids) ? (ids as string[]) : [];
+}
+
+async function markRunFinished(runId: string): Promise<void> {
+  const ids = await loadFinishedRunIds();
+  if (ids.includes(runId)) return;
+  const next = [...ids, runId].slice(-MAX_FINISHED_RUN_IDS);
+  await chrome.storage.session.set({ [FINISHED_RUN_IDS_KEY]: next });
+}
+
 async function loadProgress(): Promise<SyncProgressState> {
   const [sess, local] = await Promise.all([
     chrome.storage.session.get(STORAGE_KEYS.PROGRESS),
@@ -137,22 +240,52 @@ async function loadProgress(): Promise<SyncProgressState> {
 
 async function saveProgress(
   patch: Partial<SyncProgressState>,
-  isTerminal = false
+  isTerminal = false,
+  runId?: string | null
 ): Promise<SyncProgressState> {
+  return (await saveProgressGuarded(patch, isTerminal, runId)).progress;
+}
+
+/**
+ * Writes progress unless it comes from a run that already finished (or from a different run while
+ * another one is active). `accepted` is false when the update was dropped.
+ */
+async function saveProgressGuarded(
+  patch: Partial<SyncProgressState>,
+  isTerminal = false,
+  runId?: string | null
+): Promise<{ progress: SyncProgressState; accepted: boolean }> {
   return enqueue('progress', async () => {
     const current = await loadProgress();
 
+    if (runId) {
+      const finished = await loadFinishedRunIds();
+      if (finished.includes(runId)) {
+        return { progress: current, accepted: false };
+      }
+      if (
+        !isTerminal &&
+        current.runId &&
+        current.runId !== runId &&
+        isActiveStatus(current.status)
+      ) {
+        return { progress: current, accepted: false };
+      }
+    }
+
     // Drop late fire-and-forget `running`/`scanning` heartbeats arriving after a terminal state
+    // (only for the same or untagged run; a genuinely new runId after a terminal state is always valid).
     if (
       !isTerminal &&
       (patch.status === 'running' || patch.status === 'scanning') &&
       current.finishedAt !== null &&
+      (!runId || !current.runId || runId === current.runId) &&
       patch.startedAt !== undefined &&
       patch.startedAt !== null &&
       current.startedAt !== null &&
       patch.startedAt <= current.startedAt
     ) {
-      return current;
+      return { progress: current, accepted: false };
     }
 
     // NEVER overwrite a valid lastSuccessAt with null (protects "Last sync" on Scan/Cancel/Error)
@@ -165,13 +298,17 @@ async function saveProgress(
       ...current,
       ...patch,
       lastSuccessAt: preservedLastSuccessAt,
+      runId: runId ?? current.runId ?? null,
     };
     await chrome.storage.session.set({ [STORAGE_KEYS.PROGRESS]: next });
+    if (isTerminal && runId) {
+      await markRunFinished(runId);
+    }
     if (next.lastSuccessAt && next.lastSuccessAt !== current.lastSuccessAt) {
       await chrome.storage.local.set({ [STORAGE_KEYS.LAST_SUCCESS_AT]: next.lastSuccessAt });
     }
     await updateActionBadge(next);
-    return next;
+    return { progress: next, accepted: true };
   });
 }
 
@@ -214,6 +351,7 @@ async function updateActionBadge(progress: SyncProgressState): Promise<void> {
     } else if (
       progress.status === 'needs_login' ||
       progress.status === 'needs_verification' ||
+      progress.status === 'needs_action' ||
       progress.status === 'needs_folder_permission' ||
       progress.status === 'needs_folder_selection' ||
       progress.status === 'needs_google_auth' ||
@@ -226,6 +364,7 @@ async function updateActionBadge(progress: SyncProgressState): Promise<void> {
       const labelMap: Record<string, string> = {
         needs_login: 'UCL Moodle sign-in required',
         needs_verification: 'UCL Moodle verification required',
+        needs_action: 'Moodle needs you to complete an action (policy/MFA) in the browser',
         needs_folder_permission: 'Local folder permission needed',
         needs_folder_selection: 'Destination folder needed',
         needs_google_auth: 'Google Drive reconnect needed',
@@ -303,9 +442,11 @@ async function ensureOffscreenDocument(): Promise<void> {
 
 function scheduleIdleOffscreenClose(): void {
   if (idleCloseTimer) clearTimeout(idleCloseTimer);
+  const generationAtSchedule = dispatchGeneration;
   idleCloseTimer = setTimeout(async () => {
     idleCloseTimer = null;
     try {
+      if (dispatchGeneration !== generationAtSchedule) return;
       const progress = await loadProgress();
       const pending = await getPendingDownloads();
       if (
@@ -315,7 +456,10 @@ function scheduleIdleOffscreenClose(): void {
       ) {
         return; // Never close while sync or chrome.downloads blob URLs are active
       }
-      if (await hasOffscreenDocument()) {
+      const exists = await hasOffscreenDocument();
+      // Re-check right before closing: a UI_TRIGGER_SYNC dispatched during the awaits above must
+      // not have its freshly started sync killed.
+      if (exists && dispatchGeneration === generationAtSchedule) {
         await chrome.offscreen.closeDocument();
       }
     } catch {
@@ -336,21 +480,81 @@ async function ensureDailyAlarm(config: SyncConfig): Promise<void> {
 }
 
 async function dispatchOffscreenCommand(cmd: OffscreenCommand): Promise<unknown> {
+  dispatchGeneration++;
+  if (idleCloseTimer) {
+    clearTimeout(idleCloseTimer);
+    idleCloseTimer = null;
+  }
+  if (cmd.type === 'OFFSCREEN_START_SYNC' || cmd.type === 'OFFSCREEN_DISCOVER_COURSES') {
+    // Heal any stale running state from a crashed/reclaimed offscreen document AFTER bumping
+    // dispatchGeneration (so a concurrent idle-close timer cannot close the offscreen doc).
+    await healStuckProgressIfOffscreenGone();
+  }
   await ensureOffscreenDocument();
+  dispatchGeneration++;
   return chrome.runtime.sendMessage(cmd);
+}
+
+/** Maps the offscreen Web Lock decision to a UI-facing response. */
+function toTriggerResponse(res: unknown): UiTriggerResponse {
+  const r = res as Partial<OffscreenStartResponse> | undefined;
+  if (r && r.ok === false) {
+    return { ok: false, error: r.error ?? 'Failed to start sync.' };
+  }
+  if (r && r.acquired === false) {
+    return { ok: false, alreadyRunning: true, error: SYNC_ALREADY_RUNNING_ERROR };
+  }
+  return { ok: true };
 }
 
 async function triggerSyncFromSw(
   mode: 'sync' | 'scan',
   opts: { courseIds?: number[]; forceVerify?: boolean; forceRebuildIndex?: boolean } = {}
-): Promise<void> {
-  await dispatchOffscreenCommand({
+): Promise<UiTriggerResponse> {
+  const res = await dispatchOffscreenCommand({
     type: 'OFFSCREEN_START_SYNC',
     mode,
     courseIds: opts.courseIds,
     forceVerify: opts.forceVerify,
     forceRebuildIndex: opts.forceRebuildIndex,
   });
+  return toTriggerResponse(res);
+}
+
+async function cancelAllPendingDownloads(): Promise<void> {
+  await enqueue('downloads', async () => {
+    const pending = await getPendingDownloads();
+    for (const rec of Object.values(pending)) {
+      await chrome.downloads.cancel(rec.downloadId).catch(() => {});
+    }
+    await setPendingDownloads({});
+    earlyCompletedDownloads.clear();
+  });
+}
+
+async function forceRestoreDownloadsUi(): Promise<void> {
+  try {
+    if (chrome.downloads?.setUiOptions) {
+      await chrome.downloads.setUiOptions({ enabled: true });
+    }
+  } catch {
+    // Ignore on browsers without downloads.ui support
+  }
+}
+
+/**
+ * Asks the offscreen document whether it holds the sync Web Lock. Returns null when unknown
+ * (no answer / older offscreen build), in which case callers must not heal.
+ */
+async function queryOffscreenSyncActive(): Promise<boolean | null> {
+  try {
+    const res = (await chrome.runtime.sendMessage({
+      type: 'OFFSCREEN_QUERY_SYNC_ACTIVE',
+    } satisfies OffscreenCommand)) as Partial<OffscreenSyncActiveResponse> | undefined;
+    return typeof res?.active === 'boolean' ? res.active : null;
+  } catch {
+    return null;
+  }
 }
 
 async function restoreDownloadsUiIfIdle(): Promise<void> {
@@ -366,28 +570,37 @@ async function restoreDownloadsUiIfIdle(): Promise<void> {
 
 async function healStuckProgressIfOffscreenGone(): Promise<SyncProgressState> {
   const progress = await loadProgress();
-  if (
-    (progress.status === 'running' || progress.status === 'scanning') &&
-    !(await hasOffscreenDocument())
-  ) {
-    await setPendingDownloads({}).catch(() => {});
-    await restoreDownloadsUiIfIdle();
-    return saveProgress(
-      {
-        status: 'idle',
-        mode: null,
-        currentCourse: null,
-        currentStep: 'Previous sync was interrupted by the browser',
-        finishedAt: Date.now(),
-      },
-      true
-    );
+  if (!isActiveStatus(progress.status)) return progress;
+
+  let stuck = !(await hasOffscreenDocument());
+  if (!stuck) {
+    // Offscreen document alive but the run may have died without a terminal RPC.
+    stuck = (await queryOffscreenSyncActive()) === false;
   }
-  return progress;
+  if (!stuck) return progress;
+
+  await setPendingDownloads({}).catch(() => {});
+  await forceRestoreDownloadsUi();
+  // Terminal write tagged with the stuck run's id so its late progress updates are ignored.
+  return saveProgress(
+    {
+      status: 'idle',
+      mode: null,
+      currentCourse: null,
+      currentStep: 'Previous sync was interrupted by the browser',
+      finishedAt: Date.now(),
+    },
+    true,
+    progress.runId ?? null
+  );
 }
 
 chrome.runtime.onInstalled.addListener(async () => {
-  const config = await loadConfig();
+  let config = await loadConfig();
+  if (config.scheduleJitterMinutes === undefined) {
+    // DEFAULT_CONFIG has no jitter; persist one now so the very first daily alarm is jittered.
+    config = await saveConfig({ scheduleJitterMinutes: generateScheduleJitterMinutes() });
+  }
   await ensureDailyAlarm(config);
   await restoreDownloadsUiIfIdle();
 });
@@ -399,7 +612,14 @@ chrome.runtime.onStartup.addListener(async () => {
 
   if (config.scheduleEnabled && config.catchUpOnWakeOrStartup) {
     const progress = await loadProgress();
-    if (isMissedTodaysSchedule(config.dailyTime, progress.lastSuccessAt)) {
+    if (
+      isMissedTodaysSchedule(
+        config.dailyTime,
+        progress.lastSuccessAt,
+        new Date(),
+        config.scheduleJitterMinutes ?? 0
+      )
+    ) {
       // Defer slightly via alarm (never SW setTimeout) to allow Wi-Fi association on boot
       await chrome.alarms.create(ALARM_WAKE_STABILIZE, { delayInMinutes: 0.5 });
     }
@@ -414,6 +634,9 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
     await ensureDailyAlarm(config);
     if (!config.scheduleEnabled) return;
 
+    // New daily cycle: reset the offline retry budget before any deferral path below
+    await chrome.storage.session.set({ [STORAGE_KEYS.RETRY_ATTEMPT]: 0 });
+
     // Wake-from-sleep deferral: if machine woke >60s late, respect catchUpOnWakeOrStartup setting
     if (isWakeFromSleepAlarm(alarm.scheduledTime)) {
       if (!config.catchUpOnWakeOrStartup) return;
@@ -425,7 +648,6 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
       return;
     }
 
-    await chrome.storage.session.set({ [STORAGE_KEYS.RETRY_ATTEMPT]: 0 });
     await triggerSyncFromSw('sync').catch(() => {});
     return;
   }
@@ -453,6 +675,8 @@ chrome.downloads.onChanged.addListener((delta) => {
   }
   const state = delta.state.current;
   const error = delta.error?.current;
+  // Captured synchronously: only an in-flight RPC_DOWNLOAD_BLOB can need the early fast-path
+  const downloadRpcInFlight = inFlightDownloadRpcs > 0;
 
   void enqueue('downloads', async () => {
     const pending = await getPendingDownloads();
@@ -460,7 +684,10 @@ chrome.downloads.onChanged.addListener((delta) => {
     const record = pending[key];
     if (!record) {
       // Early-completion race: download finished before RPC_DOWNLOAD_BLOB finished persisting pending record
-      earlyCompletedDownloads.set(delta.id, { state, error });
+      pruneEarlyCompletedDownloads();
+      if (downloadRpcInFlight || inFlightDownloadRpcs > 0) {
+        earlyCompletedDownloads.set(delta.id, { state, error, at: Date.now() });
+      }
       return;
     }
 
@@ -515,6 +742,7 @@ chrome.runtime.onMessageExternal.addListener((rawMsg, sender, sendResponse) => {
         saveNonces: saveSessionPickerNonces,
         getAccessToken: () => getGoogleAccessToken(config, false),
         onFolderSelected: async (selection) => {
+          await assertNoActiveSync(DEST_CHANGE_WHILE_SYNCING_ERROR);
           await clearDriveCacheStore().catch(() => {});
           await saveConfig({
             destinationMode: 'google_drive',
@@ -555,15 +783,14 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
         });
       }
       case 'RPC_SAVE_COURSE_PREFERENCES': {
-        return saveConfig({
-          coursePreferences: rawMsg.coursePreferences,
-        });
+        // Per-course merge: engine may send only changed entries (or a stale snapshot)
+        return saveCoursePreferences(rawMsg.coursePreferences);
       }
       case 'RPC_UPDATE_PROGRESS': {
-        return saveProgress(rawMsg.progress, false);
+        return saveProgress(rawMsg.progress, false, rawMsg.runId);
       }
       case 'RPC_DISCOVERY_FINISHED': {
-        await saveProgress(rawMsg.progress, true);
+        await saveProgress(rawMsg.progress, true, rawMsg.runId);
         scheduleIdleOffscreenClose();
         return { ok: true };
       }
@@ -578,6 +805,7 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
         return { ok: true };
       }
       case 'RPC_DOWNLOAD_BLOB': {
+        inFlightDownloadRpcs++;
         return enqueue('downloads', async () => {
           try {
             const downloadId = await chrome.downloads.download({
@@ -588,6 +816,7 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
             });
 
             // Fast-path 1: onChanged already fired before this line executed
+            pruneEarlyCompletedDownloads();
             const early = earlyCompletedDownloads.get(downloadId);
             if (early) {
               earlyCompletedDownloads.delete(downloadId);
@@ -627,6 +856,8 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
               ok: false,
               error: err instanceof Error ? err.message : String(err),
             };
+          } finally {
+            inFlightDownloadRpcs = Math.max(0, inFlightDownloadRpcs - 1);
           }
         });
       }
@@ -644,15 +875,20 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
         return { ok: true };
       }
       case 'RPC_NOTIFY_DRIVE_QUOTA_FULL': {
-        const config = await loadConfig();
-        await saveProgress(
+        const { accepted } = await saveProgressGuarded(
           {
             status: 'drive_quota_full',
             errorMessage: 'Google Drive storage is full. Free up space in Drive and retry.',
             finishedAt: Date.now(),
           },
-          true
+          true,
+          rawMsg.runId
         );
+        if (!accepted) {
+          scheduleIdleOffscreenClose();
+          return { ok: true, ignored: true };
+        }
+        const config = await loadConfig();
         if (config.notificationsEnabled) {
           await chrome.notifications.create(NOTIF_QUOTA_ID, {
             type: 'basic',
@@ -666,15 +902,20 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
         return { ok: true };
       }
       case 'RPC_NOTIFY_DRIVE_AUTH_EXPIRED': {
-        const config = await loadConfig();
-        await saveProgress(
+        const { accepted } = await saveProgressGuarded(
           {
             status: 'needs_google_auth',
             errorMessage: 'Google Drive authorization expired. Reconnect Google Drive in Settings.',
             finishedAt: Date.now(),
           },
-          true
+          true,
+          rawMsg.runId
         );
+        if (!accepted) {
+          scheduleIdleOffscreenClose();
+          return { ok: true, ignored: true };
+        }
+        const config = await loadConfig();
         if (config.notificationsEnabled) {
           await chrome.notifications.create(NOTIF_DRIVE_AUTH_ID, {
             type: 'basic',
@@ -688,26 +929,42 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
         return { ok: true };
       }
       case 'RPC_NOTIFY_AUTH_REQUIRED': {
-        const config = await loadConfig();
-        await saveProgress(
+        const { accepted } = await saveProgressGuarded(
           {
             status: rawMsg.reason,
             authUrl: rawMsg.url,
             finishedAt: Date.now(),
           },
-          true
+          true,
+          rawMsg.runId
         );
+        if (!accepted) {
+          scheduleIdleOffscreenClose();
+          return { ok: true, ignored: true };
+        }
+        const config = await loadConfig();
         if (config.notificationsEnabled && (await shouldShowThrottledAuthNotification())) {
-          const isCf = rawMsg.reason === 'needs_verification';
+          const text =
+            rawMsg.reason === 'needs_verification'
+              ? {
+                  title: 'UCL Moodle Verification Needed',
+                  message: 'Click to open UCL Moodle and complete verification, then resume sync.',
+                }
+              : rawMsg.reason === 'needs_action'
+                ? {
+                    title: 'UCL Moodle Needs Your Action',
+                    message:
+                      'Moodle needs you to complete an action (policy/MFA) in the browser. Click to open Moodle, then resume sync.',
+                  }
+                : {
+                    title: 'UCL Moodle Sign-In Needed',
+                    message: 'Your UCL Moodle session expired. Click to sign in and resume sync.',
+                  };
           await chrome.notifications.create(NOTIF_AUTH_ID, {
             type: 'basic',
             iconUrl: chrome.runtime.getURL('icons/icon128.png'),
-            title: isCf
-              ? 'UCL Moodle Verification Needed'
-              : 'UCL Moodle Sign-In Needed',
-            message: isCf
-              ? 'Click to open UCL Moodle and complete verification, then resume sync.'
-              : 'Your UCL Moodle session expired. Click to sign in and resume sync.',
+            title: text.title,
+            message: text.message,
             priority: 2,
           });
         }
@@ -715,14 +972,19 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
         return { ok: true };
       }
       case 'RPC_NOTIFY_FSAA_PERMISSION_REQUIRED': {
-        const config = await loadConfig();
-        await saveProgress(
+        const { accepted } = await saveProgressGuarded(
           {
             status: 'needs_folder_permission',
             finishedAt: Date.now(),
           },
-          true
+          true,
+          rawMsg.runId
         );
+        if (!accepted) {
+          scheduleIdleOffscreenClose();
+          return { ok: true, ignored: true };
+        }
+        const config = await loadConfig();
         if (config.notificationsEnabled) {
           await chrome.notifications.create(NOTIF_FSAA_ID, {
             type: 'basic',
@@ -736,7 +998,12 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
         return { ok: true };
       }
       case 'RPC_SYNC_FINISHED': {
-        await saveProgress(rawMsg.result, true);
+        const { accepted } = await saveProgressGuarded(rawMsg.result, true, rawMsg.runId);
+        if (!accepted) {
+          // Duplicate/late terminal from a run that already finished (e.g. healed): no side effects
+          scheduleIdleOffscreenClose();
+          return { ok: true, ignored: true };
+        }
         const config = await loadConfig();
         if (rawMsg.hadNetworkError) {
           const res = await chrome.storage.session.get(STORAGE_KEYS.RETRY_ATTEMPT);
@@ -786,28 +1053,28 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
         const updated = await saveConfig(rawMsg.patch);
         return { ok: true, config: updated };
       }
+      case 'UI_SET_COURSE_PREF': {
+        const updated = await saveCoursePreferences({ [rawMsg.courseId]: rawMsg.pref });
+        return { ok: true, config: updated };
+      }
+      case 'UI_SET_COURSE_PREFS': {
+        const updated = await saveCoursePreferences(rawMsg.prefs);
+        return { ok: true, config: updated };
+      }
       case 'UI_TRIGGER_SYNC': {
-        await triggerSyncFromSw(rawMsg.mode, {
+        return triggerSyncFromSw(rawMsg.mode, {
           courseIds: rawMsg.courseIds,
           forceVerify: rawMsg.forceVerify,
           forceRebuildIndex: rawMsg.forceRebuildIndex,
         });
-        return { ok: true };
       }
       case 'UI_DISCOVER_COURSES': {
-        await dispatchOffscreenCommand({ type: 'OFFSCREEN_DISCOVER_COURSES' });
-        return { ok: true };
+        const res = await dispatchOffscreenCommand({ type: 'OFFSCREEN_DISCOVER_COURSES' });
+        return toTriggerResponse(res);
       }
       case 'UI_CANCEL_SYNC': {
         // Cancel any in-flight Chrome downloads cleanly and clear pending records
-        await enqueue('downloads', async () => {
-          const pending = await getPendingDownloads();
-          for (const rec of Object.values(pending)) {
-            await chrome.downloads.cancel(rec.downloadId).catch(() => {});
-          }
-          await setPendingDownloads({});
-          earlyCompletedDownloads.clear();
-        });
+        await cancelAllPendingDownloads();
         if (await hasOffscreenDocument()) {
           await chrome.runtime.sendMessage({ type: 'OFFSCREEN_CANCEL_SYNC' } satisfies OffscreenCommand).catch(() => {});
         } else {
@@ -866,6 +1133,9 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
       }
       case 'UI_GOOGLE_DISCONNECT': {
         const config = await loadConfig();
+        if (config.destinationMode === 'google_drive') {
+          await assertNoActiveSync(DEST_CHANGE_WHILE_SYNCING_ERROR);
+        }
         await disconnectAndRevokeGoogleAuth(config);
         await clearDriveCacheStore().catch(() => {});
         const updated = await saveConfig({
@@ -881,12 +1151,19 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
         return { ok: true, config: updated };
       }
       case 'UI_GOOGLE_CREATE_DEFAULT_FOLDER': {
+        await assertNoActiveSync(DEST_CHANGE_WHILE_SYNCING_ERROR);
         const config = await loadConfig();
         const token = await getGoogleAccessToken(config, true);
         if (!token) {
           return { ok: false, error: 'Please connect Google Drive first.' };
         }
-        const folder = await createDefaultDriveRootFolder(token, 'UCL_Moodle_Sync');
+        const folder = await createDefaultDriveRootFolder(
+          {
+            getAccessToken: (interactive: boolean) => getGoogleAccessToken(config, interactive),
+            invalidateAccessToken: (stale: string) => invalidateGoogleAccessToken(stale),
+          },
+          'UCL_Moodle_Sync'
+        );
         await clearDriveCacheStore().catch(() => {});
         const updated = await saveConfig({
           destinationMode: 'google_drive',
@@ -897,6 +1174,7 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
         return { ok: true, config: updated };
       }
       case 'UI_GOOGLE_OPEN_PICKER': {
+        await assertNoActiveSync(DEST_CHANGE_WHILE_SYNCING_ERROR);
         const config = await loadConfig();
         const token = await getGoogleAccessToken(config, true);
         if (!token) {
@@ -936,16 +1214,26 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
       case 'UI_RESET_ALL_DATA': {
         const config = await loadConfig();
         await disconnectAndRevokeGoogleAuth(config).catch(() => {});
+        // Same cleanup as UI_CANCEL_SYNC: closing the document below means the engine's own
+        // finally (pending download cleanup, setDownloadsUi(true)) never runs.
+        await cancelAllPendingDownloads().catch(() => {});
         if (await hasOffscreenDocument()) {
           await chrome.runtime.sendMessage({ type: 'OFFSCREEN_CANCEL_SYNC' } satisfies OffscreenCommand).catch(() => {});
           await chrome.offscreen.closeDocument().catch(() => {});
         }
-        await chrome.alarms.clearAll();
-        await chrome.storage.local.clear();
-        await chrome.storage.session.clear();
+        await forceRestoreDownloadsUi();
+        await enqueue('config', async () => {
+          await chrome.alarms.clearAll();
+          await chrome.storage.local.clear();
+          await chrome.storage.session.clear();
+        });
         await clearAllDbStores().catch(() => {});
+        earlyCompletedDownloads.clear();
+        // Defaults have scheduleEnabled=true: re-create the daily alarm (with a fresh persisted jitter)
+        const fresh = await saveConfig({ scheduleJitterMinutes: generateScheduleJitterMinutes() });
+        await ensureDailyAlarm(fresh);
         await updateActionBadge(INITIAL_PROGRESS);
-        return { ok: true };
+        return { ok: true, config: fresh };
       }
       default:
         return undefined;

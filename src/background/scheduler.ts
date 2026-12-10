@@ -16,6 +16,27 @@ export function parseDailyTime(dailyTime: string): ParsedTimeOfDay {
   return { hours, minutes };
 }
 
+/** Per-install jitter is clamped to 0-15 minutes. */
+export const MAX_SCHEDULE_JITTER_MINUTES = 15;
+
+function clampJitterMs(jitterMinutes: number | undefined): number {
+  const j = Number(jitterMinutes ?? 0);
+  if (!Number.isFinite(j)) return 0;
+  return Math.max(0, Math.min(MAX_SCHEDULE_JITTER_MINUTES, j)) * 60_000;
+}
+
+/** Random per-install jitter (0-10 minutes) so installs don't all hit Moodle at the same minute. */
+export function generateScheduleJitterMinutes(random: () => number = Math.random): number {
+  return Math.floor(random() * 11);
+}
+
+/** True for a well-formed 24-hour `HH:MM` string (what `<input type="time">` emits). */
+export function isValidDailyTime(value: string): boolean {
+  const m = /^(\d{2}):(\d{2})$/.exec(value);
+  if (!m) return false;
+  return Number(m[1]) <= 23 && Number(m[2]) <= 59;
+}
+
 /**
  * Computes the next local-time timestamp for `HH:MM` safely across DST transitions
  * (never relies on fixed 1440-minute drift intervals).
@@ -26,7 +47,7 @@ export function computeNextDailyAlarmTimestamp(
   jitterMinutes = 0
 ): number {
   const { hours, minutes } = parseDailyTime(dailyTime);
-  const jitterMs = Math.max(0, Math.min(15, jitterMinutes)) * 60_000;
+  const jitterMs = clampJitterMs(jitterMinutes);
   const candidate = new Date(
     now.getFullYear(),
     now.getMonth(),
@@ -53,13 +74,15 @@ export function computeNextDailyAlarmTimestamp(
 }
 
 /**
- * Returns true if today's scheduled local time has already passed and no successful
- * sync has occurred since that scheduled wall-clock time.
+ * Returns true if today's scheduled local time (including the per-install jitter the daily
+ * alarm actually uses) has already passed and no successful sync has occurred since then.
+ * Ignoring jitter would treat 08:00..08:00+jitter as "missed" and double-sync with the alarm.
  */
 export function isMissedTodaysSchedule(
   dailyTime: string,
   lastSuccessAt: number | null,
-  now: Date = new Date()
+  now: Date = new Date(),
+  jitterMinutes = 0
 ): boolean {
   const { hours, minutes } = parseDailyTime(dailyTime);
   const todayScheduled = new Date(
@@ -70,7 +93,7 @@ export function isMissedTodaysSchedule(
     minutes,
     0,
     0
-  ).getTime();
+  ).getTime() + clampJitterMs(jitterMinutes);
 
   if (now.getTime() < todayScheduled) {
     return false;

@@ -69,6 +69,31 @@ async function deleteOpfsFile(tempName: string): Promise<void> {
   }
 }
 
+/**
+ * Joins the Downloads root subfolder with an organizer-produced relative path for
+ * `chrome.downloads.download({ filename })`. Segment sanitization (reserved names, leading
+ * dots, extensions) is owned by `filenameResolver`; this only refuses shapes that could
+ * escape the Downloads subfolder or that Chrome rejects outright, so the adapter never
+ * introduces unsafe segments of its own.
+ */
+export function buildDownloadsFilename(rootSubfolder: string, relativePath: string): string {
+  if (/^[\\/]|^[A-Za-z]:|\\/.test(relativePath) || /[\x00-\x1f\x7f]/.test(relativePath)) {
+    throw new Error(`Unsafe Downloads path rejected: ${JSON.stringify(relativePath)}`);
+  }
+  const segments = relativePath.split('/').filter((seg) => seg !== '');
+  if (segments.length === 0 || segments.some((seg) => seg === '.' || seg === '..')) {
+    throw new Error(`Unsafe Downloads path rejected: ${JSON.stringify(relativePath)}`);
+  }
+  return [rootSubfolder, ...segments].join('/');
+}
+
+function safeRootSubfolder(rootSubfolder: string): string {
+  const sanitized = sanitizePathSegment(rootSubfolder || 'UCL_Moodle_Sync', { maxLength: 35 });
+  // Never let the root collapse to '', '.', '..' or a hidden dot-folder
+  if (!sanitized || sanitized.startsWith('.')) return 'UCL_Moodle_Sync';
+  return sanitized;
+}
+
 export class DownloadsAdapter implements StorageAdapter {
   readonly mode = 'downloads' as const;
   readonly maxSegmentLength = MAX_LOCAL_SEGMENT_LENGTH;
@@ -78,7 +103,7 @@ export class DownloadsAdapter implements StorageAdapter {
   private downloadsUiSuppressed = false;
 
   constructor(rootSubfolder: string, transport: DownloadsRpcTransport) {
-    this.rootSubfolder = sanitizePathSegment(rootSubfolder || 'UCL_Moodle_Sync', { maxLength: 35 });
+    this.rootSubfolder = safeRootSubfolder(rootSubfolder);
     // Reserve rootSubfolder + '/' out of 130-char Windows MAX_PATH budget
     this.maxRelativePathLength = Math.max(
       75,
@@ -153,6 +178,7 @@ export class DownloadsAdapter implements StorageAdapter {
     content: string,
     _mimeType = 'text/markdown;charset=utf-8'
   ): Promise<WriteResult> {
+    const fullFilename = buildDownloadsFilename(this.rootSubfolder, relativePath);
     const bytes = new TextEncoder().encode(content);
     const sha256 = computeStringSha256(content);
     // Always use application/octet-stream for chrome.downloads blob URLs so Chromium's
@@ -160,7 +186,6 @@ export class DownloadsAdapter implements StorageAdapter {
     const blob = new Blob([bytes], { type: 'application/octet-stream' });
     const blobUrl = URL.createObjectURL(blob);
     const requestId = crypto.randomUUID();
-    const fullFilename = `${this.rootSubfolder}/${relativePath}`.replace(/\/+/g, '/');
 
     try {
       await this.suppressDownloadsUiOnce();
@@ -191,6 +216,13 @@ export class DownloadsAdapter implements StorageAdapter {
     conflictAction: 'overwrite' | 'uniquify',
     signal?: AbortSignal
   ): Promise<WriteResult> {
+    let fullFilename: string;
+    try {
+      fullFilename = buildDownloadsFilename(this.rootSubfolder, relativePath);
+    } catch (err) {
+      await source.restStream?.cancel().catch(() => {});
+      throw err;
+    }
     const shouldSpoolToOpfs =
       (source.expectedBytes !== undefined && source.expectedBytes > OPFS_SPOOL_THRESHOLD_BYTES) ||
       (source.expectedBytes === undefined && source.restStream !== null);
@@ -261,7 +293,6 @@ export class DownloadsAdapter implements StorageAdapter {
       blobUrl = URL.createObjectURL(blob);
 
       const requestId = crypto.randomUUID();
-      const fullFilename = `${this.rootSubfolder}/${relativePath}`.replace(/\/+/g, '/');
       await this.suppressDownloadsUiOnce();
       const res = await this.transport.downloadBlob(
         {

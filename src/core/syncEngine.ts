@@ -2,6 +2,7 @@ import {
   ALLY_MAX_RETRY_SYNCS,
   COURSE_CATALOG_TTL_MS,
   INITIAL_PROGRESS,
+  STREAM_STALL_TIMEOUT_MS,
   resolveFetch,
 } from '../shared/constants';
 import {
@@ -58,6 +59,7 @@ import {
   preflightMoodleSession,
 } from './sessionDetector';
 import {
+  type CancellableStreamSource,
   detectInPlaceRevision,
   openValidatedDownloadStream,
   probeResourceMetadata,
@@ -70,7 +72,12 @@ export interface SyncEngineDeps {
   rateLimiter?: RateLimiter;
   onProgress?: (progress: SyncProgressState) => void;
   onCoursesDiscovered?: (courses: DiscoveredCourse[]) => Promise<void>;
-  onCoursePreferencesUpdated?: (prefs: Record<number, CoursePreference>) => Promise<void>;
+  /**
+   * Receives ONLY field-level patches for courses the engine changed during this run (never the whole
+   * map), so user toggles made while a sync is running are not clobbered. Receivers must shallow-merge
+   * each patch into the LATEST stored preference for that courseId.
+   */
+  onCoursePreferencesUpdated?: (changedPrefs: Record<number, Partial<CoursePreference>>) => Promise<void>;
 }
 
 export interface RunSyncOptions {
@@ -120,48 +127,86 @@ function deriveAllyPdfPathFromOriginal(
   const { stem, ext } = splitFilenameExt(base);
   if (!isAllyConvertibleExtension(ext)) return null;
   const pdfName = allyAlwaysKeepCopy ? `${stem}_Ally.pdf` : `${stem}.pdf`;
+  // Keep an already-organized directory intact when room remains for the Ally PDF filename,
+  // so legacy/pre-update folders are never split into a newly-truncated sibling directory.
+  if (dir && dir.length + 1 + 12 <= maxRelativePathLength) {
+    const fileBudget = Math.min(maxSegmentLength, maxRelativePathLength - dir.length - 1);
+    const fittedPdf = clampRelativePath(pdfName, fileBudget, maxSegmentLength);
+    return `${dir}/${fittedPdf}`;
+  }
   return clampRelativePath(dir ? `${dir}/${pdfName}` : pdfName, maxRelativePathLength, maxSegmentLength);
 }
 
+const CANDIDATE_TEMPLATE_BUFFER_CAP = 5 * 1024 * 1024;
+
+function abortReason(signal?: AbortSignal): unknown {
+  return signal?.reason ?? new DOMException('Aborted', 'AbortError');
+}
+
 /**
- * Buffers a small StreamSource (used strictly for tiny <= 5 MiB Homework blank templates when
- * creating an immutable Candidate Number clone in the same pass without double-fetching).
- * Enforces a hard byte cap & AbortSignal to guarantee zero OOM risk on chunked responses.
+ * Reads one chunk, racing the read against a stall timer and the AbortSignal so a server that stops
+ * sending bytes (without closing the connection) can never hang a sync forever. On stall/abort the
+ * reader is cancelled so the underlying response body is released.
  */
-async function bufferSmallStreamSource(
-  source: StreamSource,
-  maxBytes = 5 * 1024 * 1024,
+async function readChunkWithStallTimeout(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  timeoutMs = STREAM_STALL_TIMEOUT_MS,
   signal?: AbortSignal
-): Promise<Uint8Array> {
-  const chunks: Uint8Array[] = [source.headerChunk];
-  let total = source.headerChunk.byteLength;
-  if (total > maxBytes) {
-    await source.restStream?.cancel().catch(() => {});
-    throw new Error(`Template exceeded ${maxBytes} B Candidate Copy buffer cap`);
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  if (signal?.aborted) {
+    void reader.cancel().catch(() => {});
+    throw abortReason(signal);
   }
-  if (source.restStream) {
-    const reader = source.restStream.getReader();
-    try {
-      while (true) {
-        if (signal?.aborted) {
-          await reader.cancel().catch(() => {});
-          throw signal.reason ?? new DOMException('Aborted', 'AbortError');
-        }
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value && value.byteLength > 0) {
-          total += value.byteLength;
-          if (total > maxBytes) {
-            await reader.cancel().catch(() => {});
-            throw new Error(`Template exceeded ${maxBytes} B Candidate Copy buffer cap`);
-          }
-          chunks.push(value);
-        }
-      }
-    } finally {
-      reader.releaseLock();
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let onAbort: (() => void) | null = null;
+  try {
+    const racers: Array<Promise<ReadableStreamReadResult<Uint8Array>>> = [reader.read()];
+    if (timeoutMs > 0) {
+      racers.push(
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            // Reject BEFORE cancelling: cancel() synchronously settles the pending read as `done`,
+            // which would otherwise win the race and look like a clean (truncated) EOF.
+            reject(new SyncNetworkError(`Download stream stalled for ${Math.round(timeoutMs / 1000)}s`));
+            void reader.cancel().catch(() => {});
+          }, timeoutMs);
+        })
+      );
     }
+    if (signal) {
+      racers.push(
+        new Promise<never>((_, reject) => {
+          onAbort = () => {
+            reject(abortReason(signal));
+            void reader.cancel().catch(() => {});
+          };
+          signal.addEventListener('abort', onAbort, { once: true });
+        })
+      );
+    }
+    return await Promise.race(racers);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+    if (onAbort && signal) signal.removeEventListener('abort', onAbort);
   }
+}
+
+/** Best-effort release of an unconsumed (or partially consumed) download body. Never throws. */
+async function cancelStreamSource(source: StreamSource | null | undefined): Promise<void> {
+  if (!source) return;
+  const withCancel = source as StreamSource & { cancel?: (reason?: unknown) => Promise<void> | void };
+  try {
+    if (typeof withCancel.cancel === 'function') {
+      await withCancel.cancel();
+      return;
+    }
+    await source.restStream?.cancel();
+  } catch {
+    // Already locked/closed/errored: nothing more we can release from here
+  }
+}
+
+function concatChunks(chunks: Uint8Array[], total: number): Uint8Array {
   const combined = new Uint8Array(total);
   let offset = 0;
   for (const c of chunks) {
@@ -169,6 +214,109 @@ async function bufferSmallStreamSource(
     offset += c.byteLength;
   }
   return combined;
+}
+
+export type BufferedTemplateResult =
+  | { kind: 'buffered'; bytes: Uint8Array }
+  /** Cap exceeded mid-stream: `source` replays the already-read bytes followed by the unread remainder. */
+  | { kind: 'overflow'; source: StreamSource };
+
+/**
+ * Buffers a small StreamSource (used strictly for tiny <= 5 MiB Homework blank templates when
+ * creating an immutable Candidate Number clone in the same pass without double-fetching).
+ * Enforces a hard byte cap, stall timeout & AbortSignal to guarantee zero OOM / hang risk on chunked
+ * responses. If the cap is exceeded (e.g. Content-Length was the compressed size), nothing is lost:
+ * the caller gets a replay StreamSource so the original can still be streamed to its destination.
+ */
+export async function bufferSmallStreamSource(
+  source: StreamSource,
+  maxBytes = CANDIDATE_TEMPLATE_BUFFER_CAP,
+  signal?: AbortSignal,
+  stallTimeoutMs = STREAM_STALL_TIMEOUT_MS
+): Promise<BufferedTemplateResult> {
+  const chunks: Uint8Array[] = [source.headerChunk];
+  let total = source.headerChunk.byteLength;
+  if (total > maxBytes) {
+    return { kind: 'overflow', source };
+  }
+  if (!source.restStream) {
+    return { kind: 'buffered', bytes: concatChunks(chunks, total) };
+  }
+
+  const reader = source.restStream.getReader();
+  try {
+    while (true) {
+      const { done, value } = await readChunkWithStallTimeout(reader, stallTimeoutMs, signal);
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        total += value.byteLength;
+        chunks.push(value);
+        if (total > maxBytes) {
+          // Hand the still-open reader over to a continuation stream (reader lock stays held by it)
+          const continuation = new ReadableStream<Uint8Array>({
+            async pull(controller) {
+              try {
+                while (true) {
+                  const next = await readChunkWithStallTimeout(reader, stallTimeoutMs, signal);
+                  if (next.done) {
+                    controller.close();
+                    reader.releaseLock();
+                    return;
+                  }
+                  if (next.value && next.value.byteLength > 0) {
+                    controller.enqueue(next.value);
+                    return;
+                  }
+                }
+              } catch (err) {
+                controller.error(err);
+                try {
+                  reader.releaseLock();
+                } catch {
+                  // ignore
+                }
+              }
+            },
+            async cancel(reason) {
+              try {
+                await reader.cancel(reason);
+              } finally {
+                try {
+                  reader.releaseLock();
+                } catch {
+                  // ignore
+                }
+              }
+            },
+          });
+          const overflowSource: CancellableStreamSource = {
+            headerChunk: concatChunks(chunks, total),
+            restStream: continuation,
+            expectedBytes: source.expectedBytes,
+            mimeType: source.mimeType,
+            cancel: async () => {
+              await continuation.cancel().catch(() => {});
+              await cancelStreamSource(source);
+            },
+          };
+          return {
+            kind: 'overflow',
+            source: overflowSource,
+          };
+        }
+      }
+    }
+    reader.releaseLock();
+  } catch (err) {
+    await reader.cancel().catch(() => {});
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+  return { kind: 'buffered', bytes: concatChunks(chunks, total) };
 }
 
 export class SyncEngine {
@@ -185,6 +333,13 @@ export class SyncEngine {
     const preflight = await preflightMoodleSession(this.fetchImpl, signal);
     if (preflight.status === 'NEEDS_LOGIN') {
       throw new SyncAuthError('needs_login', preflight.url, preflight.detail ?? 'Login required');
+    }
+    if (preflight.status === 'NEEDS_ACTION') {
+      throw new SyncAuthError(
+        'needs_action',
+        preflight.url,
+        preflight.detail ?? 'Moodle needs you to complete an action (policy/MFA) in the browser'
+      );
     }
     if (preflight.status === 'NEEDS_VERIFICATION') {
       throw new SyncAuthError(
@@ -252,6 +407,13 @@ export class SyncEngine {
     if (preflight.status === 'NEEDS_LOGIN') {
       throw new SyncAuthError('needs_login', preflight.url, preflight.detail ?? 'Login required');
     }
+    if (preflight.status === 'NEEDS_ACTION') {
+      throw new SyncAuthError(
+        'needs_action',
+        preflight.url,
+        preflight.detail ?? 'Moodle needs you to complete an action (policy/MFA) in the browser'
+      );
+    }
     if (preflight.status === 'NEEDS_VERIFICATION') {
       throw new SyncAuthError(
         'needs_verification',
@@ -300,22 +462,28 @@ export class SyncEngine {
       return pref ? pref.enabled : c.isInProgress;
     });
 
+    // Only course entries the engine itself changes (e.g. newly assigned ucl_strict folder) are sent back,
+    // so toggles/renames the user makes while this run is in progress are never clobbered by the
+    // stale snapshot read at sync start.
     const updatedPrefs: Record<number, CoursePreference> = { ...config.coursePreferences };
-    let prefsChanged = false;
+    const changedPrefs: Record<number, Partial<CoursePreference>> = {};
     let creditIdx = 0;
     let supportIdx = 0;
 
-    const allActiveCoursePlans: Array<{
+    type CoursePlan = {
       course: DiscoveredCourse;
       rootFolder: string;
       effectiveCategory: CourseCategoryType;
-    }> = allEnabledCourses.map((course) => {
+    };
+
+    const planCourse = (course: DiscoveredCourse): CoursePlan => {
       const pref = updatedPrefs[course.id];
       const effectiveCat: CourseCategoryType = pref?.categoryOverride ?? course.categoryType;
       const idx = effectiveCat === 'support' ? ++supportIdx : ++creditIdx;
 
       let rootFolder: string;
       if (pref?.customFolderName && pref.customFolderName.trim()) {
+        // buildCourseRootFolder sanitizes the custom name (so 'A/B' can never nest folders)
         rootFolder = buildCourseRootFolder(
           course,
           config.namingPreset,
@@ -336,20 +504,28 @@ export class SyncEngine {
           undefined
         );
         if (config.namingPreset === 'ucl_strict') {
-          updatedPrefs[course.id] = {
+          const nextPref: CoursePreference = {
             ...(pref ?? {}),
             courseId: course.id,
             enabled: pref ? pref.enabled : course.isInProgress,
             assignedFolderName: rootFolder,
           };
-          prefsChanged = true;
+          updatedPrefs[course.id] = nextPref;
+          // Patch only what the engine changed. `enabled` is included solely when no stored entry
+          // existed, so a merged-into-nothing entry never ends up with `enabled: undefined`.
+          changedPrefs[course.id] = pref
+            ? { courseId: course.id, assignedFolderName: rootFolder }
+            : { courseId: course.id, enabled: nextPref.enabled, assignedFolderName: rootFolder };
         }
       }
       return { course, rootFolder, effectiveCategory: effectiveCat };
-    });
+    };
 
-    // Include explicitly requested courses (even if currently toggled off) when `options.courseIds` is provided
-    const targetCoursePlans =
+    const allActiveCoursePlans: CoursePlan[] = allEnabledCourses.map(planCourse);
+
+    // Include explicitly requested courses (even if currently toggled off) when `options.courseIds` is provided.
+    // They go through the exact same planCourse() logic (sanitized custom names + persisted assigned folder).
+    const targetCoursePlans: CoursePlan[] =
       options.courseIds && options.courseIds.length > 0
         ? options.courseIds
             .map((cid) => {
@@ -357,26 +533,13 @@ export class SyncEngine {
               if (existingPlan) return existingPlan;
               const found = catalog.find((c) => c.id === cid);
               if (!found) return null;
-              const pref = updatedPrefs[found.id];
-              const effectiveCat: CourseCategoryType = pref?.categoryOverride ?? found.categoryType;
-              const idx = effectiveCat === 'support' ? ++supportIdx : ++creditIdx;
-              const rootFolder =
-                pref?.customFolderName?.trim() ||
-                (config.namingPreset === 'ucl_strict' && pref?.assignedFolderName) ||
-                buildCourseRootFolder(
-                  found,
-                  config.namingPreset,
-                  effectiveCat === 'credit' ? idx : 0,
-                  effectiveCat === 'support' ? idx : 0,
-                  effectiveCat
-                );
-              return { course: found, rootFolder, effectiveCategory: effectiveCat };
+              return planCourse(found);
             })
-            .filter((p): p is NonNullable<typeof p> => p !== null)
+            .filter((p): p is CoursePlan => p !== null)
         : allActiveCoursePlans;
 
-    if (prefsChanged && mode === 'sync') {
-      await this.deps.onCoursePreferencesUpdated?.(updatedPrefs);
+    if (Object.keys(changedPrefs).length > 0 && mode === 'sync') {
+      await this.deps.onCoursePreferencesUpdated?.(changedPrefs);
     }
 
     if (targetCoursePlans.length === 0) {
@@ -391,6 +554,33 @@ export class SyncEngine {
     if (mode === 'sync') {
       await adapter.beginBatch?.();
     }
+
+    const writeIndexIfDirty = async (relativePath: string, content: string, inventoryHash: string) => {
+      const prev = await getIndexHash(relativePath);
+      if (!forceRebuildIndex && prev?.contentHash === inventoryHash) return;
+      const w = await adapter.writeText(relativePath, content);
+      await putIndexHash({
+        path: relativePath,
+        contentHash: inventoryHash,
+        remoteId: w.remoteId,
+        updatedAt: Date.now(),
+      });
+    };
+
+    // INDEX.md / manifest failures are non-fatal (files are already synced): log, count, continue.
+    const handleIndexWriteError = async (err: unknown, what: string, courseCode?: string) => {
+      if (isFatalBatchError(err, signal)) throw err;
+      if (err instanceof SyncNetworkError) this.lastRunHadNetworkError = true;
+      progress.errorCount++;
+      await appendSyncLog({
+        timestamp: Date.now(),
+        level: 'error',
+        courseCode,
+        message: `Failed writing ${what}`,
+        detail: err instanceof Error ? err.message : String(err),
+      });
+      emit();
+    };
 
     try {
       for (const { course, rootFolder, effectiveCategory } of targetCoursePlans) {
@@ -684,7 +874,10 @@ export class SyncEngine {
               continue;
             }
 
-            // Open single-pass validated streaming download
+            // Open single-pass validated streaming download.
+            // `pendingSource` tracks a response body that has not been fully consumed yet; the finally
+            // below cancels it on ANY early throw/continue so the connection is never leaked.
+            let pendingSource: StreamSource | null = null;
             try {
               const opened = await this.rateLimiter.schedule(
                 () =>
@@ -709,6 +902,7 @@ export class SyncEngine {
                 emit();
                 continue;
               }
+              pendingSource = opened.source;
 
               // Guard against large media whose Content-Length wasn't probed beforehand
               if (
@@ -719,7 +913,8 @@ export class SyncEngine {
                   config.maxMediaSizeBytes
                 )
               ) {
-                await opened.source.restStream?.cancel().catch(() => {});
+                await cancelStreamSource(opened.source);
+                pendingSource = null;
                 progress.skippedCount++;
                 progress.completedItems++;
                 await appendSyncLog({
@@ -772,35 +967,49 @@ export class SyncEngine {
                 }
               }
 
-              // Only buffer tiny homework blank templates with known Content-Length <= 5 MiB
               const needCandidateCopy =
                 Boolean(org.candidateCopyRelativePath) &&
                 !(await hasCandidateCopy(org.candidateCopyRelativePath!));
 
+              // Buffer tiny homework blank templates (<= 5 MiB) so the Candidate copy needs no second fetch.
+              // `expectedBytes` is the decoded size (undefined when Content-Encoding is set, because
+              // Content-Length would then be the compressed size); when it is unknown we still attempt a
+              // bounded buffer and fall back to plain streaming if the cap is exceeded mid-stream.
               let writeRes;
               let templateBytesForCandidate: Uint8Array | null = null;
-              if (
-                needCandidateCopy &&
-                opened.httpContentLength !== null &&
-                opened.httpContentLength <= 5 * 1024 * 1024
-              ) {
-                templateBytesForCandidate = await bufferSmallStreamSource(
+              let candidateSkipReason: string | null = null;
+              const knownDecodedBytes = opened.source.expectedBytes;
+              if (needCandidateCopy && knownDecodedBytes !== undefined && knownDecodedBytes > CANDIDATE_TEMPLATE_BUFFER_CAP) {
+                candidateSkipReason = `template is ${knownDecodedBytes} B (> ${CANDIDATE_TEMPLATE_BUFFER_CAP} B buffer cap)`;
+              }
+              if (needCandidateCopy && candidateSkipReason === null) {
+                const buffered = await bufferSmallStreamSource(
                   opened.source,
-                  5 * 1024 * 1024,
+                  CANDIDATE_TEMPLATE_BUFFER_CAP,
                   signal
                 );
-                writeRes = await adapter.writeStream(
-                  targetPath,
-                  {
-                    headerChunk: templateBytesForCandidate,
-                    restStream: null,
-                    expectedBytes: templateBytesForCandidate.byteLength,
-                    mimeType: opened.source.mimeType,
-                  },
-                  signal
-                );
+                if (buffered.kind === 'buffered') {
+                  templateBytesForCandidate = buffered.bytes;
+                  pendingSource = null;
+                  writeRes = await adapter.writeStream(
+                    targetPath,
+                    {
+                      headerChunk: templateBytesForCandidate,
+                      restStream: null,
+                      expectedBytes: templateBytesForCandidate.byteLength,
+                      mimeType: opened.source.mimeType,
+                    },
+                    signal
+                  );
+                } else {
+                  candidateSkipReason = `template exceeded ${CANDIDATE_TEMPLATE_BUFFER_CAP} B buffer cap while streaming`;
+                  pendingSource = buffered.source;
+                  writeRes = await adapter.writeStream(targetPath, buffered.source, signal);
+                  pendingSource = null;
+                }
               } else {
                 writeRes = await adapter.writeStream(targetPath, opened.source, signal);
+                pendingSource = null;
               }
 
               courseUsedPaths.set(targetPath.toLowerCase(), {
@@ -813,44 +1022,8 @@ export class SyncEngine {
                 recordNativePdf(targetPath, opened.resolvedFilename);
               }
 
-              // Create-once Candidate Number anonymous submission copy (NEVER overwrites!)
-              if (org.candidateCopyRelativePath && templateBytesForCandidate) {
-                const candRes = await adapter.createIfNotExistsStream(
-                  org.candidateCopyRelativePath,
-                  {
-                    headerChunk: templateBytesForCandidate,
-                    restStream: null,
-                    expectedBytes: templateBytesForCandidate.byteLength,
-                    mimeType: opened.source.mimeType,
-                  },
-                  signal
-                );
-                await recordCandidateCopy({
-                  relativePath: org.candidateCopyRelativePath,
-                  sourceResourceKey: item.resourceKey,
-                  candidateNumber: config.candidateNumber.trim(),
-                  createdAt: Date.now(),
-                });
-                if (!candRes.skippedExisting) {
-                  progress.recentFiles = [
-                    {
-                      path: org.candidateCopyRelativePath,
-                      bytes: candRes.bytesWritten,
-                      kind: 'candidate_copy' as const,
-                      timestamp: Date.now(),
-                    },
-                    ...progress.recentFiles,
-                  ].slice(0, 10);
-                }
-              } else if (isRevision && org.candidateCopyRelativePath) {
-                await appendSyncLog({
-                  timestamp: Date.now(),
-                  level: 'info',
-                  courseCode: course.primaryCode,
-                  message: `Upstream template updated; preserved existing ${org.candidateCopyRelativePath} untouched`,
-                });
-              }
-
+              // Persist the journal entry IMMEDIATELY after the original is written so a later
+              // Candidate-copy failure can never orphan the original (and force a re-download).
               const convertible = isAllyConvertibleExtension(ext);
               const newEntry: SyncJournalEntry = {
                 resourceKey: item.resourceKey,
@@ -875,6 +1048,65 @@ export class SyncEngine {
                 source: 'live',
               };
               await putJournalEntry(newEntry);
+
+              // Create-once Candidate Number anonymous submission copy (NEVER overwrites!). Best-effort:
+              // failures are logged & counted but never undo the already-journaled original.
+              if (org.candidateCopyRelativePath && templateBytesForCandidate) {
+                try {
+                  const candRes = await adapter.createIfNotExistsStream(
+                    org.candidateCopyRelativePath,
+                    {
+                      headerChunk: templateBytesForCandidate,
+                      restStream: null,
+                      expectedBytes: templateBytesForCandidate.byteLength,
+                      mimeType: opened.source.mimeType,
+                    },
+                    signal
+                  );
+                  await recordCandidateCopy({
+                    relativePath: org.candidateCopyRelativePath,
+                    sourceResourceKey: item.resourceKey,
+                    candidateNumber: config.candidateNumber.trim(),
+                    createdAt: Date.now(),
+                  });
+                  if (!candRes.skippedExisting) {
+                    progress.recentFiles = [
+                      {
+                        path: org.candidateCopyRelativePath,
+                        bytes: candRes.bytesWritten,
+                        kind: 'candidate_copy' as const,
+                        timestamp: Date.now(),
+                      },
+                      ...progress.recentFiles,
+                    ].slice(0, 10);
+                  }
+                } catch (candErr) {
+                  if (isFatalBatchError(candErr, signal)) throw candErr;
+                  if (candErr instanceof SyncNetworkError) this.lastRunHadNetworkError = true;
+                  progress.errorCount++;
+                  await appendSyncLog({
+                    timestamp: Date.now(),
+                    level: 'warn',
+                    courseCode: course.primaryCode,
+                    message: `Failed creating Candidate copy ${org.candidateCopyRelativePath} (original ${targetPath} was synced)`,
+                    detail: candErr instanceof Error ? candErr.message : String(candErr),
+                  });
+                }
+              } else if (org.candidateCopyRelativePath && candidateSkipReason) {
+                await appendSyncLog({
+                  timestamp: Date.now(),
+                  level: 'warn',
+                  courseCode: course.primaryCode,
+                  message: `Skipped Candidate copy ${org.candidateCopyRelativePath}: ${candidateSkipReason}`,
+                });
+              } else if (isRevision && org.candidateCopyRelativePath) {
+                await appendSyncLog({
+                  timestamp: Date.now(),
+                  level: 'info',
+                  courseCode: course.primaryCode,
+                  message: `Upstream template updated; preserved existing ${org.candidateCopyRelativePath} untouched`,
+                });
+              }
 
               if (convertible && config.allyEnabled) {
                 const allyPath = deriveAllyPdfPathFromOriginal(
@@ -919,6 +1151,8 @@ export class SyncEngine {
                 detail: err instanceof Error ? err.message : String(err),
               });
               emit();
+            } finally {
+              if (pendingSource) await cancelStreamSource(pendingSource);
             }
           }
 
@@ -927,6 +1161,7 @@ export class SyncEngine {
             for (const cand of allyCandidates) {
               if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
 
+              let pendingAllySource: StreamSource | null = null;
               try {
                 const dirKey = directoryOfPath(cand.entry.relativePath).toLowerCase();
                 const dirNativePdfs = nativePdfsByDir.get(dirKey) ?? [];
@@ -967,7 +1202,7 @@ export class SyncEngine {
                   refreshCourseContext: async () => {
                     const refreshed = await refreshAllyCourseContext(course.id, this.fetchImpl, signal);
                     // Preserve folder/section/assign hash maps merged from subpages!
-                    allyCtx = mergeAllyContexts(allyCtx, refreshed);
+                    allyCtx = mergeAllyContexts(allyCtx, refreshed, { isRefresh: true });
                     return allyCtx;
                   },
                   fetchImpl: this.fetchImpl,
@@ -1013,12 +1248,43 @@ export class SyncEngine {
                   });
                   continue;
                 }
+                pendingAllySource = pdfStream.source;
 
-                const pdfWrite = await adapter.writeStream(cand.allyPdfRelativePath, pdfStream.source, signal);
+                // Never let an Ally PDF overwrite a different file (e.g. a lecturer's native
+                // `Week1_questions.pdf`, which hasMatchingNativePdf deliberately does not treat as a
+                // duplicate, or a native PDF from another section mapping to the same directory).
+                const allyOwnerKey = `${cand.entry.resourceKey}:ally`;
+                const isTakenByOther = (p: string) => {
+                  const owner = courseUsedPaths.get(p.toLowerCase());
+                  return Boolean(owner && owner.key !== allyOwnerKey);
+                };
+                let allyTargetPath = cand.allyPdfRelativePath;
+                if (isTakenByOther(allyTargetPath)) {
+                  let n = 1;
+                  do {
+                    allyTargetPath = disambiguateCollisionPath(
+                      cand.allyPdfRelativePath,
+                      n === 1 ? 'Ally' : `Ally${n}`,
+                      adapter.maxRelativePathLength,
+                      adapter.maxSegmentLength
+                    );
+                    n++;
+                  } while (isTakenByOther(allyTargetPath) && n < 50);
+                  if (isTakenByOther(allyTargetPath)) {
+                    throw new Error(`No free path for Ally PDF derived from ${cand.entry.relativePath}`);
+                  }
+                }
+
+                const pdfWrite = await adapter.writeStream(allyTargetPath, pdfStream.source, signal);
+                pendingAllySource = null;
+                courseUsedPaths.set(allyTargetPath.toLowerCase(), {
+                  sha256: pdfWrite.sha256,
+                  key: allyOwnerKey,
+                });
                 await putJournalEntry({
                   ...cand.entry,
                   allyPdfStatus: 'synced',
-                  allyRelativePath: cand.allyPdfRelativePath,
+                  allyRelativePath: allyTargetPath,
                   allySha256: pdfWrite.sha256,
                 });
 
@@ -1026,7 +1292,7 @@ export class SyncEngine {
                 progress.bytesDownloaded += pdfWrite.bytesWritten;
                 progress.recentFiles = [
                   {
-                    path: cand.allyPdfRelativePath,
+                    path: allyTargetPath,
                     bytes: pdfWrite.bytesWritten,
                     kind: 'ally_pdf' as const,
                     timestamp: Date.now(),
@@ -1050,6 +1316,8 @@ export class SyncEngine {
                   message: `Ally PDF failed for ${cand.entry.finalFilename} (will retry on next sync)`,
                   detail: err instanceof Error ? err.message : String(err),
                 });
+              } finally {
+                if (pendingAllySource) await cancelStreamSource(pendingAllySource);
               }
             }
           }
@@ -1057,46 +1325,41 @@ export class SyncEngine {
 
         // Dirty-hash-gated per-course INDEX.md (when enabled or UCL Strict preset active)
         if (mode === 'sync' && (config.generateIndexMd || config.namingPreset === 'ucl_strict')) {
-          const courseEntries = await getJournalByCourse(course.id);
-          const idxDoc = buildCourseIndexMarkdown(course, rootFolder, courseEntries);
-          const prevHash = await getIndexHash(idxDoc.relativePath);
-          if (forceRebuildIndex || prevHash?.contentHash !== idxDoc.inventoryHash) {
-            const w = await adapter.writeText(idxDoc.relativePath, idxDoc.content);
-            await putIndexHash({
-              path: idxDoc.relativePath,
-              contentHash: idxDoc.inventoryHash,
-              remoteId: w.remoteId,
-              updatedAt: Date.now(),
-            });
+          try {
+            const courseEntries = await getJournalByCourse(course.id);
+            const idxDoc = buildCourseIndexMarkdown(course, rootFolder, courseEntries);
+            await writeIndexIfDirty(idxDoc.relativePath, idxDoc.content, idxDoc.inventoryHash);
+          } catch (err) {
+            await handleIndexWriteError(err, `INDEX.md for ${course.primaryCode}`, course.primaryCode);
           }
         }
       }
 
       // Dirty-hash-gated Master INDEX.md & SHA-256 Manifest across ALL active courses
       if (mode === 'sync' && (config.generateIndexMd || config.namingPreset === 'ucl_strict')) {
-        const allEntries = await getAllJournalEntries();
-        const { masterIndex, masterManifest } = buildMasterIndexAndManifest(allActiveCoursePlans, allEntries);
-
-        const prevMaster = await getIndexHash(masterIndex.relativePath);
-        if (forceRebuildIndex || prevMaster?.contentHash !== masterIndex.inventoryHash) {
-          const w = await adapter.writeText(masterIndex.relativePath, masterIndex.content);
-          await putIndexHash({
-            path: masterIndex.relativePath,
-            contentHash: masterIndex.inventoryHash,
-            remoteId: w.remoteId,
-            updatedAt: Date.now(),
-          });
+        let master: ReturnType<typeof buildMasterIndexAndManifest> | null = null;
+        try {
+          const allEntries = await getAllJournalEntries();
+          master = buildMasterIndexAndManifest(allActiveCoursePlans, allEntries);
+        } catch (err) {
+          await handleIndexWriteError(err, 'Master INDEX.md / manifest');
         }
-
-        const prevMan = await getIndexHash(masterManifest.relativePath);
-        if (forceRebuildIndex || prevMan?.contentHash !== masterManifest.inventoryHash) {
-          const w = await adapter.writeText(masterManifest.relativePath, masterManifest.content);
-          await putIndexHash({
-            path: masterManifest.relativePath,
-            contentHash: masterManifest.inventoryHash,
-            remoteId: w.remoteId,
-            updatedAt: Date.now(),
-          });
+        if (master) {
+          const { masterIndex, masterManifest } = master;
+          try {
+            await writeIndexIfDirty(masterIndex.relativePath, masterIndex.content, masterIndex.inventoryHash);
+          } catch (err) {
+            await handleIndexWriteError(err, masterIndex.relativePath);
+          }
+          try {
+            await writeIndexIfDirty(
+              masterManifest.relativePath,
+              masterManifest.content,
+              masterManifest.inventoryHash
+            );
+          } catch (err) {
+            await handleIndexWriteError(err, masterManifest.relativePath);
+          }
         }
       }
 

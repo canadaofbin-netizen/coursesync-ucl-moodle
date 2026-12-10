@@ -20,7 +20,13 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { DEFAULT_CONFIG, PRIVACY_POLICY_URL } from '../../shared/constants';
+import {
+  DEFAULT_CONFIG,
+  INITIAL_PROGRESS,
+  PRIVACY_POLICY_URL,
+  STORAGE_KEYS,
+} from '../../shared/constants';
+import { isValidDailyTime } from '../../background/scheduler';
 import {
   clearFsaaRootHandle,
   clearSyncCachesOnly,
@@ -32,11 +38,29 @@ import {
 import { sendUiMessage } from '../../shared/messaging';
 import type {
   CourseCategoryType,
+  CoursePreference,
   DiscoveredCourse,
   SyncConfig,
   SyncLogEntry,
   SyncProgressState,
+  UiTriggerResponse,
 } from '../../shared/types';
+
+/** Text inputs whose in-progress value lives in a draft that background refreshes never overwrite. */
+type DraftField =
+  | 'downloadsSubfolder'
+  | 'googlePickerBaseUrl'
+  | 'googleGcpProjectNumber'
+  | 'googlePickerApiKey'
+  | 'googleWebClientId'
+  | 'candidateNumber'
+  | 'dailyTime';
+
+type ConfigResponse = { ok?: boolean; config?: SyncConfig; error?: string };
+
+const LOG_REFRESH_THROTTLE_MS = 2000;
+/** Interactive Google sign-in can take minutes (account chooser, 2FA). */
+const GOOGLE_CONNECT_TIMEOUT_MS = 5 * 60 * 1000;
 
 type TabId = 'destination' | 'schedule' | 'courses' | 'organization' | 'logs';
 const TAB_ORDER: TabId[] = ['destination', 'schedule', 'courses', 'organization', 'logs'];
@@ -98,6 +122,14 @@ export const OptionsApp: React.FC = () => {
     null
   );
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [drafts, setDrafts] = useState<Partial<Record<DraftField, string>>>({});
+  // Monotonic counters: a response is applied only if no newer request has been issued since.
+  const stateRequestRef = useRef(0);
+  const logsRequestRef = useRef(0);
+  const logsThrottleRef = useRef<{ timer: ReturnType<typeof setTimeout> | null; lastAt: number }>({
+    timer: null,
+    lastAt: 0,
+  });
   const tabRefs = useRef<Record<TabId, HTMLButtonElement | null>>({
     destination: null,
     schedule: null,
@@ -129,47 +161,164 @@ export const OptionsApp: React.FC = () => {
     };
   }, []);
 
-  const refreshState = useCallback(async () => {
-    const res = await sendUiMessage<{ config: SyncConfig; progress: SyncProgressState }>({
-      type: 'UI_GET_STATE',
-    });
-    if (res?.config) setConfig(res.config);
-    if (res?.progress) setProgress(res.progress);
-
-    const handle = (await getFsaaRootHandle()) as PermissionHandle | null;
-    if (!handle) {
-      setFsaaPerm('none');
-    } else if (typeof handle.queryPermission === 'function') {
-      const state = await handle.queryPermission({ mode: 'readwrite' });
-      setFsaaPerm(state);
-    } else {
-      setFsaaPerm('granted');
+  const refreshLogs = useCallback(async () => {
+    const reqId = ++logsRequestRef.current;
+    try {
+      const recentLogs = await getSyncLogs(250);
+      if (reqId === logsRequestRef.current) setLogs(recentLogs);
+    } catch {
+      // IndexedDB unavailable; keep the previous log view
     }
-
-    const recentLogs = await getSyncLogs(250);
-    setLogs(recentLogs);
   }, []);
+
+  /** Coalesces log reloads triggered by frequent progress writes (~every 300ms during a sync). */
+  const scheduleLogsRefresh = useCallback(() => {
+    const t = logsThrottleRef.current;
+    if (t.timer) return;
+    const wait = Math.max(0, LOG_REFRESH_THROTTLE_MS - (Date.now() - t.lastAt));
+    t.timer = setTimeout(() => {
+      t.timer = null;
+      t.lastAt = Date.now();
+      void refreshLogs();
+    }, wait);
+  }, [refreshLogs]);
+
+  const refreshFsaaPerm = useCallback(async () => {
+    try {
+      const handle = (await getFsaaRootHandle()) as PermissionHandle | null;
+      if (!handle) {
+        setFsaaPerm('none');
+      } else if (typeof handle.queryPermission === 'function') {
+        setFsaaPerm(await handle.queryPermission({ mode: 'readwrite' }));
+      } else {
+        setFsaaPerm('granted');
+      }
+    } catch {
+      // Keep previous permission state
+    }
+  }, []);
+
+  /** Applies a config snapshot; also invalidates older in-flight UI_GET_STATE responses. */
+  const applyConfig = useCallback((next: SyncConfig) => {
+    stateRequestRef.current++;
+    setConfig(next);
+  }, []);
+
+  const refreshState = useCallback(async () => {
+    const reqId = ++stateRequestRef.current;
+    try {
+      const res = await sendUiMessage<{ config?: SyncConfig; progress?: SyncProgressState }>({
+        type: 'UI_GET_STATE',
+      });
+      if (reqId === stateRequestRef.current) {
+        // Text inputs read from `drafts` first, so replacing config never clobbers typing.
+        if (res?.config) setConfig(res.config);
+        if (res?.progress) setProgress(res.progress);
+      }
+    } catch {
+      // Transient SW wake errors
+    }
+    await refreshFsaaPerm();
+    await refreshLogs();
+  }, [refreshFsaaPerm, refreshLogs]);
 
   useEffect(() => {
     void refreshState();
-    const onStorageChange = () => {
-      void refreshState();
+    const onStorageChange = (
+      changes: Record<string, chrome.storage.StorageChange>,
+      areaName: string
+    ) => {
+      if (areaName === 'local' && changes[STORAGE_KEYS.CONFIG]) {
+        void refreshState();
+        return;
+      }
+      if (areaName === 'session' && changes[STORAGE_KEYS.PROGRESS]) {
+        const next = changes[STORAGE_KEYS.PROGRESS].newValue as SyncProgressState | undefined;
+        setProgress(next ? { ...INITIAL_PROGRESS, ...next } : INITIAL_PROGRESS);
+        scheduleLogsRefresh();
+      }
     };
     chrome.storage?.onChanged?.addListener(onStorageChange);
+    const throttle = logsThrottleRef.current;
     return () => {
       chrome.storage?.onChanged?.removeListener(onStorageChange);
+      if (throttle.timer) clearTimeout(throttle.timer);
+      throttle.timer = null;
     };
-  }, [refreshState]);
+  }, [refreshState, scheduleLogsRefresh]);
 
-  const updateConfig = async (patch: Partial<SyncConfig>, toastMsg = 'Settings saved.') => {
-    const res = await sendUiMessage<{ ok: boolean; config?: SyncConfig }>({
-      type: 'UI_SAVE_CONFIG',
-      patch,
-    });
+  const updateConfig = async (
+    patch: Partial<SyncConfig>,
+    toastMsg = 'Settings saved.'
+  ): Promise<boolean> => {
+    const res = await sendUiMessage<ConfigResponse>({ type: 'UI_SAVE_CONFIG', patch });
     if (res?.config) {
-      setConfig(res.config);
+      applyConfig(res.config);
       showToast('success', toastMsg);
+      return true;
     }
+    showToast('danger', res?.error ?? 'Failed to save settings.');
+    return false;
+  };
+
+  const draftValue = (field: DraftField): string => drafts[field] ?? String(config[field] ?? '');
+
+  const setDraft = (field: DraftField, value: string) => {
+    setDrafts((d) => ({ ...d, [field]: value }));
+  };
+
+  const clearDraft = (field: DraftField, ifValue?: string) => {
+    setDrafts((d) => {
+      if (!(field in d)) return d;
+      if (ifValue !== undefined && d[field] !== ifValue) return d; // User kept typing
+      const next = { ...d };
+      delete next[field];
+      return next;
+    });
+  };
+
+  /** Saves a text draft on blur. The draft is dropped on success, or kept on failure so input isn't lost. */
+  const commitDraft = async (field: DraftField, normalize: (v: string) => string) => {
+    const raw = drafts[field];
+    if (raw === undefined) return;
+    const value = normalize(raw);
+    if (value === config[field]) {
+      clearDraft(field, raw);
+      return;
+    }
+    const ok = await updateConfig({ [field]: value } as Partial<SyncConfig>);
+    if (ok) clearDraft(field, raw);
+  };
+
+  const commitDailyTime = async (value: string) => {
+    if (!isValidDailyTime(value)) return;
+    setDraft('dailyTime', value);
+    const ok = value === config.dailyTime ? true : await updateConfig({ dailyTime: value });
+    if (ok) clearDraft('dailyTime', value);
+  };
+
+  const triggerSync = async (
+    msg: { mode: 'sync' | 'scan'; forceVerify?: boolean; forceRebuildIndex?: boolean },
+    startedText: string
+  ) => {
+    try {
+      const res = await sendUiMessage<UiTriggerResponse>({ type: 'UI_TRIGGER_SYNC', ...msg });
+      if (res?.ok) {
+        showToast('success', startedText);
+      } else if (res?.alreadyRunning) {
+        showToast('warn', res.error ?? 'A sync is already running.');
+      } else {
+        showToast('danger', res?.error ?? 'Failed to start sync.');
+      }
+    } catch (err) {
+      showToast('danger', `Failed to start sync: ${String(err)}`);
+    }
+  };
+
+  const handleCancelSync = async () => {
+    showToast('warn', 'Cancelling sync...');
+    const res = await sendUiMessage<{ ok?: boolean; error?: string }>({ type: 'UI_CANCEL_SYNC' });
+    if (!res?.ok) showToast('danger', res?.error ?? 'Failed to cancel sync.');
   };
 
   const handleTabKeyDown = (e: React.KeyboardEvent, current: TabId) => {
@@ -189,6 +338,10 @@ export const OptionsApp: React.FC = () => {
   };
 
   const handlePickLocalFolder = async () => {
+    if (isRunning) {
+      showToast('warn', 'Cannot change the destination while a sync is running. Cancel it first.');
+      return;
+    }
     if (typeof window.showDirectoryPicker !== 'function') {
       showToast('danger', 'File System Access API is not supported in this browser.');
       return;
@@ -224,8 +377,7 @@ export const OptionsApp: React.FC = () => {
           : 'granted';
       setFsaaPerm(perm);
       if (perm === 'granted') {
-        showToast('success', 'Folder permission granted! Resuming sync...');
-        await sendUiMessage({ type: 'UI_TRIGGER_SYNC', mode: 'sync' });
+        await triggerSync({ mode: 'sync' }, 'Folder permission granted! Resuming sync...');
       } else {
         showToast('warn', 'Folder write permission was not granted.');
       }
@@ -238,38 +390,70 @@ export const OptionsApp: React.FC = () => {
     setDiscoveringCourses(true);
     showToast('success', 'Scanning enrolled UCL Moodle courses...');
     try {
-      await sendUiMessage({ type: 'UI_DISCOVER_COURSES' });
+      const res = await sendUiMessage<UiTriggerResponse>({ type: 'UI_DISCOVER_COURSES' });
+      if (!res?.ok) {
+        showToast(res?.alreadyRunning ? 'warn' : 'danger', res?.error ?? 'Course refresh failed.');
+        return;
+      }
       await new Promise((r) => setTimeout(r, 2000));
       await refreshState();
+    } catch (err) {
+      showToast('danger', `Course refresh failed: ${String(err)}`);
     } finally {
       setDiscoveringCourses(false);
     }
   };
 
-  const toggleCourse = async (course: DiscoveredCourse, enabled: boolean) => {
-    const existing = config.coursePreferences[course.id] ?? {
-      courseId: course.id,
-      enabled: course.isInProgress,
-    };
-    await updateConfig({
-      coursePreferences: {
-        ...config.coursePreferences,
-        [course.id]: { ...existing, enabled },
-      },
+  /**
+   * Course preference edits go through UI_SET_COURSE_PREF(S), which the SW merges per courseId in
+   * its config write queue, so rapid clicks (or a concurrent engine write) can't drop each other.
+   */
+  const saveCoursePrefs = async (
+    prefs: Record<number, Partial<CoursePreference>>,
+    toastMsg = 'Settings saved.'
+  ) => {
+    // Optimistic local merge so fast consecutive clicks render immediately
+    setConfig((c) => {
+      const merged = { ...c.coursePreferences };
+      for (const [id, pref] of Object.entries(prefs)) {
+        const courseId = Number(id);
+        const base = merged[courseId] ?? {
+          courseId,
+          enabled: c.discoveredCourses.find((d) => d.id === courseId)?.isInProgress ?? false,
+        };
+        merged[courseId] = { ...base, ...pref, courseId };
+      }
+      return { ...c, coursePreferences: merged };
     });
+    const ids = Object.keys(prefs);
+    const res =
+      ids.length === 1
+        ? await sendUiMessage<ConfigResponse>({
+            type: 'UI_SET_COURSE_PREF',
+            courseId: Number(ids[0]),
+            pref: prefs[Number(ids[0])],
+          })
+        : await sendUiMessage<ConfigResponse>({ type: 'UI_SET_COURSE_PREFS', prefs });
+    if (res?.config) {
+      applyConfig(res.config);
+      showToast('success', toastMsg);
+    } else {
+      showToast('danger', res?.error ?? 'Failed to save course selection.');
+      void refreshState();
+    }
+  };
+
+  const toggleCourse = async (course: DiscoveredCourse, enabled: boolean) => {
+    await saveCoursePrefs({ [course.id]: { enabled } });
   };
 
   const bulkSetCourses = async (mode: 'active_only' | 'none') => {
-    const nextPrefs = { ...config.coursePreferences };
+    const updates: Record<number, Partial<CoursePreference>> = {};
     for (const c of config.discoveredCourses) {
-      const existing = nextPrefs[c.id] ?? { courseId: c.id, enabled: c.isInProgress };
-      nextPrefs[c.id] = {
-        ...existing,
-        enabled: mode === 'active_only' ? c.isInProgress : false,
-      };
+      updates[c.id] = { enabled: mode === 'active_only' ? c.isInProgress : false };
     }
-    await updateConfig(
-      { coursePreferences: nextPrefs },
+    await saveCoursePrefs(
+      updates,
       mode === 'active_only'
         ? 'Enabled active in-progress courses only.'
         : 'Unchecked all courses.'
@@ -277,16 +461,7 @@ export const OptionsApp: React.FC = () => {
   };
 
   const overrideCategory = async (course: DiscoveredCourse, cat: CourseCategoryType) => {
-    const existing = config.coursePreferences[course.id] ?? {
-      courseId: course.id,
-      enabled: course.isInProgress,
-    };
-    await updateConfig({
-      coursePreferences: {
-        ...config.coursePreferences,
-        [course.id]: { ...existing, categoryOverride: cat },
-      },
-    });
+    await saveCoursePrefs({ [course.id]: { categoryOverride: cat } });
   };
 
   const handleImportRidJson = async () => {
@@ -314,11 +489,18 @@ export const OptionsApp: React.FC = () => {
       | 'UI_GOOGLE_OPEN_PICKER',
     successText: string
   ) => {
-    const res = await sendUiMessage<{ ok: boolean; config?: SyncConfig; error?: string }>({
-      type,
-    });
+    const res = await sendUiMessage<ConfigResponse>(
+      { type },
+      type === 'UI_GOOGLE_CONNECT'
+        ? {
+            timeoutMs: GOOGLE_CONNECT_TIMEOUT_MS,
+            noResponseError:
+              'Google sign-in did not finish (it timed out or the extension background restarted). Please try again.',
+          }
+        : {}
+    );
     if (res?.ok) {
-      if (res.config) setConfig(res.config);
+      if (res.config) applyConfig(res.config);
       showToast('success', successText);
       if (type === 'UI_GOOGLE_OPEN_PICKER') {
         setTimeout(() => void refreshState(), 4000);
@@ -356,9 +538,18 @@ export const OptionsApp: React.FC = () => {
     if (!window.confirm('Reset ALL CourseSync settings, logs, caches, and folder handles?')) {
       return;
     }
-    await clearFsaaRootHandle();
-    await sendUiMessage({ type: 'UI_RESET_ALL_DATA' });
-    setConfig(DEFAULT_CONFIG);
+    try {
+      await clearFsaaRootHandle();
+    } catch {
+      // Continue with SW reset
+    }
+    const res = await sendUiMessage<ConfigResponse>({ type: 'UI_RESET_ALL_DATA' });
+    if (!res?.ok) {
+      showToast('danger', res?.error ?? 'Reset failed.');
+      return;
+    }
+    applyConfig(res.config ?? DEFAULT_CONFIG);
+    setDrafts({});
     setFsaaPerm('none');
     setLogs([]);
     showToast('success', 'All extension data has been reset.');
@@ -409,10 +600,7 @@ export const OptionsApp: React.FC = () => {
             <button
               type="button"
               className="btn btn-danger btn-sm"
-              onClick={() => {
-                void sendUiMessage({ type: 'UI_CANCEL_SYNC' });
-                showToast('warn', 'Cancelling sync...');
-              }}
+              onClick={() => void handleCancelSync()}
             >
               <Square size={12} aria-hidden="true" /> Cancel
             </button>
@@ -421,10 +609,7 @@ export const OptionsApp: React.FC = () => {
           <button
             type="button"
             className="btn btn-primary"
-            onClick={() => {
-              void sendUiMessage({ type: 'UI_TRIGGER_SYNC', mode: 'sync' });
-              showToast('success', 'Sync started in background.');
-            }}
+            onClick={() => void triggerSync({ mode: 'sync' }, 'Sync started in background.')}
           >
             <RefreshCw size={14} aria-hidden="true" /> Sync Now
           </button>
@@ -453,6 +638,27 @@ export const OptionsApp: React.FC = () => {
           >
             <X size={14} aria-hidden="true" />
           </button>
+        </div>
+      )}
+
+      {progress?.status === 'needs_action' && (
+        <div className="alert alert-warn" role="alert" style={{ marginBottom: 16 }}>
+          <div className="row-between" style={{ flexWrap: 'wrap' }}>
+            <div>
+              <strong>Moodle needs you to complete an action (policy/MFA) in the browser</strong>
+              <div>
+                Open UCL Moodle in a normal tab, accept the site policy or finish multi-factor
+                sign-in, then click Sync Now.
+              </div>
+            </div>
+            <button
+              type="button"
+              className="btn btn-warn btn-sm"
+              onClick={() => void sendUiMessage({ type: 'UI_OPEN_RECOVERY_TAB', action: 'moodle-login' })}
+            >
+              Open UCL Moodle
+            </button>
+          </div>
         </div>
       )}
 
@@ -604,12 +810,10 @@ export const OptionsApp: React.FC = () => {
                 <input
                   className="input"
                   aria-label="Chrome Downloads subfolder name"
-                  value={config.downloadsSubfolder}
-                  onChange={(e) => setConfig({ ...config, downloadsSubfolder: e.target.value })}
+                  value={draftValue('downloadsSubfolder')}
+                  onChange={(e) => setDraft('downloadsSubfolder', e.target.value)}
                   onBlur={() =>
-                    void updateConfig({
-                      downloadsSubfolder: config.downloadsSubfolder.trim() || 'UCL_Moodle_Sync',
-                    })
+                    void commitDraft('downloadsSubfolder', (v) => v.trim() || 'UCL_Moodle_Sync')
                   }
                 />
               </div>
@@ -825,15 +1029,9 @@ export const OptionsApp: React.FC = () => {
                         <input
                           className="input"
                           placeholder="https://your-domain.example/picker.html"
-                          value={config.googlePickerBaseUrl}
-                          onChange={(e) =>
-                            setConfig({ ...config, googlePickerBaseUrl: e.target.value })
-                          }
-                          onBlur={() =>
-                            void updateConfig({
-                              googlePickerBaseUrl: config.googlePickerBaseUrl.trim(),
-                            })
-                          }
+                          value={draftValue('googlePickerBaseUrl')}
+                          onChange={(e) => setDraft('googlePickerBaseUrl', e.target.value)}
+                          onBlur={() => void commitDraft('googlePickerBaseUrl', (v) => v.trim())}
                         />
                       </label>
                       <label className="muted">
@@ -841,15 +1039,9 @@ export const OptionsApp: React.FC = () => {
                         <input
                           className="input"
                           placeholder="e.g. 123456789012"
-                          value={config.googleGcpProjectNumber}
-                          onChange={(e) =>
-                            setConfig({ ...config, googleGcpProjectNumber: e.target.value })
-                          }
-                          onBlur={() =>
-                            void updateConfig({
-                              googleGcpProjectNumber: config.googleGcpProjectNumber.trim(),
-                            })
-                          }
+                          value={draftValue('googleGcpProjectNumber')}
+                          onChange={(e) => setDraft('googleGcpProjectNumber', e.target.value)}
+                          onBlur={() => void commitDraft('googleGcpProjectNumber', (v) => v.trim())}
                         />
                       </label>
                       <label className="muted">
@@ -858,15 +1050,9 @@ export const OptionsApp: React.FC = () => {
                           type="password"
                           className="input"
                           placeholder="AIza..."
-                          value={config.googlePickerApiKey}
-                          onChange={(e) =>
-                            setConfig({ ...config, googlePickerApiKey: e.target.value })
-                          }
-                          onBlur={() =>
-                            void updateConfig({
-                              googlePickerApiKey: config.googlePickerApiKey.trim(),
-                            })
-                          }
+                          value={draftValue('googlePickerApiKey')}
+                          onChange={(e) => setDraft('googlePickerApiKey', e.target.value)}
+                          onBlur={() => void commitDraft('googlePickerApiKey', (v) => v.trim())}
                         />
                       </label>
                       <label className="muted">
@@ -875,15 +1061,9 @@ export const OptionsApp: React.FC = () => {
                         <input
                           className="input"
                           placeholder="xxxx.apps.googleusercontent.com"
-                          value={config.googleWebClientId}
-                          onChange={(e) =>
-                            setConfig({ ...config, googleWebClientId: e.target.value })
-                          }
-                          onBlur={() =>
-                            void updateConfig({
-                              googleWebClientId: config.googleWebClientId.trim(),
-                            })
-                          }
+                          value={draftValue('googleWebClientId')}
+                          onChange={(e) => setDraft('googleWebClientId', e.target.value)}
+                          onBlur={() => void commitDraft('googleWebClientId', (v) => v.trim())}
                         />
                       </label>
                     </div>
@@ -922,20 +1102,30 @@ export const OptionsApp: React.FC = () => {
                 id="daily-sync-time"
                 type="time"
                 className="input"
-                value={config.dailyTime}
-                onChange={(e) => void updateConfig({ dailyTime: e.target.value })}
+                value={draftValue('dailyTime')}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setDraft('dailyTime', v);
+                  // Clearing the field (or a partial value) emits '' / invalid: never save that
+                  if (isValidDailyTime(v)) void commitDailyTime(v);
+                }}
+                onBlur={() => {
+                  if (!isValidDailyTime(drafts.dailyTime ?? config.dailyTime)) {
+                    clearDraft('dailyTime'); // Revert to the saved time
+                  }
+                }}
               />
               <button
                 type="button"
                 className="btn btn-sm"
-                onClick={() => void updateConfig({ dailyTime: '06:00' })}
+                onClick={() => void commitDailyTime('06:00')}
               >
                 06:00
               </button>
               <button
                 type="button"
                 className="btn btn-sm"
-                onClick={() => void updateConfig({ dailyTime: '08:00' })}
+                onClick={() => void commitDailyTime('08:00')}
               >
                 08:00
               </button>
@@ -1241,13 +1431,9 @@ export const OptionsApp: React.FC = () => {
                 id="candidate-number"
                 className="input"
                 placeholder="e.g. ABCD1 (leave blank to disable)"
-                value={config.candidateNumber}
-                onChange={(e) => setConfig({ ...config, candidateNumber: e.target.value })}
-                onBlur={() =>
-                  void updateConfig({
-                    candidateNumber: config.candidateNumber.trim().toUpperCase(),
-                  })
-                }
+                value={draftValue('candidateNumber')}
+                onChange={(e) => setDraft('candidateNumber', e.target.value)}
+                onBlur={() => void commitDraft('candidateNumber', (v) => v.trim().toUpperCase())}
               />
               <span className="muted">
                 Creates a <strong>create-once, never-overwrite</strong> working copy (e.g.{' '}
@@ -1298,15 +1484,12 @@ export const OptionsApp: React.FC = () => {
               <button
                 type="button"
                 className="btn btn-sm"
-                onClick={() => {
-                  void sendUiMessage({
-                    type: 'UI_TRIGGER_SYNC',
-                    mode: 'sync',
-                    forceVerify: true,
-                    forceRebuildIndex: true,
-                  });
-                  showToast('success', 'Started Force Verify & Index Rebuild.');
-                }}
+                onClick={() =>
+                  void triggerSync(
+                    { mode: 'sync', forceVerify: true, forceRebuildIndex: true },
+                    'Started Force Verify & Index Rebuild.'
+                  )
+                }
               >
                 <CheckCircle2 size={13} aria-hidden="true" /> Force Verify &amp; Rebuild INDEX.md
               </button>

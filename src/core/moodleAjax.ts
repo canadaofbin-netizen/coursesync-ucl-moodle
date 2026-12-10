@@ -59,11 +59,16 @@ export class MoodleAjaxClient {
     return this.ajaxBlocked;
   }
 
+  /** The fetch implementation this client uses (lets GET-only fallbacks share the injected fetch). */
+  getFetchImpl(): typeof fetch {
+    return this.fetchImpl;
+  }
+
   async ensureSesskey(signal?: AbortSignal): Promise<string> {
     if (this.sesskey) return this.sesskey;
     const preflight = await preflightMoodleSession(this.fetchImpl, signal);
-    if (preflight.status === 'NEEDS_LOGIN') {
-      throw new SyncAuthError('needs_login', preflight.url, preflight.detail ?? 'Login required');
+    if (preflight.status === 'NEEDS_LOGIN' || preflight.status === 'NEEDS_ACTION') {
+      throw new SyncAuthError(preflight.status === 'NEEDS_ACTION' ? 'needs_action' : 'needs_login', preflight.url, preflight.detail ?? 'Login required');
     }
     if (preflight.status === 'NEEDS_VERIFICATION') {
       throw new SyncAuthError(
@@ -122,19 +127,35 @@ export class MoodleAjaxClient {
         signal: timeout.signal,
       });
     } catch (err) {
+      timeout.cleanup();
       if (signal?.aborted) throw err;
       const disambig = await disambiguateFetchError(url, this.fetchImpl, signal);
-      if (disambig.status === 'NEEDS_LOGIN') {
-        throw new SyncAuthError('needs_login', disambig.url, disambig.detail ?? 'Session expired');
+      if (disambig.status === 'NEEDS_LOGIN' || disambig.status === 'NEEDS_ACTION') {
+        throw new SyncAuthError(disambig.status === 'NEEDS_ACTION' ? 'needs_action' : 'needs_login', disambig.url, disambig.detail ?? 'Session expired');
       }
       if (disambig.status === 'NEEDS_VERIFICATION') {
         throw new SyncAuthError('needs_verification', disambig.url, disambig.detail ?? 'Challenge detected');
       }
       throw new SyncNetworkError(err instanceof Error ? err.message : String(err));
+    }
+
+    // Keep the request timeout armed until the body has been read: a server that sends headers
+    // and then stalls must still time out.
+    let rawText: string;
+    try {
+      rawText = await this.readResponseText(resp, methodname);
+    } catch (err) {
+      if (!signal?.aborted && timeout.signal.aborted && !(err instanceof SyncNetworkError)) {
+        throw new SyncNetworkError(`Moodle AJAX ${methodname} timed out while reading the response`);
+      }
+      throw err;
     } finally {
       timeout.cleanup();
     }
+    return this.parseEnvelope<T>(rawText, methodname, args, signal, allowSesskeyRetry);
+  }
 
+  private async readResponseText(resp: Response, methodname: string): Promise<string> {
     if (resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400)) {
       throw new SyncAuthError('needs_login', MOODLE_COURSES_URL, 'Moodle AJAX redirected to login');
     }
@@ -181,7 +202,16 @@ export class MoodleAjaxClient {
     if (isMoodleLoginHtml(rawText)) {
       throw new SyncAuthError('needs_login', MOODLE_COURSES_URL, 'Moodle AJAX returned login HTML');
     }
+    return rawText;
+  }
 
+  private async parseEnvelope<T>(
+    rawText: string,
+    methodname: string,
+    args: Record<string, unknown>,
+    signal: AbortSignal | undefined,
+    allowSesskeyRetry: boolean
+  ): Promise<T> {
     let payload: Array<{
       error?: boolean;
       data?: T;

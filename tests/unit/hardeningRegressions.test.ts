@@ -272,14 +272,16 @@ describe('Hardening regressions — daily append-only reliability & P0/P1 fixes'
       <link href="https://cdn.ally.ac/static/ally.css" />
       <script>
         require(['filter_ally/main'], function(amd) {
-          amd.init("${jwt}", "https://prod-eu-central-1.ally.ac", 206);
+          amd.init("${jwt}", "https:\\/\\/prod-ca-central-1.ally.ac", 451);
         });
         window.unrelatedWidget = {"clientId": 99999};
+        var other = "https://prod-ap-southeast-2.ally.ac";
       </script>
     `;
     const ctx = extractAllyContextFromHtml(html, 100);
-    expect(ctx.baseUrl).toBe('https://prod-eu-central-1.ally.ac');
-    expect(ctx.clientId).toBe('206');
+    // Non-default values (not DEFAULT_ALLY_BASE_URL / DEFAULT_ALLY_CLIENT_ID) so a no-op extractor fails
+    expect(ctx.baseUrl).toBe('https://prod-ca-central-1.ally.ac');
+    expect(ctx.clientId).toBe('451');
   });
 
   it('halts immediately on DriveQuotaExceededError and DriveAuthExpiredError inside Phase A', async () => {

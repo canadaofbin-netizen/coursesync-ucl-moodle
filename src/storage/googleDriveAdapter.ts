@@ -14,7 +14,7 @@ import {
 } from '../shared/db';
 import { callSwRpc } from '../shared/messaging';
 import { computeBackoffMs, parseRetryAfterMs, sleep } from '../core/rateLimiter';
-import { createTimeoutController } from '../core/sessionDetector';
+import { SyncNetworkError, createTimeoutController } from '../core/sessionDetector';
 import {
   IncrementalSha256,
   computeStringSha256,
@@ -36,6 +36,14 @@ export class DriveQuotaExceededError extends Error {
   constructor(message = 'Google Drive storage quota is full.') {
     super(message);
     this.name = 'DriveQuotaExceededError';
+  }
+}
+
+/** Non-retryable resumable upload failure (session gone / server lost committed bytes). */
+class DriveResumableFatalError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'DriveResumableFatalError';
   }
 }
 
@@ -91,44 +99,229 @@ async function parseDriveErrorReason(resp: Response): Promise<string | null> {
   }
 }
 
+/** Minimum assumed uplink throughput used to scale per-chunk upload timeouts (64 KiB/s). */
+const MIN_UPLOAD_BYTES_PER_SEC = 64 * 1024;
+const MIN_CHUNK_TIMEOUT_MS = 90_000;
+
 /**
- * Creates a default `My Drive/UCL_Moodle_Sync` root folder (zero external Picker dependency).
+ * Per-request timeout for a resumable chunk PUT: never below 90 s, otherwise long enough
+ * for `bytes` at 64 KiB/s, growing linearly with each retry for persistently slow links.
  */
-export async function createDefaultDriveRootFolder(
-  accessToken: string,
-  folderName = 'UCL_Moodle_Sync',
-  fetchImpl?: typeof fetch
-): Promise<{ id: string; name: string }> {
-  const safeFetch = resolveFetch(fetchImpl);
-  // Reuse existing app-created folder of same name in My Drive root if already present
-  const q = `name = '${escapeDriveQueryValue(folderName)}' and 'root' in parents and mimeType = '${DRIVE_FOLDER_MIME}' and trashed = false`;
-  const listUrl = `${DRIVE_API_BASE}/files?q=${encodeURIComponent(q)}&fields=files(id,name)&supportsAllDrives=true&includeItemsFromAllDrives=true`;
-  const listResp = await safeFetch(listUrl, {
-    method: 'GET',
-    headers: { Authorization: `Bearer ${accessToken}` },
-  });
-  if (listResp.ok) {
-    const data = (await listResp.json()) as { files?: Array<{ id: string; name: string }> };
-    if (data.files && data.files.length > 0) {
-      return data.files[0];
+export function computeChunkTimeoutMs(bytes: number, retry = 0): number {
+  const base = Math.max(MIN_CHUNK_TIMEOUT_MS, Math.ceil((bytes / MIN_UPLOAD_BYTES_PER_SEC) * 1000));
+  return base * (1 + Math.max(0, retry));
+}
+
+/**
+ * True for transport-level failures worth retrying: fetch `TypeError` (DNS/TCP/TLS drop),
+ * our own timeout abort (`SyncNetworkError` / `TimeoutError`), or an `AbortError` that did
+ * NOT originate from the caller's (user) signal.
+ */
+export function isTransientDriveNetworkError(err: unknown, userSignal?: AbortSignal): boolean {
+  if (userSignal?.aborted) return false;
+  if (err instanceof TypeError) return true;
+  if (err instanceof SyncNetworkError) return true;
+  if (
+    err instanceof DOMException &&
+    (err.name === 'TimeoutError' || err.name === 'NetworkError' || err.name === 'AbortError')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export interface DriveFetchOptions {
+  /** Retry 5xx responses with backoff (default true). */
+  retryServerErrors?: boolean;
+  /** Per-attempt timeout in ms (default 45 s). */
+  timeoutMs?: number;
+  /**
+   * Retry transport errors/timeouts with backoff. Defaults to true for every method except
+   * POST (non-idempotent creates must re-check existence themselves before retrying).
+   */
+  retryNetworkErrors?: boolean;
+}
+
+/**
+ * Executes a Google Drive API request with:
+ * - Automatic 401 token invalidation & single refresh retry
+ * - HTTP 429 & HTTP 403 (`userRateLimitExceeded` / `rateLimitExceeded` / `quotaExceeded`) exponential backoff
+ * - Terminal HTTP 403 `storageQuotaExceeded` / `teamDriveFileLimitExceeded` immediate halt
+ * - Network error / timeout backoff for idempotent requests (never for caller aborts)
+ */
+async function driveFetchWithRetry(
+  fetchImpl: typeof fetch,
+  tokenProvider: GoogleTokenProvider,
+  url: string,
+  initFactory: (token: string) => RequestInit,
+  signal?: AbortSignal,
+  options: DriveFetchOptions = {}
+): Promise<Response> {
+  const timeoutMs = options.timeoutMs ?? 45_000;
+
+  let token = await tokenProvider.getAccessToken(false);
+  if (!token) throw new DriveAuthExpiredError();
+
+  let refreshedOn401 = false;
+
+  for (let attempt = 0; attempt <= MAX_DRIVE_RETRIES; attempt++) {
+    const init = initFactory(token);
+    const method = (init.method ?? 'GET').toUpperCase();
+    const retryNetworkErrors = options.retryNetworkErrors ?? method !== 'POST';
+    // Non-idempotent POST creates (folders/files) should not blindly retry on 5xx because
+    // a 504 after server commit would create duplicates; callers handle post-error re-check.
+    const retryServerErrors = options.retryServerErrors ?? method !== 'POST';
+
+    const timeout = createTimeoutController(signal, timeoutMs);
+    let resp: Response;
+    try {
+      resp = await fetchImpl(url, { ...init, signal: timeout.signal });
+    } catch (err) {
+      if (
+        retryNetworkErrors &&
+        attempt < MAX_DRIVE_RETRIES &&
+        isTransientDriveNetworkError(err, signal)
+      ) {
+        await sleep(computeBackoffMs(attempt), signal);
+        continue;
+      }
+      throw err;
+    } finally {
+      timeout.cleanup();
     }
+
+    if (resp.status === 401) {
+      if (!refreshedOn401) {
+        refreshedOn401 = true;
+        await tokenProvider.invalidateAccessToken(token);
+        token = await tokenProvider.getAccessToken(false);
+        if (!token) throw new DriveAuthExpiredError();
+        // Do not consume a retry slot so a 401 on the final retry still executes with the refreshed token
+        attempt--;
+        continue;
+      }
+      throw new DriveAuthExpiredError();
+    }
+
+    if (resp.status === 403) {
+      const reason = await parseDriveErrorReason(resp);
+      if (reason === 'storageQuotaExceeded' || reason === 'teamDriveFileLimitExceeded') {
+        throw new DriveQuotaExceededError(
+          reason === 'teamDriveFileLimitExceeded'
+            ? 'Google Shared Drive file limit reached.'
+            : 'Google Drive storage quota is full.'
+        );
+      }
+      if (
+        (reason === 'userRateLimitExceeded' ||
+          reason === 'rateLimitExceeded' ||
+          reason === 'quotaExceeded') &&
+        attempt < MAX_DRIVE_RETRIES
+      ) {
+        const waitMs =
+          parseRetryAfterMs(resp.headers.get('retry-after')) ?? computeBackoffMs(attempt);
+        await sleep(waitMs, signal);
+        continue;
+      }
+    }
+
+    if (
+      (resp.status === 429 || (retryServerErrors && resp.status >= 500)) &&
+      attempt < MAX_DRIVE_RETRIES
+    ) {
+      const waitMs =
+        parseRetryAfterMs(resp.headers.get('retry-after')) ?? computeBackoffMs(attempt);
+      await sleep(waitMs, signal);
+      continue;
+    }
+
+    return resp;
   }
 
-  const createResp = await safeFetch(`${DRIVE_API_BASE}/files?supportsAllDrives=true&fields=id,name`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'application/json',
+  throw new Error(`Google Drive API request exhausted retries: ${url}`);
+}
+
+/**
+ * Token provider for a single pre-fetched access token: after a 401 invalidation it yields
+ * `null`, so callers surface `DriveAuthExpiredError` instead of re-sending a dead token.
+ */
+function staticTokenProvider(accessToken: string): GoogleTokenProvider {
+  let current: string | null = accessToken;
+  return {
+    async getAccessToken() {
+      return current;
     },
-    body: JSON.stringify({
-      name: folderName,
-      mimeType: DRIVE_FOLDER_MIME,
-    }),
-  });
-  if (!createResp.ok) {
-    throw new Error(`Failed to create default Google Drive folder (HTTP ${createResp.status})`);
+    async invalidateAccessToken(stale) {
+      if (stale === current) current = null;
+    },
+  };
+}
+
+/**
+ * Creates a default `My Drive/UCL_Moodle_Sync` root folder (zero external Picker dependency).
+ *
+ * Pass a `GoogleTokenProvider` (preferred) to get a real token refresh on HTTP 401; a raw
+ * access token string is still accepted for backward compatibility (401 then surfaces as
+ * `DriveAuthExpiredError`). A failed existence lookup throws instead of creating a duplicate.
+ */
+export async function createDefaultDriveRootFolder(
+  auth: string | GoogleTokenProvider,
+  folderName = 'UCL_Moodle_Sync',
+  fetchImpl?: typeof fetch,
+  signal?: AbortSignal
+): Promise<{ id: string; name: string }> {
+  const safeFetch = resolveFetch(fetchImpl);
+  const tokenProvider = typeof auth === 'string' ? staticTokenProvider(auth) : auth;
+  const q = `name = '${escapeDriveQueryValue(folderName)}' and 'root' in parents and mimeType = '${DRIVE_FOLDER_MIME}' and trashed = false`;
+  const listUrl = `${DRIVE_API_BASE}/files?q=${encodeURIComponent(q)}&fields=files(id,name)&supportsAllDrives=true&includeItemsFromAllDrives=true`;
+
+  const findExisting = async (): Promise<{ id: string; name: string } | null> => {
+    const listResp = await driveFetchWithRetry(
+      safeFetch,
+      tokenProvider,
+      listUrl,
+      (tok) => ({ method: 'GET', headers: { Authorization: `Bearer ${tok}` } }),
+      signal
+    );
+    if (!listResp.ok) {
+      throw new Error(`Failed to look up existing Google Drive folder (HTTP ${listResp.status})`);
+    }
+    const data = (await listResp.json()) as { files?: Array<{ id: string; name: string }> };
+    return data.files && data.files.length > 0 ? data.files[0] : null;
+  };
+
+  // Reuse existing app-created folder of same name in My Drive root if already present
+  const existing = await findExisting();
+  if (existing) return existing;
+
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const createResp = await driveFetchWithRetry(
+        safeFetch,
+        tokenProvider,
+        `${DRIVE_API_BASE}/files?supportsAllDrives=true&fields=id,name`,
+        (tok) => ({
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${tok}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ name: folderName, mimeType: DRIVE_FOLDER_MIME }),
+        }),
+        signal
+      );
+      if (!createResp.ok) {
+        throw new Error(`Failed to create default Google Drive folder (HTTP ${createResp.status})`);
+      }
+      return (await createResp.json()) as { id: string; name: string };
+    } catch (err) {
+      if (attempt >= MAX_DRIVE_RETRIES || !isTransientDriveNetworkError(err, signal)) throw err;
+      await sleep(computeBackoffMs(attempt), signal);
+      // The lost POST may have succeeded server-side: re-check before creating again
+      const afterDrop = await findExisting();
+      if (afterDrop) return afterDrop;
+    }
   }
-  return (await createResp.json()) as { id: string; name: string };
 }
 
 export class GoogleDriveAdapter implements StorageAdapter {
@@ -140,13 +333,20 @@ export class GoogleDriveAdapter implements StorageAdapter {
   private readonly tokenProvider: GoogleTokenProvider;
   private readonly fetchImpl: typeof fetch;
   private readonly inflightFolderCreates = new Map<string, Promise<string>>();
+  /**
+   * Shared drive containing `rootFolderId` (null for My Drive). Taken from the constructor
+   * (`config.googleDriveSharedDriveId`) or learned from the root folder's `driveId` in `checkReady()`.
+   */
+  private sharedDriveId: string | null;
 
   constructor(options: {
     rootFolderId: string;
     tokenProvider: GoogleTokenProvider;
     fetchImpl?: typeof fetch;
+    sharedDriveId?: string | null;
   }) {
     this.rootFolderId = options.rootFolderId;
+    this.sharedDriveId = options.sharedDriveId || null;
     this.tokenProvider = options.tokenProvider;
     this.fetchImpl = resolveFetch(options.fetchImpl);
   }
@@ -171,7 +371,7 @@ export class GoogleDriveAdapter implements StorageAdapter {
     // Verify selected root folder still exists, is not trashed, and allows creating files
     try {
       const metaResp = await this.driveFetch(
-        `${DRIVE_API_BASE}/files/${encodeURIComponent(this.rootFolderId)}?fields=id,trashed,capabilities(canAddChildren)&supportsAllDrives=true`,
+        `${DRIVE_API_BASE}/files/${encodeURIComponent(this.rootFolderId)}?fields=id,trashed,driveId,capabilities(canAddChildren)&supportsAllDrives=true`,
         (tok) => ({
           method: 'GET',
           headers: { Authorization: `Bearer ${tok}` },
@@ -189,8 +389,12 @@ export class GoogleDriveAdapter implements StorageAdapter {
         const meta = (await metaResp.json()) as {
           id?: string;
           trashed?: boolean;
+          driveId?: string;
           capabilities?: { canAddChildren?: boolean };
         };
+        if (typeof meta.driveId === 'string' && meta.driveId) {
+          this.sharedDriveId = meta.driveId;
+        }
         if (meta.trashed) {
           await clearDriveCacheStore().catch(() => {});
           return {
@@ -221,82 +425,14 @@ export class GoogleDriveAdapter implements StorageAdapter {
     return { ready: true };
   }
 
-  /**
-   * Executes a Google Drive API request with:
-   * - Automatic 401 token invalidation & single refresh retry
-   * - HTTP 429 & HTTP 403 (`userRateLimitExceeded` / `rateLimitExceeded` / `quotaExceeded`) exponential backoff
-   * - Terminal HTTP 403 `storageQuotaExceeded` / `teamDriveFileLimitExceeded` immediate halt
-   */
-  private async driveFetch(
+  /** See `driveFetchWithRetry` for 401 refresh, 403/429/5xx and network-error retry policy. */
+  private driveFetch(
     url: string,
     initFactory: (token: string) => RequestInit,
     signal?: AbortSignal,
-    options: { retryServerErrors?: boolean; timeoutMs?: number } = {}
+    options: DriveFetchOptions = {}
   ): Promise<Response> {
-    const retryServerErrors = options.retryServerErrors ?? true;
-    const timeoutMs = options.timeoutMs ?? 45_000;
-
-    let token = await this.tokenProvider.getAccessToken(false);
-    if (!token) throw new DriveAuthExpiredError();
-
-    let refreshedOn401 = false;
-
-    for (let attempt = 0; attempt <= MAX_DRIVE_RETRIES; attempt++) {
-      const timeout = createTimeoutController(signal, timeoutMs);
-      let resp: Response;
-      try {
-        resp = await this.fetchImpl(url, {
-          ...initFactory(token),
-          signal: timeout.signal,
-        });
-      } finally {
-        timeout.cleanup();
-      }
-
-      if (resp.status === 401 && !refreshedOn401) {
-        refreshedOn401 = true;
-        await this.tokenProvider.invalidateAccessToken(token);
-        token = await this.tokenProvider.getAccessToken(false);
-        if (!token) throw new DriveAuthExpiredError();
-        continue;
-      }
-
-      if (resp.status === 403) {
-        const reason = await parseDriveErrorReason(resp);
-        if (reason === 'storageQuotaExceeded' || reason === 'teamDriveFileLimitExceeded') {
-          throw new DriveQuotaExceededError(
-            reason === 'teamDriveFileLimitExceeded'
-              ? 'Google Shared Drive file limit reached.'
-              : 'Google Drive storage quota is full.'
-          );
-        }
-        if (
-          (reason === 'userRateLimitExceeded' ||
-            reason === 'rateLimitExceeded' ||
-            reason === 'quotaExceeded') &&
-          attempt < MAX_DRIVE_RETRIES
-        ) {
-          const waitMs =
-            parseRetryAfterMs(resp.headers.get('retry-after')) ?? computeBackoffMs(attempt);
-          await sleep(waitMs, signal);
-          continue;
-        }
-      }
-
-      if (
-        (resp.status === 429 || (retryServerErrors && resp.status >= 500)) &&
-        attempt < MAX_DRIVE_RETRIES
-      ) {
-        const waitMs =
-          parseRetryAfterMs(resp.headers.get('retry-after')) ?? computeBackoffMs(attempt);
-        await sleep(waitMs, signal);
-        continue;
-      }
-
-      return resp;
-    }
-
-    throw new Error(`Google Drive API request exhausted retries: ${url}`);
+    return driveFetchWithRetry(this.fetchImpl, this.tokenProvider, url, initFactory, signal, options);
   }
 
   private async verifyDriveEntityNotTrashed(driveId: string, signal?: AbortSignal): Promise<boolean> {
@@ -308,8 +444,12 @@ export class GoogleDriveAdapter implements StorageAdapter {
       }),
       signal
     );
+    // Only a definitive 404 / trashed=true means "gone"; 403 rate limits, 5xx, etc. must not
+    // evict the cache (that would trigger duplicate folder/file creation).
     if (resp.status === 404) return false;
-    if (!resp.ok) return false;
+    if (!resp.ok) {
+      throw new Error(`Google Drive metadata lookup failed for ${driveId} (HTTP ${resp.status})`);
+    }
     const data = (await resp.json()) as { id?: string; trashed?: boolean };
     return Boolean(data.id && !data.trashed);
   }
@@ -334,6 +474,11 @@ export class GoogleDriveAdapter implements StorageAdapter {
         supportsAllDrives: 'true',
         includeItemsFromAllDrives: 'true',
       });
+      if (this.sharedDriveId) {
+        // Shared drive items are only reliably listed with corpora=drive + driveId
+        params.set('corpora', 'drive');
+        params.set('driveId', this.sharedDriveId);
+      }
       if (pageToken) params.set('pageToken', pageToken);
 
       const resp = await this.driveFetch(
@@ -362,6 +507,82 @@ export class GoogleDriveAdapter implements StorageAdapter {
     }
 
     return null;
+  }
+
+  /**
+   * Creates one folder. POST is not idempotent, so after a dropped connection / timeout we
+   * re-query Drive for the folder (the lost request may have succeeded) before retrying.
+   */
+  private async createFolder(parentId: string, name: string, signal?: AbortSignal): Promise<string> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const createResp = await this.driveFetch(
+          `${DRIVE_API_BASE}/files?supportsAllDrives=true&fields=id`,
+          (token) => ({
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              name,
+              mimeType: DRIVE_FOLDER_MIME,
+              parents: [parentId],
+            }),
+          }),
+          signal
+        );
+        if (!createResp.ok) {
+          throw new Error(`Google Drive folder creation failed for "${name}" (HTTP ${createResp.status})`);
+        }
+        const created = (await createResp.json()) as { id: string };
+        return created.id;
+      } catch (err) {
+        if (attempt >= MAX_DRIVE_RETRIES || !isTransientDriveNetworkError(err, signal)) throw err;
+        await sleep(computeBackoffMs(attempt), signal);
+        const existing = await this.findChildInFolder(parentId, name, DRIVE_FOLDER_MIME, signal);
+        if (existing) return existing.id;
+      }
+    }
+  }
+
+  /**
+   * Resolves a folder path to its Drive ID WITHOUT creating anything (cache first, then
+   * `files.list` per segment). Returns null if any segment does not exist in Drive.
+   */
+  private async resolveDirectoryReadOnly(relativeDirPath: string, signal?: AbortSignal): Promise<string | null> {
+    const cleanDir = relativeDirPath.replace(/^\/+|\/+$/g, '');
+    if (!cleanDir) return this.rootFolderId;
+
+    const cached = await getDriveCacheEntry(`dir:${cleanDir}`);
+    if (cached) {
+      if (await this.verifyDriveEntityNotTrashed(cached.driveId, signal)) return cached.driveId;
+      await deleteDriveCacheEntry(`dir:${cleanDir}`);
+    }
+
+    let parentId = this.rootFolderId;
+    let prefix = '';
+    for (const seg of cleanDir.split('/').filter(Boolean)) {
+      prefix = prefix ? `${prefix}/${seg}` : seg;
+      const segCached = await getDriveCacheEntry(`dir:${prefix}`);
+      if (segCached) {
+        if (await this.verifyDriveEntityNotTrashed(segCached.driveId, signal)) {
+          parentId = segCached.driveId;
+          continue;
+        }
+        await deleteDriveCacheEntry(`dir:${prefix}`);
+      }
+      const child = await this.findChildInFolder(parentId, seg, DRIVE_FOLDER_MIME, signal);
+      if (!child) return null;
+      parentId = child.id;
+      await putDriveCacheEntry({
+        path: `dir:${prefix}`,
+        driveId: parentId,
+        mimeType: DRIVE_FOLDER_MIME,
+        updatedAt: Date.now(),
+      });
+    }
+    return parentId;
   }
 
   /**
@@ -399,31 +620,7 @@ export class GoogleDriveAdapter implements StorageAdapter {
         }
 
         const existingChild = await this.findChildInFolder(parentId, seg, DRIVE_FOLDER_MIME, signal);
-        if (existingChild) {
-          parentId = existingChild.id;
-        } else {
-          const createResp = await this.driveFetch(
-            `${DRIVE_API_BASE}/files?supportsAllDrives=true&fields=id`,
-            (token) => ({
-              method: 'POST',
-              headers: {
-                Authorization: `Bearer ${token}`,
-                'Content-Type': 'application/json',
-              },
-              body: JSON.stringify({
-                name: seg,
-                mimeType: DRIVE_FOLDER_MIME,
-                parents: [parentId],
-              }),
-            }),
-            signal
-          );
-          if (!createResp.ok) {
-            throw new Error(`Google Drive folder creation failed for "${seg}" (HTTP ${createResp.status})`);
-          }
-          const created = (await createResp.json()) as { id: string };
-          parentId = created.id;
-        }
+        parentId = existingChild ? existingChild.id : await this.createFolder(parentId, seg, signal);
 
         await putDriveCacheEntry({
           path: `dir:${prefix}`,
@@ -442,26 +639,25 @@ export class GoogleDriveAdapter implements StorageAdapter {
     return promise;
   }
 
-  async fileExists(relativePath: string, remoteId?: string): Promise<boolean> {
+  async fileExists(relativePath: string, remoteId?: string, signal?: AbortSignal): Promise<boolean> {
     if (remoteId) {
-      const alive = await this.verifyDriveEntityNotTrashed(remoteId);
+      const alive = await this.verifyDriveEntityNotTrashed(remoteId, signal);
       if (alive) return true;
       await deleteDriveCacheEntry(`file:${relativePath}`);
     }
     const cached = await getDriveCacheEntry(`file:${relativePath}`);
     if (cached) {
-      const alive = await this.verifyDriveEntityNotTrashed(cached.driveId);
+      const alive = await this.verifyDriveEntityNotTrashed(cached.driveId, signal);
       if (alive) return true;
       await deleteDriveCacheEntry(`file:${relativePath}`);
     }
     const parts = relativePath.split('/').filter(Boolean);
     const filename = parts.pop();
     if (!filename) return false;
-    const dirPath = parts.join('/');
-    const dirCached = dirPath ? await getDriveCacheEntry(`dir:${dirPath}`) : null;
-    const parentId = dirPath ? dirCached?.driveId : this.rootFolderId;
+    // Resolve the parent via Drive even when the `dir:` cache was reset (never creates folders)
+    const parentId = await this.resolveDirectoryReadOnly(parts.join('/'), signal);
     if (!parentId) return false;
-    const found = await this.findChildInFolder(parentId, filename);
+    const found = await this.findChildInFolder(parentId, filename, undefined, signal);
     return Boolean(found);
   }
 
@@ -536,30 +732,42 @@ export class GoogleDriveAdapter implements StorageAdapter {
     body.set(bytes, metaPart.byteLength);
     body.set(endPart, metaPart.byteLength + bytes.byteLength);
 
-    const resp = await this.driveFetch(
-      `${DRIVE_UPLOAD_BASE}/files?uploadType=multipart&supportsAllDrives=true&fields=id`,
-      (token) => ({
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': `multipart/related; boundary=${boundary}`,
-        },
-        body,
-      }),
-      signal
-    );
-    if (!resp.ok) {
-      throw new Error(`Google Drive multipart POST failed for ${filename} (HTTP ${resp.status})`);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const resp = await this.driveFetch(
+          `${DRIVE_UPLOAD_BASE}/files?uploadType=multipart&supportsAllDrives=true&fields=id`,
+          (token) => ({
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': `multipart/related; boundary=${boundary}`,
+            },
+            body,
+          }),
+          signal
+        );
+        if (!resp.ok) {
+          throw new Error(`Google Drive multipart POST failed for ${filename} (HTTP ${resp.status})`);
+        }
+        const data = (await resp.json()) as { id: string };
+        return data.id;
+      } catch (err) {
+        if (attempt >= MAX_DRIVE_RETRIES || !isTransientDriveNetworkError(err, signal)) throw err;
+        await sleep(computeBackoffMs(attempt), signal);
+        // Multipart create is atomic: if the dropped POST landed, the complete file now exists.
+        // Callers only reach this branch after confirming no same-named file existed beforehand.
+        const landed = await this.findChildInFolder(parentId, filename, undefined, signal);
+        if (landed) return landed.id;
+      }
     }
-    const data = (await resp.json()) as { id: string };
-    return data.id;
   }
 
   /**
    * Shared Streaming Resumable Upload Engine (`POST` Create & `PATCH` Update):
    * - Accumulates strictly in 8 MiB (`8_388_608` B — multiple of 256 KiB) chunks (<=16 MiB RAM)
    * - Validates `Location` origin (`https://www.googleapis.com/`) before sending Bearer tokens
-   * - Explicitly branches on `res.status === 308` (`response.ok === false`!) and honors `Range` & rotated `Location`
+   * - Explicitly branches on `res.status === 308` (`response.ok === false`!) and honors `Range`
+   * - A final chunk answered with 308 covering the whole file is completed via a `bytes *\/<total>` query
    * - Queries persisted offset via `Content-Range: bytes *\/<total>` after `5xx`/network drop
    */
   private async uploadResumableStream(options: {
@@ -594,7 +802,9 @@ export class GoogleDriveAdapter implements StorageAdapter {
           ),
         };
       },
-      signal
+      signal,
+      // Session initiation creates no file until the upload completes: safe to repeat on transient errors
+      { retryNetworkErrors: true, retryServerErrors: true }
     );
 
     if (initResp.status === 404 && existingFileId) {
@@ -604,7 +814,7 @@ export class GoogleDriveAdapter implements StorageAdapter {
       throw new Error(`Google Drive resumable session init failed (HTTP ${initResp.status})`);
     }
 
-    let sessionUri = initResp.headers.get('location');
+    const sessionUri = initResp.headers.get('location');
     if (!isTrustedGoogleUploadLocation(sessionUri)) {
       throw new Error(`Untrusted or missing Google Drive Resumable Location header: ${sessionUri}`);
     }
@@ -617,10 +827,46 @@ export class GoogleDriveAdapter implements StorageAdapter {
 
     const sendChunk = async (payload: Uint8Array, isFinal: boolean): Promise<void> => {
       let localStart = 0;
-      const totalSizeStr = isFinal ? String(uploadedOffset + payload.byteLength) : '*';
+      const targetNext = uploadedOffset + payload.byteLength;
+      const totalSizeStr = isFinal ? String(targetNext) : '*';
+
+      // NOTE on `Location`: fetch() uses `redirect: 'follow'`, so a 308 that carried a
+      // `Location` header would be followed transparently and never reach this code. Drive's
+      // "Resume Incomplete" 308 carries only `Range`, so the session URI never rotates here.
+
+      /**
+       * Applies a 308 `Range` (absent Range = 0 bytes persisted) to local state.
+       * - 'done': this non-final chunk is fully persisted
+       * - 'resend': continue from `localStart` (for a fully persisted FINAL chunk this is an
+       *   empty `bytes *\/<total>` status query, which returns the 200/201 file resource with `id`)
+       * - 'stalled': nothing new persisted; back off and resend the whole chunk
+       */
+      const applyResumeIncomplete = (resp: Response): 'done' | 'resend' | 'stalled' => {
+        const persistedNext = parseDriveRangeNextOffset(resp.headers.get('range')) ?? 0;
+        if (persistedNext >= targetNext) {
+          if (!isFinal) {
+            uploadedOffset = targetNext;
+            return 'done';
+          }
+          localStart = payload.byteLength;
+          return 'resend';
+        }
+        if (persistedNext > uploadedOffset) {
+          localStart = persistedNext - uploadedOffset;
+          return 'resend';
+        }
+        if (persistedNext === uploadedOffset) {
+          localStart = 0;
+          return 'stalled';
+        }
+        // Bytes from earlier chunks (no longer buffered) are missing server-side
+        throw new DriveResumableFatalError(
+          `Google Drive resumable session persisted only ${persistedNext} of ${uploadedOffset} committed bytes`
+        );
+      };
 
       for (let retry = 0; retry <= MAX_DRIVE_RETRIES; retry++) {
-        const slice = localStart === 0 ? payload : payload.subarray(localStart);
+        const slice = payload.subarray(localStart);
         const startByte = uploadedOffset + localStart;
         const endByte = startByte + slice.byteLength - 1;
         const contentRange =
@@ -630,7 +876,7 @@ export class GoogleDriveAdapter implements StorageAdapter {
 
         try {
           const resp = await this.driveFetch(
-            sessionUri!,
+            sessionUri,
             (token) => ({
               method: 'PUT',
               headers: {
@@ -641,57 +887,42 @@ export class GoogleDriveAdapter implements StorageAdapter {
               body: slice as Uint8Array<ArrayBuffer>,
             }),
             signal,
-            // Avoid 36x retry amplification: let this loop run the `bytes */<total>` recovery probe on 5xx
-            { retryServerErrors: false, timeoutMs: 90_000 }
+            // This loop owns retries: on 5xx / network drop it runs the `bytes */<total>` probe
+            // to learn the persisted offset instead of blindly resending (avoids 36x amplification).
+            {
+              retryServerErrors: false,
+              retryNetworkErrors: false,
+              timeoutMs: computeChunkTimeoutMs(slice.byteLength, retry),
+            }
           );
 
           // CRITICAL: HTTP 308 Resume Incomplete has `resp.ok === false`! Handle BEFORE `!resp.ok`.
           if (resp.status === 308) {
-            const rotatedLoc = resp.headers.get('location');
-            if (isTrustedGoogleUploadLocation(rotatedLoc)) {
-              sessionUri = rotatedLoc;
-            }
-            const persistedNext = parseDriveRangeNextOffset(resp.headers.get('range'));
-            if (persistedNext !== null) {
-              const targetNext = uploadedOffset + payload.byteLength;
-              if (persistedNext >= targetNext) {
-                uploadedOffset = targetNext;
-                return;
-              }
-              if (persistedNext > uploadedOffset) {
-                localStart = persistedNext - uploadedOffset;
-                continue;
-              }
-              // persistedNext <= uploadedOffset: chunk was not stored yet; retry cleanly
-              localStart = 0;
+            const outcome = applyResumeIncomplete(resp);
+            if (outcome === 'done') return;
+            if (outcome === 'stalled') {
               if (retry < MAX_DRIVE_RETRIES) {
                 await sleep(computeBackoffMs(retry), signal);
                 continue;
               }
-              throw new Error(`Google Drive resumable chunk made no progress at byte ${uploadedOffset}`);
-            } else {
-              // Per Google Drive Resumable spec, 308 with NO Range header means 0 bytes persisted so far!
-              if (uploadedOffset === 0) {
-                localStart = 0;
-                if (retry < MAX_DRIVE_RETRIES) {
-                  await sleep(computeBackoffMs(retry), signal);
-                  continue;
-                }
-                throw new Error('Google Drive returned HTTP 308 without Range header repeatedly');
-              }
-              throw new Error(`Google Drive returned HTTP 308 without Range at offset ${uploadedOffset}`);
+              throw new DriveResumableFatalError(
+                `Google Drive resumable chunk made no progress at byte ${uploadedOffset}`
+              );
             }
+            continue;
           }
 
           if (resp.status === 200 || resp.status === 201) {
             const data = (await resp.json()) as { id: string };
             finalFileId = data.id;
-            uploadedOffset += payload.byteLength;
+            uploadedOffset = targetNext;
             return;
           }
 
           if (resp.status === 404 || resp.status === 410) {
-            throw new Error(`Google Drive resumable upload session expired (HTTP ${resp.status})`);
+            throw new DriveResumableFatalError(
+              `Google Drive resumable upload session expired (HTTP ${resp.status})`
+            );
           }
 
           throw new Error(`Google Drive resumable chunk failed (HTTP ${resp.status})`);
@@ -699,6 +930,7 @@ export class GoogleDriveAdapter implements StorageAdapter {
           if (
             err instanceof DriveQuotaExceededError ||
             err instanceof DriveAuthExpiredError ||
+            err instanceof DriveResumableFatalError ||
             signal?.aborted ||
             retry >= MAX_DRIVE_RETRIES
           ) {
@@ -709,7 +941,7 @@ export class GoogleDriveAdapter implements StorageAdapter {
           await sleep(computeBackoffMs(retry), signal);
           try {
             const probeResp = await this.driveFetch(
-              sessionUri!,
+              sessionUri,
               (token) => ({
                 method: 'PUT',
                 headers: {
@@ -723,34 +955,22 @@ export class GoogleDriveAdapter implements StorageAdapter {
             if (probeResp.status === 200 || probeResp.status === 201) {
               const data = (await probeResp.json()) as { id: string };
               finalFileId = data.id;
-              uploadedOffset += payload.byteLength;
+              uploadedOffset = targetNext;
               return;
             }
             if (probeResp.status === 308) {
-              const rotatedLoc = probeResp.headers.get('location');
-              if (isTrustedGoogleUploadLocation(rotatedLoc)) {
-                sessionUri = rotatedLoc;
-              }
-              const persistedNext = parseDriveRangeNextOffset(probeResp.headers.get('range'));
-              if (persistedNext !== null && persistedNext >= uploadedOffset) {
-                const targetNext = uploadedOffset + payload.byteLength;
-                if (persistedNext >= targetNext) {
-                  uploadedOffset = targetNext;
-                  return;
-                }
-                localStart = persistedNext - uploadedOffset;
-              } else if (persistedNext === null && uploadedOffset === 0) {
-                localStart = 0;
-              }
+              if (applyResumeIncomplete(probeResp) === 'done') return;
             } else if (probeResp.status === 404 || probeResp.status === 410) {
-              throw new Error(`Resumable upload session lost during recovery probe (HTTP ${probeResp.status})`);
+              throw new DriveResumableFatalError(
+                `Resumable upload session lost during recovery probe (HTTP ${probeResp.status})`
+              );
             }
           } catch (probeErr) {
             if (
               probeErr instanceof DriveQuotaExceededError ||
               probeErr instanceof DriveAuthExpiredError ||
-              signal?.aborted ||
-              (probeErr instanceof Error && probeErr.message.includes('session lost'))
+              probeErr instanceof DriveResumableFatalError ||
+              signal?.aborted
             ) {
               throw probeErr;
             }
@@ -758,6 +978,10 @@ export class GoogleDriveAdapter implements StorageAdapter {
           }
         }
       }
+
+      throw new Error(
+        `Google Drive resumable chunk failed after ${MAX_DRIVE_RETRIES + 1} attempts at byte ${uploadedOffset}`
+      );
     };
 
     const appendBytes = async (incoming: Uint8Array): Promise<void> => {
@@ -833,13 +1057,37 @@ export class GoogleDriveAdapter implements StorageAdapter {
     source: StreamSource,
     signal?: AbortSignal
   ): Promise<WriteResult> {
+    return this.writeStreamInternal(relativePath, source, signal, false);
+  }
+
+  /**
+   * @param createOnly when true, never updates an existing Drive file: re-checks the target
+   *   folder for a same-named file right before uploading and skips if one exists.
+   */
+  private async writeStreamInternal(
+    relativePath: string,
+    source: StreamSource,
+    signal: AbortSignal | undefined,
+    createOnly: boolean
+  ): Promise<WriteResult> {
     const parts = relativePath.split('/').filter(Boolean);
     const filename = parts.pop();
     if (!filename) throw new Error(`Invalid relativePath: ${relativePath}`);
 
     const dirPath = parts.join('/');
     const parentId = await this.ensureDirectory(dirPath, signal);
-    const existingFileId = await this.resolveExistingFileId(relativePath, parentId, filename, signal);
+
+    let existingFileId: string | null;
+    if (createOnly) {
+      const existing = await this.findChildInFolder(parentId, filename, undefined, signal);
+      if (existing) {
+        await source.restStream?.cancel().catch(() => {});
+        return { path: relativePath, bytesWritten: 0, sha256: '', skippedExisting: true };
+      }
+      existingFileId = null;
+    } else {
+      existingFileId = await this.resolveExistingFileId(relativePath, parentId, filename, signal);
+    }
 
     let fileId: string;
     let sha256: string;
@@ -906,7 +1154,7 @@ export class GoogleDriveAdapter implements StorageAdapter {
     source: StreamSource,
     signal?: AbortSignal
   ): Promise<WriteResult> {
-    if ((await hasCandidateCopy(relativePath)) || (await this.fileExists(relativePath))) {
+    if ((await hasCandidateCopy(relativePath)) || (await this.fileExists(relativePath, undefined, signal))) {
       await source.restStream?.cancel().catch(() => {});
       return {
         path: relativePath,
@@ -915,7 +1163,8 @@ export class GoogleDriveAdapter implements StorageAdapter {
         skippedExisting: true,
       };
     }
-    return this.writeStream(relativePath, source, signal);
+    // Create-once: never PATCH an existing file (e.g. a user-edited candidate copy)
+    return this.writeStreamInternal(relativePath, source, signal, true);
   }
 
   async writeText(

@@ -374,12 +374,14 @@ def main():
             strict_state = wait_for_sync_status(popup, {"up_to_date"}, timeout_s=45, prev_finished_at=prev_fin)
             assert strict_state["progress"]["newFilesCount"] >= 6
             strict_files = list_disk_files(os.path.join(DL_DIR, "UCL_Strict_E2E"))
-            cand_rel = [k for k in strict_files if k.endswith("/ABCD1.Rmd")]
-            assert cand_rel, f"Missing Candidate Copy ABCD1.Rmd in {list(strict_files)}"
+            cand_rel = [k for k in strict_files if k.endswith("/ABCD1_Week1_homework_blank.Rmd")]
+            assert cand_rel, f"Missing Candidate Copy ABCD1_Week1_homework_blank.Rmd in {list(strict_files)}"
             assert "INDEX.md" in strict_files
             assert "99_System_and_Reports/00_COURSE_MATERIALS_MASTER_MANIFEST.md" in strict_files
+            assert not any("/Week_01_Foundati/" in k for k in strict_files), f"Week folder split detected: {list(strict_files)}"
+            assert any("/Week_01_Foundations/" in k and k.endswith("_notes.pdf") for k in strict_files), f"Nested lab file not under intact Week_01_Foundations: {list(strict_files)}"
 
-            # Edit ABCD1.Rmd and run Force Verify with v2 template -> ABCD1.Rmd MUST stay untouched!
+            # Edit Candidate Copy and run Force Verify with v2 template -> Candidate Copy MUST stay untouched!
             cand_abs = os.path.join(DL_DIR, "UCL_Strict_E2E", cand_rel[0])
             with open(cand_abs, "wb") as f:
                 f.write(b"# GRADED STUDENT SOLUTION DO NOT OVERWRITE")
@@ -395,7 +397,7 @@ def main():
             )
             strict_verify_state = wait_for_sync_status(popup, {"up_to_date"}, timeout_s=45, prev_finished_at=prev_fin)
             assert open(cand_abs, "rb").read() == b"# GRADED STUDENT SOLUTION DO NOT OVERWRITE"
-            record("E2E-7", "UCL Strict Mode + Destination Reset + Candidate Copy Lock + INDEX.md", f"{len(strict_files)} strict files, ABCD1.Rmd immutable")
+            record("E2E-7", "UCL Strict Mode + Destination Reset + Candidate Copy Lock + INDEX.md", f"{len(strict_files)} strict files, {os.path.basename(cand_rel[0])} immutable, Week_01_Foundations unsplit")
 
             # E2E-8: Session Expiry (302 -> login.microsoftonline.com) -> Login Needed Banner
             ctrl_reset("login_302")

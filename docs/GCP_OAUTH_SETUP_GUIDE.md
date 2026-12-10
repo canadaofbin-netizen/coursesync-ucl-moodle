@@ -6,7 +6,7 @@ This guide walks through configuring the **\$0 Google Cloud Platform (GCP)** res
 
 ## Live Deployed & Configured Resources (\$0 Free Tier)
 - **Custom Domain (Namecheap Education Pack, \$0/yr):** `https://coursesync.me/` (`sc-domain:coursesync.me` DNS-verified in Google Search Console)
-- **Homepage:** `https://coursesync.me/` (fallback GitHub Pages mirror: `https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/`)
+- **Homepage:** `https://coursesync.me/` (the old GitHub Pages URL `https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/` now redirects here because `hosted-pages/CNAME` is `coursesync.me`; it is not an independent mirror)
 - **Privacy Policy:** `https://coursesync.me/privacy.html`
 - **Google Picker Page:** `https://coursesync.me/picker.html`
 - **GCP Project:** `CourseSync UCL Moodle` (`project_id`: `coursesync-ucl-moodle`, **Project Number / Picker `appId`**: `293867263851`)
@@ -52,9 +52,14 @@ Go to **Google Auth Platform → Clients → Create Client**:
 - Put this Client ID into `.env.local`:
   ```env
   VITE_ENABLE_GDRIVE=true
-  VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID=<chrome-ext-client-id>.apps.googleusercontent.com
-  VITE_HOSTED_PICKER_MATCH_PATTERN=https://coursesync.me/*,https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/*
+  # build:dev — client bound to the unpacked dev extension ID
+  VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID=<chrome-ext-dev-client-id>.apps.googleusercontent.com
+  # build:cws — client bound to the Chrome Web Store item ID (REQUIRED for cws + Drive builds)
+  VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID_CWS=<chrome-ext-cws-client-id>.apps.googleusercontent.com
+  VITE_HOSTED_PICKER_MATCH_PATTERN=https://coursesync.me/*
   ```
+- `npm run build:cws` with `VITE_ENABLE_GDRIVE=true` **fails** if `VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID_CWS` is empty or equal to the dev client ID (it no longer falls back to the dev client), and `verify-build.mjs --target=cws` rejects a Drive-enabled manifest whose `oauth2.client_id` is missing or equals the dev ID.
+- The Picker page is served from `https://coursesync.me/` (the github.io URL redirects there), so `externally_connectable` only needs `https://coursesync.me/*`. A github.io-only pattern will make the Picker handshake fail.
 
 ### B. Web Application Client ID (Fallback for Edge, Brave & Naver Whale)
 - **Application type:** `Web application`
@@ -70,7 +75,8 @@ Go to **APIs & Services → Credentials → Create Credentials → API Key**:
    - `https://coursesync.me/*`
    - `https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/*`
    - `https://docs.google.com/*` *(MANDATORY — Google Picker renders inside a `docs.google.com` iframe!)*
-3. Paste the **GCP Project Number** (`appId`) and **Picker API Key** into **CourseSync Settings → Destination → Advanced GCP / Hosted Picker Settings** (or bake defaults into `hosted-pages/picker.html`).
+3. Paste the **GCP Project Number** (`appId`) and **Picker API Key** into **CourseSync Settings → Destination → Advanced GCP / Hosted Picker Settings** (or bake defaults into `hosted-pages/picker.js`).
+4. `hosted-pages/picker.html` ships a `<meta>` Content-Security-Policy allowing scripts only from the site itself (`picker.js`), `apis.google.com` and gstatic, and frames from `docs.google.com` / `*.google.com`. If you add other third-party resources to the page, extend that CSP or the Picker will break.
 
 ## Step 5: Phase 3 Public Production Launch (>100 Users)
 - In **Testing** mode (free GitHub Pages), up to **100 test users** work immediately at **\$0**.

@@ -142,4 +142,70 @@ describe('PopupApp & OptionsApp UI integration', () => {
     });
     expect(sentMessages).toContainEqual({ type: 'UI_SAVE_CONFIG', patch: { dailyTime: '06:00' } });
   });
+
+  it('PopupApp still applies config & nextScheduledAt if a session PROGRESS update arrives while UI_GET_STATE is in flight', async () => {
+    let resolveState!: (val: unknown) => void;
+    const storageListeners: Array<(changes: Record<string, unknown>, area: string) => void> = [];
+    const customConfig: SyncConfig = {
+      ...DEFAULT_CONFIG,
+      downloadsSubfolder: 'My_Custom_UCL_Folder',
+    };
+
+    (globalThis as unknown as { chrome: unknown }).chrome = {
+      runtime: {
+        sendMessage: vi.fn((msg: UiToSwMessage) => {
+          if (msg.type === 'UI_GET_STATE') {
+            return new Promise((resolve) => {
+              resolveState = resolve;
+            });
+          }
+          return Promise.resolve({ ok: true });
+        }),
+        openOptionsPage: vi.fn(),
+      },
+      storage: {
+        onChanged: {
+          addListener: (fn: (changes: Record<string, unknown>, area: string) => void) =>
+            storageListeners.push(fn),
+          removeListener: vi.fn(),
+        },
+      },
+    };
+
+    await act(async () => {
+      root.render(<PopupApp />);
+    });
+
+    // Mid-flight session progress event arrives BEFORE UI_GET_STATE resolves
+    await act(async () => {
+      for (const l of storageListeners) {
+        l(
+          {
+            coursesync_progress_v1: {
+              newValue: {
+                ...INITIAL_PROGRESS,
+                status: 'up_to_date',
+                newFilesCount: 3,
+                finishedAt: Date.now(),
+              },
+            },
+          },
+          'session'
+        );
+      }
+    });
+
+    // Now UI_GET_STATE resolves with the real custom config (and stale earlier progress)
+    await act(async () => {
+      resolveState({
+        config: customConfig,
+        progress: { ...INITIAL_PROGRESS, status: 'running', completedItems: 1, totalItems: 3 },
+        nextScheduledAt: Date.now() + 3600_000,
+      });
+    });
+
+    // Config MUST have been applied (not discarded back to DEFAULT_CONFIG!), while newer up_to_date progress wins
+    expect(container.textContent).toContain('Downloads/My_Custom_UCL_Folder/');
+    expect(container.textContent).toContain('Up to Date');
+  });
 });

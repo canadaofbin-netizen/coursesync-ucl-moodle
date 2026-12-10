@@ -74,7 +74,28 @@ export function sanitizeFolderName(name: unknown): string {
   return cleaned || 'Selected Google Drive Folder';
 }
 
-export async function createPickerSessionNonce(
+/**
+ * Serializes every load-modify-save of the nonce map within this Service Worker so two
+ * concurrent messages carrying the same nonce cannot both pass the state check
+ * (`chrome.storage.session` has no compare-and-set).
+ */
+let nonceQueue: Promise<unknown> = Promise.resolve();
+function runSerialized<T>(task: () => Promise<T>): Promise<T> {
+  const run = nonceQueue.then(task, task);
+  nonceQueue = run.catch(() => {});
+  return run;
+}
+
+export function createPickerSessionNonce(
+  pickerPageUrl: string,
+  loadNonces: () => Promise<Record<string, PickerNonceRecord>>,
+  saveNonces: (map: Record<string, PickerNonceRecord>) => Promise<void>,
+  nowMs = Date.now()
+): Promise<PickerNonceRecord> {
+  return runSerialized(() => createPickerSessionNonceUnsafe(pickerPageUrl, loadNonces, saveNonces, nowMs));
+}
+
+async function createPickerSessionNonceUnsafe(
   pickerPageUrl: string,
   loadNonces: () => Promise<Record<string, PickerNonceRecord>>,
   saveNonces: (map: Record<string, PickerNonceRecord>) => Promise<void>,
@@ -108,9 +129,18 @@ export async function createPickerSessionNonce(
  * Strict 2-State Single-Use 5-Minute TTL Nonce Handler for `chrome.runtime.onMessageExternal`.
  * - Verifies exact `sender.origin` AND `sender.url` prefix (prevents other repos on github.io from connecting)
  * - State 1: `REQUEST_PICKER_TOKEN` transitions `awaiting_token -> awaiting_result` (non-replayable)
+ *   and restarts the TTL so browsing the Picker does not expire the selection step
  * - State 2: `PICKER_FOLDER_SELECTED` validates `folderId`/`driveId` regex and deletes nonce immediately
  */
-export async function handleExternalPickerMessage(
+export function handleExternalPickerMessage(
+  rawMsg: unknown,
+  sender: { origin?: string; url?: string },
+  deps: PickerBridgeDeps
+): Promise<Record<string, unknown>> {
+  return runSerialized(() => handleExternalPickerMessageUnsafe(rawMsg, sender, deps));
+}
+
+async function handleExternalPickerMessageUnsafe(
   rawMsg: unknown,
   sender: { origin?: string; url?: string },
   deps: PickerBridgeDeps
@@ -149,6 +179,8 @@ export async function handleExternalPickerMessage(
       return { ok: false, error: 'Nonce already used to request token (replay rejected)' };
     }
     record.state = 'awaiting_result';
+    // Restart the TTL: the user now has a full window to browse the Picker before selecting
+    record.createdAt = now;
     await deps.saveNonces(nonces);
 
     const accessToken = await deps.getAccessToken();

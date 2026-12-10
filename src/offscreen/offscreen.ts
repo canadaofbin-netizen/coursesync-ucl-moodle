@@ -1,7 +1,14 @@
 import { DOWNLOAD_COMPLETION_TIMEOUT_MS, SYNC_WEB_LOCK_NAME } from '../shared/constants';
 import { appendSyncLog, requestPersistentStorage } from '../shared/db';
 import { OffscreenHeartbeat, callSwRpc } from '../shared/messaging';
-import type { OffscreenCommand, SyncConfig, SyncProgressState } from '../shared/types';
+import type {
+  OffscreenCommand,
+  OffscreenStartResponse,
+  OffscreenSyncActiveResponse,
+  SwRpcRequest,
+  SyncConfig,
+  SyncProgressState,
+} from '../shared/types';
 import { SyncAuthError, SyncNetworkError } from '../core/sessionDetector';
 import { SyncEngine } from '../core/syncEngine';
 import type { StorageAdapter } from '../storage/adapter';
@@ -90,6 +97,7 @@ function buildAdapterForConfig(config: SyncConfig): StorageAdapter {
   if (config.destinationMode === 'google_drive') {
     return new GoogleDriveAdapter({
       rootFolderId: config.googleDriveFolderId ?? '',
+      sharedDriveId: config.googleDriveSharedDriveId ?? null,
       tokenProvider: createSwRpcTokenProvider(),
     });
   }
@@ -99,20 +107,44 @@ function buildAdapterForConfig(config: SyncConfig): StorageAdapter {
   );
 }
 
-async function runWithWebLock(task: (signal: AbortSignal) => Promise<void>): Promise<{ acquired: boolean }> {
+function createRunId(): string {
+  try {
+    return crypto.randomUUID();
+  } catch {
+    return `run-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  }
+}
+
+/** Logging must never prevent the terminal RPC from being sent. */
+async function safeAppendSyncLog(entry: Parameters<typeof appendSyncLog>[0]): Promise<void> {
+  try {
+    await appendSyncLog(entry);
+  } catch (err) {
+    console.warn('[CourseSync] appendSyncLog failed', err);
+  }
+}
+
+async function isSyncLockHeld(): Promise<boolean> {
+  const snapshot = await navigator.locks.query();
+  return (snapshot.held ?? []).some((l) => l.name === SYNC_WEB_LOCK_NAME);
+}
+
+async function runWithWebLock(
+  task: (signal: AbortSignal) => Promise<void>,
+  onLockDecision?: (acquired: boolean) => void
+): Promise<{ acquired: boolean }> {
   let acquired = false;
   await navigator.locks.request(SYNC_WEB_LOCK_NAME, { ifAvailable: true }, async (lock) => {
-    if (!lock) return;
+    if (!lock) {
+      onLockDecision?.(false);
+      return;
+    }
     acquired = true;
+    onLockDecision?.(true);
     const abortController = new AbortController();
     currentAbortController = abortController;
     heartbeat.start();
     try {
-      await requestPersistentStorage();
-      // Sweep any orphaned OPFS temp files left over from a prior browser crash
-      if (pendingDownloadResolvers.size === 0) {
-        await sweepOrphanedOpfsTempFiles();
-      }
       await task(abortController.signal);
     } finally {
       currentAbortController = null;
@@ -122,31 +154,71 @@ async function runWithWebLock(task: (signal: AbortSignal) => Promise<void>): Pro
   return { acquired };
 }
 
-async function handleStartSync(cmd: Extract<OffscreenCommand, { type: 'OFFSCREEN_START_SYNC' }>): Promise<void> {
-  const { acquired } = await runWithWebLock(async (signal) => {
-    const config = await callSwRpc<SyncConfig>({ type: 'RPC_GET_CONFIG' });
-    const adapter = buildAdapterForConfig(config);
+function buildFailedState(mode: 'sync' | 'scan', errMsg: string, isAbort: boolean): SyncProgressState {
+  return {
+    status: isAbort ? 'idle' : 'error',
+    mode,
+    startedAt: null,
+    finishedAt: Date.now(),
+    lastSuccessAt: null,
+    currentCourse: null,
+    currentStep: errMsg,
+    completedItems: 0,
+    totalItems: 0,
+    newFilesCount: 0,
+    updatedFilesCount: 0,
+    allyPdfsCount: 0,
+    skippedCount: 0,
+    errorCount: isAbort ? 0 : 1,
+    bytesDownloaded: 0,
+    recentFiles: [],
+    errorMessage: isAbort ? undefined : errMsg,
+  };
+}
 
-    let lastEmittedAt = 0;
-    const engine = new SyncEngine({
-      config,
-      adapter,
-      onCoursesDiscovered: async (courses) => {
-        await callSwRpc({ type: 'RPC_SAVE_COURSES', courses });
-      },
-      onCoursePreferencesUpdated: async (coursePreferences) => {
-        await callSwRpc({ type: 'RPC_SAVE_COURSE_PREFERENCES', coursePreferences });
-      },
-      onProgress: (progress) => {
-        const now = Date.now();
-        if (now - lastEmittedAt >= 300 || progress.finishedAt !== null) {
-          lastEmittedAt = now;
-          void callSwRpc({ type: 'RPC_UPDATE_PROGRESS', progress });
-        }
-      },
-    });
+async function handleStartSync(
+  cmd: Extract<OffscreenCommand, { type: 'OFFSCREEN_START_SYNC' }>,
+  onLockDecision?: (acquired: boolean) => void
+): Promise<{ acquired: boolean }> {
+  return runWithWebLock(async (signal) => {
+    const runId = createRunId();
+    // Exactly one terminal RPC per run, guaranteed by the finally block below.
+    let terminalSent = false;
+    const sendTerminal = async (msg: SwRpcRequest): Promise<void> => {
+      await callSwRpc(msg);
+      terminalSent = true;
+    };
+    let engine: SyncEngine | null = null;
 
     try {
+      await requestPersistentStorage().catch(() => false);
+      // Sweep any orphaned OPFS temp files left over from a prior browser crash
+      if (pendingDownloadResolvers.size === 0) {
+        await sweepOrphanedOpfsTempFiles().catch(() => {});
+      }
+
+      const config = await callSwRpc<SyncConfig>({ type: 'RPC_GET_CONFIG' });
+      const adapter = buildAdapterForConfig(config);
+
+      let lastEmittedAt = 0;
+      engine = new SyncEngine({
+        config,
+        adapter,
+        onCoursesDiscovered: async (courses) => {
+          await callSwRpc({ type: 'RPC_SAVE_COURSES', courses });
+        },
+        onCoursePreferencesUpdated: async (coursePreferences) => {
+          await callSwRpc({ type: 'RPC_SAVE_COURSE_PREFERENCES', coursePreferences });
+        },
+        onProgress: (progress) => {
+          const now = Date.now();
+          if (now - lastEmittedAt >= 300 || progress.finishedAt !== null) {
+            lastEmittedAt = now;
+            void callSwRpc({ type: 'RPC_UPDATE_PROGRESS', progress, runId }).catch(() => {});
+          }
+        },
+      });
+
       const result = await engine.run({
         mode: cmd.mode,
         courseIds: cmd.courseIds,
@@ -156,51 +228,41 @@ async function handleStartSync(cmd: Extract<OffscreenCommand, { type: 'OFFSCREEN
       });
 
       if (result.status === 'needs_folder_permission') {
-        await callSwRpc({ type: 'RPC_NOTIFY_FSAA_PERMISSION_REQUIRED' });
+        await sendTerminal({ type: 'RPC_NOTIFY_FSAA_PERMISSION_REQUIRED', runId });
         return;
       }
 
       if (result.status === 'needs_google_auth') {
-        await callSwRpc({ type: 'RPC_NOTIFY_DRIVE_AUTH_EXPIRED' });
+        await sendTerminal({ type: 'RPC_NOTIFY_DRIVE_AUTH_EXPIRED', runId });
         return;
       }
 
-      await callSwRpc({
+      await sendTerminal({
         type: 'RPC_SYNC_FINISHED',
         result,
         hadNetworkError: engine.lastRunHadNetworkError,
+        runId,
       });
     } catch (err) {
       if (err instanceof DriveQuotaExceededError) {
-        await appendSyncLog({
-          timestamp: Date.now(),
-          level: 'error',
-          message: err.message,
-        });
-        await callSwRpc({ type: 'RPC_NOTIFY_DRIVE_QUOTA_FULL' });
+        await safeAppendSyncLog({ timestamp: Date.now(), level: 'error', message: err.message });
+        await sendTerminal({ type: 'RPC_NOTIFY_DRIVE_QUOTA_FULL', runId });
         return;
       }
 
       if (err instanceof DriveAuthExpiredError) {
-        await appendSyncLog({
-          timestamp: Date.now(),
-          level: 'warn',
-          message: err.message,
-        });
-        await callSwRpc({ type: 'RPC_NOTIFY_DRIVE_AUTH_EXPIRED' });
+        await safeAppendSyncLog({ timestamp: Date.now(), level: 'warn', message: err.message });
+        await sendTerminal({ type: 'RPC_NOTIFY_DRIVE_AUTH_EXPIRED', runId });
         return;
       }
 
       if (err instanceof SyncAuthError) {
-        await appendSyncLog({
-          timestamp: Date.now(),
-          level: 'warn',
-          message: err.message,
-        });
-        await callSwRpc({
+        await safeAppendSyncLog({ timestamp: Date.now(), level: 'warn', message: err.message });
+        await sendTerminal({
           type: 'RPC_NOTIFY_AUTH_REQUIRED',
           reason: err.reason,
           url: err.authUrl,
+          runId,
         });
         return;
       }
@@ -212,82 +274,89 @@ async function handleStartSync(cmd: Extract<OffscreenCommand, { type: 'OFFSCREEN
           ? err.message
           : String(err);
 
-      await appendSyncLog({
+      await safeAppendSyncLog({
         timestamp: Date.now(),
         level: isAbort ? 'info' : 'error',
         message: errMsg,
       });
 
-      const failedState: SyncProgressState = {
-        status: isAbort ? 'idle' : 'error',
-        mode: cmd.mode,
-        startedAt: null,
-        finishedAt: Date.now(),
-        lastSuccessAt: null,
-        currentCourse: null,
-        currentStep: errMsg,
-        completedItems: 0,
-        totalItems: 0,
-        newFilesCount: 0,
-        updatedFilesCount: 0,
-        allyPdfsCount: 0,
-        skippedCount: 0,
-        errorCount: isAbort ? 0 : 1,
-        bytesDownloaded: 0,
-        recentFiles: [],
-        errorMessage: isAbort ? undefined : errMsg,
-      };
-
-      await callSwRpc({
+      await sendTerminal({
         type: 'RPC_SYNC_FINISHED',
-        result: failedState,
+        result: buildFailedState(cmd.mode, errMsg, isAbort),
         hadNetworkError:
           !isAbort &&
           (err instanceof SyncNetworkError ||
-            engine.lastRunHadNetworkError ||
+            Boolean(engine?.lastRunHadNetworkError) ||
             /network|fetch|offline|timeout|ERR_INTERNET_DISCONNECTED/i.test(errMsg)),
+        runId,
       });
+    } finally {
+      if (!terminalSent) {
+        // A terminal RPC was never delivered (e.g. the catch path itself threw). Never leave the
+        // SW stuck in `running`: send a generic failure so the UI can recover.
+        try {
+          await callSwRpc({
+            type: 'RPC_SYNC_FINISHED',
+            result: buildFailedState(
+              cmd.mode,
+              'Sync stopped unexpectedly. Check the Activity Log and try again.',
+              false
+            ),
+            hadNetworkError: false,
+            runId,
+          });
+        } catch (finalErr) {
+          console.error('[CourseSync] Failed to report terminal sync state', finalErr);
+        }
+      }
     }
-  });
-
-  if (!acquired) {
-    // Another sync is already holding the atomic Web Lock
-    return;
-  }
+  }, onLockDecision);
 }
 
-async function handleDiscoverCourses(): Promise<void> {
-  await runWithWebLock(async (signal) => {
-    const config = await callSwRpc<SyncConfig>({ type: 'RPC_GET_CONFIG' });
-    const adapter = new DownloadsAdapter(
-      config.downloadsSubfolder,
-      createOffscreenDownloadsTransport(waitForDownloadCompletion)
-    );
-    const engine = new SyncEngine({
-      config,
-      adapter,
-      onCoursesDiscovered: async (courses) => {
-        await callSwRpc({ type: 'RPC_SAVE_COURSES', courses });
-      },
-    });
-
-    await callSwRpc({
-      type: 'RPC_UPDATE_PROGRESS',
-      progress: {
-        status: 'scanning',
-        mode: 'discover',
-        currentStep: 'Refreshing enrolled courses from UCL Moodle...',
-      },
-    });
+async function handleDiscoverCourses(onLockDecision?: (acquired: boolean) => void): Promise<{ acquired: boolean }> {
+  return runWithWebLock(async (signal) => {
+    const runId = createRunId();
+    let terminalSent = false;
+    const sendTerminal = async (msg: SwRpcRequest): Promise<void> => {
+      await callSwRpc(msg);
+      terminalSent = true;
+    };
 
     try {
+      await requestPersistentStorage().catch(() => false);
+      if (pendingDownloadResolvers.size === 0) {
+        await sweepOrphanedOpfsTempFiles().catch(() => {});
+      }
+      const config = await callSwRpc<SyncConfig>({ type: 'RPC_GET_CONFIG' });
+      const adapter = new DownloadsAdapter(
+        config.downloadsSubfolder,
+        createOffscreenDownloadsTransport(waitForDownloadCompletion)
+      );
+      const engine = new SyncEngine({
+        config,
+        adapter,
+        onCoursesDiscovered: async (courses) => {
+          await callSwRpc({ type: 'RPC_SAVE_COURSES', courses });
+        },
+      });
+
+      await callSwRpc({
+        type: 'RPC_UPDATE_PROGRESS',
+        progress: {
+          status: 'scanning',
+          mode: 'discover',
+          currentStep: 'Refreshing enrolled courses from UCL Moodle...',
+        },
+        runId,
+      });
+
       const courses = await engine.discoverCoursesOnly(signal);
-      await appendSyncLog({
+      await safeAppendSyncLog({
         timestamp: Date.now(),
         level: 'success',
         message: `Discovered ${courses.length} enrolled Moodle courses`,
       });
-      await callSwRpc({
+      await sendTerminal({
         type: 'RPC_DISCOVERY_FINISHED',
         progress: {
           status: 'idle',
@@ -295,37 +364,83 @@ async function handleDiscoverCourses(): Promise<void> {
           currentStep: `Found ${courses.length} courses`,
           finishedAt: Date.now(),
         },
+        runId,
       });
     } catch (err) {
       if (err instanceof DriveQuotaExceededError) {
-        await appendSyncLog({
-          timestamp: Date.now(),
-          level: 'error',
-          message: err.message,
-        });
-        await callSwRpc({ type: 'RPC_NOTIFY_DRIVE_QUOTA_FULL' });
+        await safeAppendSyncLog({ timestamp: Date.now(), level: 'error', message: err.message });
+        await sendTerminal({ type: 'RPC_NOTIFY_DRIVE_QUOTA_FULL', runId });
         return;
       }
 
       if (err instanceof SyncAuthError) {
-        await callSwRpc({
+        await sendTerminal({
           type: 'RPC_NOTIFY_AUTH_REQUIRED',
           reason: err.reason,
           url: err.authUrl,
+          runId,
         });
         return;
       }
-      await callSwRpc({
+      const isAbort = err instanceof DOMException && err.name === 'AbortError';
+      await sendTerminal({
         type: 'RPC_DISCOVERY_FINISHED',
-        progress: {
-          status: 'error',
-          mode: null,
-          errorMessage: err instanceof Error ? err.message : String(err),
-          finishedAt: Date.now(),
-        },
+        progress: isAbort
+          ? { status: 'idle', mode: null, currentStep: 'Course refresh cancelled', finishedAt: Date.now() }
+          : {
+              status: 'error',
+              mode: null,
+              errorMessage: err instanceof Error ? err.message : String(err),
+              finishedAt: Date.now(),
+            },
+        runId,
       });
+    } finally {
+      if (!terminalSent) {
+        try {
+          await callSwRpc({
+            type: 'RPC_DISCOVERY_FINISHED',
+            progress: {
+              status: 'error',
+              mode: null,
+              errorMessage: 'Course refresh stopped unexpectedly. Please try again.',
+              finishedAt: Date.now(),
+            },
+            runId,
+          });
+        } catch (finalErr) {
+          console.error('[CourseSync] Failed to report terminal discovery state', finalErr);
+        }
+      }
     }
-  });
+  }, onLockDecision);
+}
+
+/**
+ * Starts a lock-guarded task and answers the SW as soon as the Web Lock decision is known, so the
+ * UI can say "A sync is already running" instead of silently dropping the request.
+ */
+function startLockedTask(
+  label: string,
+  run: (onLockDecision: (acquired: boolean) => void) => Promise<{ acquired: boolean }>,
+  sendResponse: (res: OffscreenStartResponse) => void
+): void {
+  let responded = false;
+  const respond = (res: OffscreenStartResponse) => {
+    if (responded) return;
+    responded = true;
+    try {
+      sendResponse(res);
+    } catch {
+      // Port already closed
+    }
+  };
+  run((acquired) => respond({ ok: true, acquired }))
+    .then(({ acquired }) => respond({ ok: true, acquired }))
+    .catch((err: unknown) => {
+      console.error(`[CourseSync] ${label} failed`, err);
+      respond({ ok: false, acquired: false, error: err instanceof Error ? err.message : String(err) });
+    });
 }
 
 chrome.runtime.onMessage.addListener((cmd: OffscreenCommand, _sender, sendResponse) => {
@@ -355,15 +470,20 @@ chrome.runtime.onMessage.addListener((cmd: OffscreenCommand, _sender, sendRespon
   }
 
   if (cmd.type === 'OFFSCREEN_START_SYNC') {
-    void handleStartSync(cmd);
-    sendResponse({ ok: true });
-    return false;
+    startLockedTask('Sync', (onDecision) => handleStartSync(cmd, onDecision), sendResponse);
+    return true; // Responds asynchronously once the Web Lock decision is known
   }
 
   if (cmd.type === 'OFFSCREEN_DISCOVER_COURSES') {
-    void handleDiscoverCourses();
-    sendResponse({ ok: true });
-    return false;
+    startLockedTask('Course discovery', (onDecision) => handleDiscoverCourses(onDecision), sendResponse);
+    return true;
+  }
+
+  if (cmd.type === 'OFFSCREEN_QUERY_SYNC_ACTIVE') {
+    isSyncLockHeld()
+      .then((active) => sendResponse({ active } satisfies OffscreenSyncActiveResponse))
+      .catch(() => sendResponse({ active: true } satisfies OffscreenSyncActiveResponse)); // Unknown: never heal
+    return true;
   }
 
   return false;

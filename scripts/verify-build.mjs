@@ -4,7 +4,29 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
-const distDir = path.join(rootDir, 'dist');
+// Same output-dir override as scripts/build.mjs (used by the env matrix's temp builds)
+const distDir = process.env.COURSESYNC_OUT_DIR
+  ? path.resolve(rootDir, process.env.COURSESYNC_OUT_DIR)
+  : path.join(rootDir, 'dist');
+
+/** Mirrors build.mjs: process env wins over `.env.local`; COURSESYNC_IGNORE_ENV_LOCAL=1 skips it. */
+function loadBuildEnv() {
+  const env = { ...process.env };
+  const envPath = path.join(rootDir, '.env.local');
+  if (process.env.COURSESYNC_IGNORE_ENV_LOCAL !== '1' && fs.existsSync(envPath)) {
+    for (const line of fs.readFileSync(envPath, 'utf8').split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const eq = trimmed.indexOf('=');
+      if (eq === -1) continue;
+      const key = trimmed.slice(0, eq).trim();
+      const val = trimmed.slice(eq + 1).trim().replace(/^["']|["']$/g, '');
+      if (!(key in env)) env[key] = val;
+    }
+  }
+  return env;
+}
+const buildEnv = loadBuildEnv();
 
 const arg = process.argv.find((a) => a.startsWith('--target='));
 const target = arg ? arg.split('=')[1] : 'dev';
@@ -13,7 +35,7 @@ const errors = [];
 const manifestPath = path.join(distDir, 'manifest.json');
 
 if (!fs.existsSync(manifestPath)) {
-  console.error('[verify] Missing dist/manifest.json');
+  console.error(`[verify] Missing ${path.relative(rootDir, manifestPath) || manifestPath}`);
   process.exit(1);
 }
 
@@ -54,6 +76,19 @@ if ((target === 'cws' || target === 'edge') && 'key' in manifest) {
 }
 if (target === 'edge' && 'oauth2' in manifest) {
   errors.push(`"oauth2" must be omitted for target=edge (Edge uses launchWebAuthFlow Web Client ID)`);
+}
+if (target === 'cws' && (manifest.permissions || []).includes('identity')) {
+  // Google Drive store build: must carry the CWS-specific Chrome OAuth client, never the dev one
+  const clientId = manifest.oauth2?.client_id || '';
+  const devClientId = (buildEnv.VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID || '').trim();
+  const cwsClientId = (buildEnv.VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID_CWS || '').trim();
+  if (!clientId) {
+    errors.push('target=cws with Google Drive (identity) must include oauth2.client_id (VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID_CWS)');
+  } else if (devClientId && clientId === devClientId) {
+    errors.push('target=cws oauth2.client_id equals the dev VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID');
+  } else if (cwsClientId && clientId !== cwsClientId) {
+    errors.push('target=cws oauth2.client_id does not match VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID_CWS (stale dist/?)');
+  }
 }
 if (manifest.oauth2?.scopes) {
   const allowedScope = 'https://www.googleapis.com/auth/drive.file';

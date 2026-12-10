@@ -246,7 +246,14 @@ export function organizeItemPath(options: {
       : sanitizePathSegment(resolvedFilename, { isFile: true, maxLength: maxSegmentLength });
 
   const rawRelativePath = `${dirParts.join('/')}/${filename}`;
-  const relativePath = clampRelativePath(rawRelativePath, maxRelativePathLength, maxSegmentLength);
+  // Protect the course root folder (1 or 2 segments) so it is only shortened as a last resort
+  const rootSegmentCount = courseRootFolder.split('/').filter(Boolean).length || 1;
+  const relativePath = clampRelativePath(
+    rawRelativePath,
+    maxRelativePathLength,
+    maxSegmentLength,
+    rootSegmentCount
+  );
   const lastSlash = relativePath.lastIndexOf('/');
   const directoryPath = lastSlash > 0 ? relativePath.slice(0, lastSlash) : '';
   const finalFilename = lastSlash > 0 ? relativePath.slice(lastSlash + 1) : relativePath;
@@ -259,11 +266,17 @@ export function organizeItemPath(options: {
   let candidateCopyRelativePath: string | null = null;
   const cleanCand = candidateNumber.trim().replace(/[^A-Za-z0-9_-]/g, '');
   if (isHomeworkBlankTemplate && cleanCand) {
-    const { ext } = splitFilenameExt(finalFilename);
+    // Include the template stem so two blank templates in one folder get distinct candidate copies
+    const { stem: templateStem, ext } = splitFilenameExt(finalFilename);
+    const candidateName = sanitizePathSegment(`${cleanCand}_${templateStem}${ext}`, {
+      isFile: true,
+      maxLength: maxSegmentLength,
+    });
     candidateCopyRelativePath = clampRelativePath(
-      `${directoryPath}/${cleanCand}${ext}`,
+      directoryPath ? `${directoryPath}/${candidateName}` : candidateName,
       maxRelativePathLength,
-      maxSegmentLength
+      maxSegmentLength,
+      rootSegmentCount
     );
   }
 
@@ -272,9 +285,10 @@ export function organizeItemPath(options: {
   if (['.pptx', '.ppt', '.docx', '.pptm', '.docm'].includes(ext.toLowerCase())) {
     const pdfName = allyAlwaysKeepCopy ? `${stem}_Ally.pdf` : `${stem}.pdf`;
     allyPdfRelativePath = clampRelativePath(
-      `${directoryPath}/${pdfName}`,
+      directoryPath ? `${directoryPath}/${pdfName}` : pdfName,
       maxRelativePathLength,
-      maxSegmentLength
+      maxSegmentLength,
+      rootSegmentCount
     );
   }
 

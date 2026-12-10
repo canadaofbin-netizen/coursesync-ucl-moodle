@@ -2,13 +2,71 @@ import { HEARTBEAT_INTERVAL_MS } from './constants';
 import type { OffscreenCommand, SwRpcRequest, UiToSwMessage } from './types';
 
 export const KEEPALIVE_PORT_NAME = 'coursesync-offscreen-keepalive';
+/** A heartbeat port must stay connected this long before reconnect backoff resets. */
+export const HEARTBEAT_STABLE_RESET_MS = 10_000;
 
 export async function callSwRpc<T = unknown>(message: SwRpcRequest): Promise<T> {
   return chrome.runtime.sendMessage(message) as Promise<T>;
 }
 
-export async function sendUiMessage<T = unknown>(message: UiToSwMessage): Promise<T> {
-  return chrome.runtime.sendMessage(message) as Promise<T>;
+export interface UiMessageFailure {
+  ok: false;
+  error: string;
+  /** True when the background never answered (port closed, SW restarted, or timeout). */
+  noResponse: true;
+}
+
+const TIMED_OUT = Symbol('timed_out');
+
+export const UI_NO_RESPONSE_ERROR =
+  'The extension background did not respond (it may have restarted). Please try again.';
+
+/**
+ * Sends a UI command to the Service Worker. Never rejects: a closed message port, missing
+ * receiver, `undefined` response, or timeout resolves to a {@link UiMessageFailure} so callers can
+ * show a message instead of leaving an unhandled rejection. The failure object is returned in
+ * place of `T`, so response types should model optional `ok` / `error` fields.
+ */
+export async function sendUiMessage<T = unknown>(
+  message: UiToSwMessage,
+  opts: { timeoutMs?: number; noResponseError?: string } = {}
+): Promise<T> {
+  const failure = (error?: string): T => {
+    const f: UiMessageFailure = {
+      ok: false,
+      error: error ?? opts.noResponseError ?? UI_NO_RESPONSE_ERROR,
+      noResponse: true,
+    };
+    return f as unknown as T;
+  };
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const send = Promise.resolve(chrome.runtime.sendMessage(message) as Promise<T | undefined>);
+    if (opts.timeoutMs && opts.timeoutMs > 0) {
+      // Suppress late rejections if the timeout wins the race.
+      send.catch(() => {});
+    }
+    const res =
+      opts.timeoutMs && opts.timeoutMs > 0
+        ? await Promise.race([
+            send,
+            new Promise<typeof TIMED_OUT>((resolve) => {
+              timer = setTimeout(() => resolve(TIMED_OUT), opts.timeoutMs);
+            }),
+          ])
+        : await send;
+    if (res === TIMED_OUT) return failure();
+    if (res === undefined || res === null) return failure();
+    return res as T;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/message port closed|Receiving end does not exist|Extension context invalidated/i.test(msg)) {
+      return failure();
+    }
+    return failure(msg);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 export async function sendOffscreenCommand<T = unknown>(command: OffscreenCommand): Promise<T> {
@@ -26,6 +84,7 @@ export class OffscreenHeartbeat {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private active = false;
   private reconnectAttempt = 0;
+  private stableTimer: ReturnType<typeof setTimeout> | null = null;
 
   start(): void {
     if (this.active) return;
@@ -43,6 +102,7 @@ export class OffscreenHeartbeat {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    this.clearStableTimer();
     if (this.port) {
       try {
         this.port.disconnect();
@@ -58,7 +118,13 @@ export class OffscreenHeartbeat {
     try {
       const port = chrome.runtime.connect({ name: KEEPALIVE_PORT_NAME });
       this.port = port;
-      this.reconnectAttempt = 0;
+      // Reset backoff only once the port has stayed up for a while; resetting right after
+      // connect() would keep the backoff at its minimum during a reconnect storm.
+      this.clearStableTimer();
+      this.stableTimer = setTimeout(() => {
+        this.stableTimer = null;
+        if (this.port === port) this.reconnectAttempt = 0;
+      }, HEARTBEAT_STABLE_RESET_MS);
 
       if (this.pingTimer) clearInterval(this.pingTimer);
       this.pingTimer = setInterval(() => {
@@ -70,6 +136,7 @@ export class OffscreenHeartbeat {
       }, HEARTBEAT_INTERVAL_MS);
 
       port.onDisconnect.addListener(() => {
+        this.clearStableTimer();
         if (this.pingTimer) {
           clearInterval(this.pingTimer);
           this.pingTimer = null;
@@ -84,5 +151,17 @@ export class OffscreenHeartbeat {
       const backoff = Math.min(5000, 300 * Math.pow(2, this.reconnectAttempt++));
       this.reconnectTimer = setTimeout(() => this.connect(), backoff);
     }
+  }
+
+  private clearStableTimer(): void {
+    if (this.stableTimer) {
+      clearTimeout(this.stableTimer);
+      this.stableTimer = null;
+    }
+  }
+
+  /** Exposed for tests. */
+  get currentReconnectAttempt(): number {
+    return this.reconnectAttempt;
   }
 }

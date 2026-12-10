@@ -20,6 +20,8 @@ import {
   normalizeMoodleUrl,
   preflightMoodleSession,
 } from './sessionDetector';
+import type { TimeoutController } from './sessionDetector';
+import { decodeHtmlEntities } from './courseDiscovery';
 
 interface CourseFormatStateRaw {
   section?: Array<{
@@ -132,6 +134,29 @@ function stablePluginfileKey(url: string): string {
   }
 }
 
+/** Reads `resp.text()` while `timeout` is still armed, then releases it. */
+async function readBodyWithTimeout(
+  resp: Response,
+  timeout: TimeoutController,
+  signal?: AbortSignal
+): Promise<string> {
+  try {
+    return await resp.text();
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    if (err instanceof SyncNetworkError) throw err;
+    throw new SyncNetworkError(
+      timeout.signal.aborted
+        ? `Timed out reading Moodle page ${resp.url || ''}`.trim()
+        : err instanceof Error
+          ? err.message
+          : String(err)
+    );
+  } finally {
+    timeout.cleanup();
+  }
+}
+
 async function fetchMoodleHtml(
   url: string,
   rateLimiter: RateLimiter,
@@ -140,27 +165,32 @@ async function fetchMoodleHtml(
   isContainerPage = false
 ): Promise<{ ok: true; html: string; finalUrl: string } | { ok: false; locked: boolean }> {
   return rateLimiter.schedule(async () => {
-    const timeout = createTimeoutController(signal);
+    // Each request's timeout stays armed until its body has been read (see `readBodyWithTimeout`).
+    let activeTimeout: TimeoutController = createTimeoutController(signal);
     let resp: Response;
     try {
       resp = await fetchImpl(url, {
         method: 'GET',
         credentials: 'include',
         redirect: 'manual',
-        signal: timeout.signal,
+        signal: activeTimeout.signal,
       });
     } catch (err) {
+      activeTimeout.cleanup();
       if (signal?.aborted) throw err;
       throw new SyncNetworkError(err instanceof Error ? err.message : String(err));
-    } finally {
-      timeout.cleanup();
     }
 
     // Disambiguate benign same-origin Moodle 3xx redirects (e.g. /mod/book, single-activity, /enrol) vs login expiry
     if (resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400)) {
+      activeTimeout.cleanup();
+      await resp.body?.cancel().catch(() => {});
       const preflight = await preflightMoodleSession(fetchImpl, signal);
       if (preflight.status === 'NEEDS_LOGIN') {
         throw new SyncAuthError('needs_login', url, 'Moodle session expired during course crawl');
+      }
+      if (preflight.status === 'NEEDS_ACTION') {
+        throw new SyncAuthError('needs_action', preflight.url, preflight.detail ?? 'Moodle requires an action');
       }
       if (preflight.status === 'NEEDS_VERIFICATION') {
         throw new SyncAuthError('needs_verification', preflight.url, preflight.detail ?? 'Verification required');
@@ -170,29 +200,33 @@ async function fetchMoodleHtml(
       }
 
       // Session is still valid; follow same-origin redirect once cleanly
-      const followTimeout = createTimeoutController(signal);
+      activeTimeout = createTimeoutController(signal);
       try {
         resp = await fetchImpl(url, {
           method: 'GET',
           credentials: 'include',
           redirect: 'follow',
-          signal: followTimeout.signal,
+          signal: activeTimeout.signal,
         });
       } catch (err) {
+        activeTimeout.cleanup();
         if (signal?.aborted) throw err;
         return { ok: false, locked: true };
-      } finally {
-        followTimeout.cleanup();
       }
       if ((resp.url || '').includes('/enrol/')) {
+        activeTimeout.cleanup();
+        await resp.body?.cancel().catch(() => {});
         return { ok: false, locked: true };
       }
     }
 
-    const html = await resp.text();
+    const html = await readBodyWithTimeout(resp, activeTimeout, signal);
     const check = inspectMoodleHtmlResponse(resp, html, { isContainerPage });
     if (check.status === 'NEEDS_LOGIN') {
       throw new SyncAuthError('needs_login', check.url, check.detail ?? 'Login required');
+    }
+    if (check.status === 'NEEDS_ACTION') {
+      throw new SyncAuthError('needs_action', check.url, check.detail ?? 'Moodle requires an action');
     }
     if (check.status === 'NEEDS_VERIFICATION') {
       throw new SyncAuthError('needs_verification', check.url, check.detail ?? 'Verification required');
@@ -208,6 +242,28 @@ async function fetchMoodleHtml(
     }
     return { ok: true, html, finalUrl: resp.url || url };
   }, signal);
+}
+
+/**
+ * True for `/course/section.php?id=N` or `/course/view.php?id={courseId}&section=N` on the Moodle origin.
+ * Compares the `id` query param exactly (so course 12 never matches `id=123`).
+ */
+export function isCourseSectionUrl(absUrl: string, courseId: number): boolean {
+  let u: URL;
+  try {
+    u = new URL(absUrl, MOODLE_ORIGIN);
+  } catch {
+    return false;
+  }
+  if (u.origin !== MOODLE_ORIGIN) return false;
+  const path = u.pathname.replace(/\/+$/, '');
+  if (path === '/course/section.php') {
+    return /^\d+$/.test(u.searchParams.get('id') ?? '');
+  }
+  if (path === '/course/view.php') {
+    return u.searchParams.get('id') === String(courseId) && /^\d+$/.test(u.searchParams.get('section') ?? '');
+  }
+  return false;
 }
 
 /**
@@ -276,10 +332,7 @@ export function extractLinksFromCourseHtml(
       return;
     }
 
-    if (
-      absUrl.includes('/course/section.php?id=') ||
-      (absUrl.includes(`/course/view.php?id=${courseId}`) && absUrl.includes('section='))
-    ) {
+    if (isCourseSectionUrl(absUrl, courseId)) {
       sectionUrls.add(absUrl);
     }
   });
@@ -623,8 +676,11 @@ export async function parseCourse(options: ParseCourseOptions): Promise<ParsedCo
     }
 
     for (const sec of state?.section ?? []) {
-      const secTitle = (sec.title || sec.name || `Section ${sec.number}`).replace(/\s+/g, ' ').trim();
-      const secUrl = sec.sectionurl ? normalizeMoodleUrl(sec.sectionurl) : null;
+      // AJAX strings are format_string() output (HTML-entity escaped); URLs may carry `&amp;`
+      const secTitle = decodeHtmlEntities(sec.title || sec.name || `Section ${sec.number}`)
+        .replace(/\s+/g, ' ')
+        .trim();
+      const secUrl = sec.sectionurl ? normalizeMoodleUrl(decodeHtmlEntities(sec.sectionurl)) : null;
       const parsedSec: ParsedSection = {
         id: Number(sec.id),
         number: Number(sec.number),
@@ -640,7 +696,8 @@ export async function parseCourse(options: ParseCourseOptions): Promise<ParsedCo
       for (const cmIdRaw of sec.cmlist ?? []) {
         const cm = cmById.get(Number(cmIdRaw));
         if (!cm || cm.visible === false || !cm.url) continue;
-        const absUrl = normalizeMoodleUrl(cm.url);
+        const absUrl = normalizeMoodleUrl(decodeHtmlEntities(cm.url));
+        const cmName = decodeHtmlEntities(cm.name ?? '').replace(/\s+/g, ' ').trim();
         const modName = (cm.module || '').toLowerCase();
 
         if (modName === 'resource' || absUrl.includes('/mod/resource/view.php')) {
@@ -655,7 +712,7 @@ export async function parseCourse(options: ParseCourseOptions): Promise<ParsedCo
               sectionNumber: parsedSec.number,
               sectionTitle: parsedSec.title,
               kind: 'resource',
-              activityName: cm.name.trim(),
+              activityName: cmName,
               folderName: null,
               subfolderSegments: [],
               url: withQueryParam(absUrl, 'redirect', '1'),
@@ -667,7 +724,7 @@ export async function parseCourse(options: ParseCourseOptions): Promise<ParsedCo
         } else if (modName === 'folder' || absUrl.includes('/mod/folder/view.php')) {
           folderQueue.set(absUrl, {
             url: absUrl,
-            name: cm.name.trim(),
+            name: cmName,
             sectionNumber: parsedSec.number,
             sectionTitle: parsedSec.title,
           });
@@ -679,14 +736,14 @@ export async function parseCourse(options: ParseCourseOptions): Promise<ParsedCo
         ) {
           assignQueue.set(absUrl, {
             url: absUrl,
-            name: cm.name.trim(),
+            name: cmName,
             sectionNumber: parsedSec.number,
             sectionTitle: parsedSec.title,
           });
         } else if (modName === 'page' || absUrl.includes('/mod/page/view.php')) {
           pageBookQueue.set(absUrl, {
             url: absUrl,
-            name: cm.name.trim(),
+            name: cmName,
             kind: 'page',
             sectionNumber: parsedSec.number,
             sectionTitle: parsedSec.title,
@@ -694,7 +751,7 @@ export async function parseCourse(options: ParseCourseOptions): Promise<ParsedCo
         } else if (modName === 'book' || absUrl.includes('/mod/book/view.php')) {
           pageBookQueue.set(absUrl, {
             url: absUrl,
-            name: cm.name.trim(),
+            name: cmName,
             kind: 'book',
             sectionNumber: parsedSec.number,
             sectionTitle: parsedSec.title,
@@ -736,6 +793,9 @@ export async function parseCourse(options: ParseCourseOptions): Promise<ParsedCo
     for (const sec of sectionsMap.values()) {
       if (sec.number === 0) continue;
       try {
+        // format_tiles' `sectionid` arg is actually the section NUMBER: the plugin passes it to
+        // course_output($course, true, $sectionid) -> modinfo->get_section_info($sectionnum), and its
+        // own amd/src/course.js sends `sectionid: sectionNum`. Passing sec.number is correct.
         const tileRes = await ajax.call<{ html?: string }>(
           'format_tiles_get_single_section_page_html',
           { courseid: courseId, sectionid: sec.number, setjsusedsession: false },

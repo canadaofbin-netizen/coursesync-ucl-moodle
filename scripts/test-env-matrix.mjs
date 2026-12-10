@@ -1,16 +1,13 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
-const distDir = path.join(rootDir, 'dist');
-const envLocalPath = path.join(rootDir, '.env.local');
-
-function readEnvLocalBackup() {
-  return fs.existsSync(envLocalPath) ? fs.readFileSync(envLocalPath, 'utf8') : null;
-}
+// Every cell builds into a throwaway directory: the developer's dist/ and .env.local are never touched
+const distDir = fs.mkdtempSync(path.join(os.tmpdir(), 'coursesync-env-matrix-'));
 
 function runCmd(cmd, args, extraEnv) {
   // Build clean env without inherited VITE_* variables unless explicitly provided
@@ -18,7 +15,13 @@ function runCmd(cmd, args, extraEnv) {
   for (const [k, v] of Object.entries(process.env)) {
     if (!k.startsWith('VITE_')) cleanEnv[k] = v;
   }
-  const merged = { ...cleanEnv, ...extraEnv };
+  const merged = {
+    ...cleanEnv,
+    // Hermetic cells: ignore .env.local (instead of moving it) and write to the temp out dir
+    COURSESYNC_IGNORE_ENV_LOCAL: '1',
+    COURSESYNC_OUT_DIR: distDir,
+    ...extraEnv,
+  };
   return spawnSync(cmd, args, {
     cwd: rootDir,
     env: merged,
@@ -64,12 +67,6 @@ function assert(cond, msg) {
   if (!cond) throw new Error(msg);
 }
 
-// Temporarily move .env.local out of the way so each matrix cell tests EXACT env vars in isolation
-const envLocalBackup = readEnvLocalBackup();
-if (envLocalBackup !== null) {
-  fs.unlinkSync(envLocalPath);
-}
-
 const MATRIX_CASES = [
   {
     id: 'ENV-1',
@@ -79,7 +76,7 @@ const MATRIX_CASES = [
       VITE_ENABLE_GDRIVE: 'true',
       VITE_DEV_EXTENSION_KEY: 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtestkey',
       VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID: '111111111111-devclient.apps.googleusercontent.com',
-      VITE_HOSTED_PICKER_MATCH_PATTERN: 'https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/*',
+      VITE_HOSTED_PICKER_MATCH_PATTERN: 'https://coursesync.me/*',
       VITE_GOOGLE_PICKER_API_KEY: 'TEST_PICKER_KEY_MATRIX_0001',
     },
     check: (m) => {
@@ -87,7 +84,7 @@ const MATRIX_CASES = [
       assert(m.permissions.includes('identity'), 'dev+GDrive must include identity');
       assert(m.host_permissions.includes('https://www.googleapis.com/*'), 'dev+GDrive must include googleapis.com');
       assert(m.oauth2?.client_id === '111111111111-devclient.apps.googleusercontent.com', 'dev oauth2 mismatch');
-      assert(m.externally_connectable?.matches?.[0]?.includes('/coursesync-ucl-moodle/*'), 'picker match missing');
+      assert(m.externally_connectable?.matches?.[0] === 'https://coursesync.me/*', 'picker match missing');
       assert(distContainsString('TEST_PICKER_KEY_MATRIX_0001'), 'picker key not injected');
     },
   },
@@ -100,7 +97,7 @@ const MATRIX_CASES = [
       VITE_DEV_EXTENSION_KEY: 'SHOULD_BE_STRIPPED',
       VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID: '111111111111-devclient.apps.googleusercontent.com',
       VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID_CWS: '222222222222-cwsclient.apps.googleusercontent.com',
-      VITE_HOSTED_PICKER_MATCH_PATTERN: 'https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/*',
+      VITE_HOSTED_PICKER_MATCH_PATTERN: 'https://coursesync.me/*',
       VITE_GOOGLE_PICKER_API_KEY: 'TEST_PICKER_KEY_MATRIX_0002',
     },
     check: (m) => {
@@ -118,7 +115,7 @@ const MATRIX_CASES = [
       VITE_ENABLE_GDRIVE: 'true',
       VITE_DEV_EXTENSION_KEY: 'SHOULD_BE_STRIPPED',
       VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID: '111111111111-devclient.apps.googleusercontent.com',
-      VITE_HOSTED_PICKER_MATCH_PATTERN: 'https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/*',
+      VITE_HOSTED_PICKER_MATCH_PATTERN: 'https://coursesync.me/*',
       VITE_GOOGLE_PICKER_API_KEY: 'TEST_PICKER_KEY_MATRIX_0003',
     },
     check: (m) => {
@@ -162,13 +159,14 @@ const MATRIX_CASES = [
     target: 'cws',
     env: {
       VITE_ENABLE_GDRIVE: 'true',
-      VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID: '111111111111-cwsclient.apps.googleusercontent.com',
-      VITE_HOSTED_PICKER_MATCH_PATTERN: 'https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/*',
+      VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID_CWS: '333333333333-cwsclient.apps.googleusercontent.com',
+      VITE_HOSTED_PICKER_MATCH_PATTERN: 'https://coursesync.me/*',
       VITE_GOOGLE_PICKER_API_KEY: '',
     },
     check: (m) => {
       assert(!distContainsString('AIzaSy'), 'empty picker key build must contain zero AIza keys');
       assert(m.permissions.includes('identity'), 'identity still present');
+      assert(m.oauth2?.client_id === '333333333333-cwsclient.apps.googleusercontent.com', 'cws must use CWS client ID');
     },
   },
   {
@@ -215,21 +213,58 @@ try {
     { label: 'CWS description > 132 chars', mutate: (m) => ({ ...m, description: 'A'.repeat(133) }) },
     { label: 'key leaked into cws target', target: 'cws', mutate: (m) => ({ ...m, key: 'LEAKED' }) },
     { label: 'oauth2 leaked into edge target', target: 'edge', mutate: (m) => ({ ...m, oauth2: { client_id: 'x', scopes: ['https://www.googleapis.com/auth/drive.file'] } }) },
+    {
+      label: 'cws GDrive manifest carrying the dev OAuth client',
+      target: 'cws',
+      env: { VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID: '111111111111-devclient.apps.googleusercontent.com' },
+      mutate: (m) => ({ ...m, key: undefined, permissions: [...new Set([...m.permissions, 'identity'])], oauth2: { client_id: '111111111111-devclient.apps.googleusercontent.com', scopes: ['https://www.googleapis.com/auth/drive.file'] } }),
+    },
+    {
+      label: 'cws GDrive manifest without oauth2',
+      target: 'cws',
+      mutate: (m) => ({ ...m, key: undefined, permissions: [...new Set([...m.permissions, 'identity'])], oauth2: undefined }),
+    },
   ];
 
   for (const neg of negativeCases) {
     const mutated = neg.mutate(structuredClone(baseManifest));
     fs.writeFileSync(path.join(distDir, 'manifest.json'), JSON.stringify(mutated, null, 2));
-    const v = runCmd('node', ['scripts/verify-build.mjs', `--target=${neg.target ?? 'cws'}`], {});
+    const v = runCmd('node', ['scripts/verify-build.mjs', `--target=${neg.target ?? 'cws'}`], neg.env ?? {});
     assert(v.status !== 0, `Negative compliance guard FAILED to reject: ${neg.label}`);
   }
   results.push({ id: 'ENV-8', name: `Negative CWS/OAuth policy guards (${negativeCases.length} rules rejected)`, status: 'PASS', sizeKiB: '-', ms: 0 });
   console.log(`[PASS] ENV-8 — All ${negativeCases.length} CWS/OAuth policy violations strictly rejected!`);
-} finally {
-  // Always restore .env.local cleanly
-  if (envLocalBackup !== null) {
-    fs.writeFileSync(envLocalPath, envLocalBackup, 'utf8');
+
+  // ENV-9: cws + GDrive store builds must FAIL (not silently fall back) without a distinct CWS OAuth client
+  const failingBuilds = [
+    {
+      label: 'cws + GDrive with only the dev client ID (missing _CWS)',
+      env: {
+        VITE_ENABLE_GDRIVE: 'true',
+        VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID: '111111111111-devclient.apps.googleusercontent.com',
+      },
+      expect: 'VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID_CWS',
+    },
+    {
+      label: 'cws + GDrive with _CWS equal to the dev client ID',
+      env: {
+        VITE_ENABLE_GDRIVE: 'true',
+        VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID: '111111111111-devclient.apps.googleusercontent.com',
+        VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID_CWS: '111111111111-devclient.apps.googleusercontent.com',
+      },
+      expect: 'must differ',
+    },
+  ];
+  for (const fb of failingBuilds) {
+    const r = runCmd('node', ['scripts/build.mjs', '--target=cws'], fb.env);
+    assert(r.status !== 0, `Build should have failed: ${fb.label}`);
+    assert(`${r.stdout}\n${r.stderr}`.includes(fb.expect), `Build failure for "${fb.label}" lacks a clear message`);
   }
+  results.push({ id: 'ENV-9', name: `cws OAuth client guards (${failingBuilds.length} misconfigured builds refused)`, status: 'PASS', sizeKiB: '-', ms: 0 });
+  console.log(`[PASS] ENV-9 — cws + GDrive builds refuse missing/dev-equal CWS OAuth client IDs`);
+} finally {
+  // Only the temp out dir was written; dist/ and .env.local are untouched
+  fs.rmSync(distDir, { recursive: true, force: true });
 }
 
 console.log(`\nENV MATRIX SUMMARY: ${results.length}/${results.length} PASSED`);

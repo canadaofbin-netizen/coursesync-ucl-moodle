@@ -62,6 +62,19 @@ function looksLikeHtmlWrapper(header: Uint8Array): boolean {
  * Validates file integrity strictly from the first `<= 1024` bytes BEFORE opening
  * any destination write stream (protecting existing files on disk/Drive from HTML wrappers).
  */
+/** Top-level box types a valid MP4/QuickTime file may start with (QuickTime allows non-ftyp first boxes). */
+const ISO_BMFF_LEADING_BOX_TYPES = new Set([
+  'ftyp',
+  'styp',
+  'moov',
+  'mdat',
+  'wide',
+  'free',
+  'skip',
+  'pnot',
+  'uuid',
+]);
+
 export function validateHeaderBytes(
   filename: string,
   header: Uint8Array,
@@ -145,7 +158,7 @@ export function validateHeaderBytes(
       return { valid: false, reason: `Truncated media header for ${ext}` };
     }
     const boxType = String.fromCharCode(header[4], header[5], header[6], header[7]);
-    if (!['ftyp', 'moov', 'mdat', 'wide', 'free'].includes(boxType)) {
+    if (!ISO_BMFF_LEADING_BOX_TYPES.has(boxType)) {
       return { valid: false, reason: `Unexpected ISO BMFF box "${boxType}" for ${ext}` };
     }
     return { valid: true };

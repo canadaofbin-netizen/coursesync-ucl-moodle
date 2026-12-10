@@ -4,6 +4,11 @@ export type SessionCheckStatus =
   | 'OK'
   | 'NEEDS_LOGIN'
   | 'NEEDS_VERIFICATION'
+  /**
+   * Signed in, but Moodle forces an interstitial first (site policy acceptance, MFA, forced
+   * password change, mandatory profile fields). The user must complete it at `url` in a tab.
+   */
+  | 'NEEDS_ACTION'
   | 'LOCKED_ACTIVITY'
   | 'EXTERNAL_REDIRECT'
   | 'HTTP_ERROR'
@@ -19,7 +24,7 @@ export interface SessionCheckResult {
 
 export class SyncAuthError extends Error {
   constructor(
-    public readonly reason: 'needs_login' | 'needs_verification',
+    public readonly reason: 'needs_login' | 'needs_verification' | 'needs_action',
     public readonly authUrl: string,
     message: string
   ) {
@@ -38,14 +43,27 @@ export class SyncNetworkError extends Error {
   }
 }
 
+export interface TimeoutController {
+  controller: AbortController;
+  signal: AbortSignal;
+  /**
+   * Stops ONLY the timeout timer. The parent-signal link stays active, so callers can stop the
+   * connect/headers timeout once headers arrive while the body read stays cancellable.
+   */
+  clearTimer: () => void;
+  /** Stops the timer AND detaches from `parentSignal`. Call once the whole request (incl. body) is done. */
+  cleanup: () => void;
+}
+
 /**
  * Creates a combined AbortController that aborts either when `parentSignal` aborts
- * or when `timeoutMs` elapses. Call `cleanup()` as soon as the awaited phase finishes.
+ * or when `timeoutMs` elapses. Call `clearTimer()` when only the timed phase ends
+ * (e.g. headers received) and `cleanup()` once the response body has been fully consumed.
  */
 export function createTimeoutController(
   parentSignal?: AbortSignal,
   timeoutMs = FETCH_TIMEOUT_MS
-): { controller: AbortController; signal: AbortSignal; cleanup: () => void } {
+): TimeoutController {
   const controller = new AbortController();
   const onParentAbort = () => controller.abort(parentSignal?.reason);
   if (parentSignal) {
@@ -55,30 +73,44 @@ export function createTimeoutController(
       parentSignal.addEventListener('abort', onParentAbort, { once: true });
     }
   }
-  const timer =
+  let timer: ReturnType<typeof setTimeout> | null =
     timeoutMs > 0
       ? setTimeout(() => {
           controller.abort(new SyncNetworkError(`Request timed out after ${Math.round(timeoutMs / 1000)}s`));
         }, timeoutMs)
       : null;
 
+  const clearTimer = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
   return {
     controller,
     signal: controller.signal,
+    clearTimer,
     cleanup: () => {
-      if (timer !== null) clearTimeout(timer);
+      clearTimer();
       parentSignal?.removeEventListener('abort', onParentAbort);
     },
   };
 }
 
-const LOGIN_URL_PATTERNS = [
-  /\/login\//i,
-  /login\.microsoftonline\.com/i,
-  /shibboleth/i,
-  /sso\.ucl\.ac\.uk/i,
-  /auth\/oidc/i,
-];
+const MOODLE_HOSTNAME = new URL(MOODLE_ORIGIN).hostname.toLowerCase();
+
+/** Moodle-origin paths that are sign-in pages. `/login/change_password.php` is a forced action, not a login. */
+const MOODLE_LOGIN_PATH_RE = /^\/(?:login\/(?!change_password\.php)|auth\/oidc\/|auth\/shibboleth\/|auth\/saml2\/)/i;
+
+const SSO_HOSTS = new Set(['login.microsoftonline.com', 'login.microsoft.com', 'sso.ucl.ac.uk']);
+
+/**
+ * Moodle-origin pages Moodle forces a signed-in user through before `/my/` is reachable
+ * (site policy acceptance, MFA, forced password change, mandatory profile fields).
+ */
+const MOODLE_ACTION_PATH_RE =
+  /^\/(?:admin\/tool\/policy\/|admin\/tool\/mfa\/|login\/change_password\.php|user\/edit\.php|user\/policy\.php)/i;
 
 const ALLOWED_FETCH_HOST_PATTERNS = [
   /^moodle\.ucl\.ac\.uk$/i,
@@ -86,8 +118,37 @@ const ALLOWED_FETCH_HOST_PATTERNS = [
   /\.amazonaws\.com$/i,
 ];
 
+function parseUrlLoose(url: string): URL | null {
+  if (!url) return null;
+  try {
+    return new URL(url, MOODLE_ORIGIN);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * True only for Moodle sign-in paths (`^/login/`, OIDC/Shibboleth/SAML auth plugins) on the
+ * Moodle origin, or known SSO identity-provider hosts. A file named `.../login/...` inside a
+ * pluginfile path or an S3 key does NOT count.
+ */
 export function isLoginUrl(url: string): boolean {
-  return LOGIN_URL_PATTERNS.some((re) => re.test(url));
+  const parsed = parseUrlLoose(url);
+  if (!parsed) return false;
+  const host = parsed.hostname.toLowerCase();
+  if (host === MOODLE_HOSTNAME) {
+    return MOODLE_LOGIN_PATH_RE.test(parsed.pathname);
+  }
+  if (SSO_HOSTS.has(host)) return true;
+  if (/(^|\.)shibboleth\./i.test(host) || /^shib[a-z0-9-]*\.ucl\.ac\.uk$/i.test(host)) return true;
+  return false;
+}
+
+/** True for Moodle-origin interstitials that need the user to act in a browser tab (policy, MFA, password). */
+export function isMoodleActionRequiredUrl(url: string): boolean {
+  const parsed = parseUrlLoose(url);
+  if (!parsed || parsed.hostname.toLowerCase() !== MOODLE_HOSTNAME) return false;
+  return MOODLE_ACTION_PATH_RE.test(parsed.pathname);
 }
 
 export function isAllowedMoodleOrStorageHost(url: string): boolean {
@@ -129,9 +190,7 @@ export function isCloudflareChallengeResponse(
 export function isMoodleLoginHtml(html: string): boolean {
   const lower = html.toLowerCase();
   return (
-    lower.includes('id="page-login-index"') ||
-    lower.includes("id='page-login-index'") ||
-    lower.includes('action="https://moodle.ucl.ac.uk/login/index.php"') ||
+    isStrongMoodleLoginPageHtml(html) ||
     lower.includes('action="https://login.microsoftonline.com/') ||
     (lower.includes('login/index.php') && (lower.includes('auth/oidc') || lower.includes('id="loginbtn"'))) ||
     lower.includes('"userid":0,') ||
@@ -141,8 +200,64 @@ export function isMoodleLoginHtml(html: string): boolean {
 }
 
 /**
+ * Strict DOM-marker check for an actual Moodle sign-in page: `<body id="page-login-index">` or a
+ * `<form>` that posts to Moodle's `/login/` endpoint. Weak text markers ("You are not logged in",
+ * `"userid":0`) are deliberately NOT used because user-uploaded HTML/XML files (saved Moodle pages,
+ * tutorials) commonly contain them. Use this when classifying file-download bodies.
+ */
+export function isStrongMoodleLoginPageHtml(html: string): boolean {
+  const lower = html.toLowerCase();
+  if (/<body\b[^>]*\bid\s*=\s*["']page-login-index["']/.test(lower)) return true;
+  if (lower.includes('id="page-login-index"') || lower.includes("id='page-login-index'")) return true;
+  const formRe = /<form\b[^>]*\baction\s*=\s*["']([^"']*)["']/g;
+  let m: RegExpExecArray | null;
+  while ((m = formRe.exec(lower)) !== null) {
+    const action = m[1].replace(/&amp;/g, '&');
+    if (/^(?:https:\/\/moodle\.ucl\.ac\.uk)?\/login\/(?:index\.php)?(?:[?#]|$)/.test(action)) return true;
+  }
+  return false;
+}
+
+/** pluginfile component/filearea pairs that appear on every page chrome (avatars, site/theme logos). */
+function isChromePluginfileUrl(url: string): boolean {
+  const m = url.match(/pluginfile\.php\/\d+\/([a-z0-9_]+)\/([a-z0-9_]+)/i);
+  if (!m) return false;
+  const component = m[1].toLowerCase();
+  const area = m[2].toLowerCase();
+  if (component === 'user' && area === 'icon') return true;
+  if (component === 'core_admin' && (area === 'logo' || area === 'logocompact' || area === 'favicon')) return true;
+  if (component.startsWith('theme_')) return true;
+  if (component === 'course' && area === 'overviewfiles') return true;
+  return false;
+}
+
+/** Slices the HTML to Moodle's main content region when present (`#region-main`, `<main>`, `role="main"`). */
+function sliceMainContent(lower: string): string {
+  const markers = ['id="region-main"', "id='region-main'", 'role="main"', "role='main'", '<main'];
+  let start = -1;
+  for (const marker of markers) {
+    const idx = lower.indexOf(marker);
+    if (idx !== -1 && (start === -1 || idx < start)) start = idx;
+  }
+  if (start === -1) return lower;
+  const footerIdx = lower.indexOf('id="page-footer"', start);
+  return footerIdx !== -1 ? lower.slice(start, footerIdx) : lower.slice(start);
+}
+
+function hasContentPluginfileLink(lower: string): boolean {
+  const region = sliceMainContent(lower);
+  const re = /pluginfile\.php\/[^"'\s<>)]*/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(region)) !== null) {
+    if (!isChromePluginfileUrl(m[0])) return true;
+  }
+  return false;
+}
+
+/**
  * Detects an individual locked/hidden activity error page.
  * NEVER triggers on course/section container pages that happen to list one restricted future activity.
+ * A page whose main content links real course files (not avatars/logos) is treated as accessible.
  */
 export function isLockedActivityHtml(html: string): boolean {
   const lower = html.toLowerCase();
@@ -152,7 +267,7 @@ export function isLockedActivityHtml(html: string): boolean {
     lower.includes('id="page-course-view') ||
     lower.includes('id="page-my-index') ||
     lower.includes('data-for="section"');
-  if (isContainerDom || lower.includes('pluginfile.php')) {
+  if (isContainerDom || hasContentPluginfileLink(lower)) {
     return false;
   }
   return (
@@ -214,6 +329,15 @@ export function inspectMoodleHtmlResponse(
     };
   }
 
+  if (isMoodleActionRequiredUrl(finalUrl)) {
+    return {
+      status: 'NEEDS_ACTION',
+      url: finalUrl,
+      httpStatus: response.status,
+      detail: 'UCL Moodle requires you to complete an action in the browser (e.g. policy acceptance or MFA)',
+    };
+  }
+
   if (response.status === 429 || response.status >= 500) {
     return {
       status: 'OFFLINE_OR_NETWORK_ERROR',
@@ -266,11 +390,19 @@ export function inspectMoodleHtmlResponse(
   };
 }
 
+function isPreflightTargetUrl(url: string): boolean {
+  const parsed = parseUrlLoose(url);
+  if (!parsed) return true;
+  return parsed.hostname.toLowerCase() === MOODLE_HOSTNAME && /^\/my(?:\/|$)/i.test(parsed.pathname);
+}
+
 /**
- * Deterministic MV3 Session Preflight using `redirect: 'manual'`.
- * When authenticated, Moodle serves 200 OK directly on moodle.ucl.ac.uk.
- * When unauthenticated, Moodle immediately responds with 302/303 -> `opaqueredirect`,
- * avoiding unpermitted cross-origin redirect TypeErrors to login.microsoftonline.com.
+ * Deterministic MV3 Session Preflight using `redirect: 'follow'` + final-URL inspection:
+ * - final URL on `/my/...` -> normal HTML inspection (OK / NEEDS_LOGIN / NEEDS_VERIFICATION ...)
+ * - final URL is a Moodle `/login/` path or SSO host -> NEEDS_LOGIN
+ * - final URL is a same-origin interstitial (policy, MFA, change password, profile edit) -> NEEDS_ACTION
+ * - `TypeError` (cross-origin redirect to an unpermitted SSO host) -> confirmed with a
+ *   `redirect: 'manual'` re-probe: redirect => NEEDS_LOGIN, still failing => OFFLINE_OR_NETWORK_ERROR.
  */
 export async function preflightMoodleSession(
   fetchImpl?: typeof fetch,
@@ -279,14 +411,28 @@ export async function preflightMoodleSession(
   const safeFetch = resolveFetch(fetchImpl);
   const timeout = createTimeoutController(signal);
   try {
-    const resp = await safeFetch(MOODLE_COURSES_URL, {
-      method: 'GET',
-      credentials: 'include',
-      redirect: 'manual',
-      signal: timeout.signal,
-    });
+    let resp: Response;
+    try {
+      resp = await safeFetch(MOODLE_COURSES_URL, {
+        method: 'GET',
+        credentials: 'include',
+        redirect: 'follow',
+        signal: timeout.signal,
+      });
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      if (timeout.signal.aborted) {
+        return {
+          status: 'OFFLINE_OR_NETWORK_ERROR',
+          url: MOODLE_COURSES_URL,
+          detail: err instanceof Error ? err.message : String(err),
+        };
+      }
+      return await confirmLoginRedirectAfterFetchError(safeFetch, err, signal);
+    }
 
     if (resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400)) {
+      await resp.body?.cancel().catch(() => {});
       return {
         status: 'NEEDS_LOGIN',
         url: MOODLE_COURSES_URL,
@@ -295,8 +441,36 @@ export async function preflightMoodleSession(
       };
     }
 
+    const finalUrl = resp.url || MOODLE_COURSES_URL;
+    if (isLoginUrl(finalUrl)) {
+      await resp.body?.cancel().catch(() => {});
+      return {
+        status: 'NEEDS_LOGIN',
+        url: finalUrl,
+        httpStatus: resp.status,
+        detail: 'UCL Moodle redirected to login',
+      };
+    }
+    if (isMoodleActionRequiredUrl(finalUrl)) {
+      await resp.body?.cancel().catch(() => {});
+      return needsActionResult(finalUrl, resp.status);
+    }
+
     const html = await resp.text();
-    return inspectMoodleHtmlResponse(resp, html, { isContainerPage: true });
+    const inspected = inspectMoodleHtmlResponse(resp, html, { isContainerPage: true });
+    if (inspected.status === 'OK' && !isPreflightTargetUrl(finalUrl)) {
+      const parsed = parseUrlLoose(finalUrl);
+      if (parsed && parsed.hostname.toLowerCase() === MOODLE_HOSTNAME) {
+        return needsActionResult(finalUrl, resp.status);
+      }
+      return {
+        status: 'NEEDS_LOGIN',
+        url: finalUrl,
+        httpStatus: resp.status,
+        detail: `UCL Moodle redirected to an unexpected host (${finalUrl})`,
+      };
+    }
+    return inspected;
   } catch (err) {
     if (signal?.aborted) throw err;
     return {
@@ -306,6 +480,61 @@ export async function preflightMoodleSession(
     };
   } finally {
     timeout.cleanup();
+  }
+}
+
+function needsActionResult(url: string, httpStatus: number): SessionCheckResult {
+  return {
+    status: 'NEEDS_ACTION',
+    url,
+    httpStatus,
+    detail:
+      'UCL Moodle needs you to complete a step in the browser first (e.g. accept the site policy, ' +
+      `finish MFA, or change your password): ${url}`,
+  };
+}
+
+/**
+ * A `redirect: 'follow'` fetch threw (MV3 throws `TypeError` when Moodle redirects to an
+ * unpermitted SSO host, but also when offline). Re-probe with `redirect: 'manual'` to tell them apart.
+ */
+async function confirmLoginRedirectAfterFetchError(
+  safeFetch: typeof fetch,
+  originalErr: unknown,
+  signal?: AbortSignal
+): Promise<SessionCheckResult> {
+  const probeTimeout = createTimeoutController(signal);
+  try {
+    const resp = await safeFetch(MOODLE_COURSES_URL, {
+      method: 'GET',
+      credentials: 'include',
+      redirect: 'manual',
+      signal: probeTimeout.signal,
+    });
+    await resp.body?.cancel().catch(() => {});
+    if (resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400)) {
+      return {
+        status: 'NEEDS_LOGIN',
+        url: MOODLE_COURSES_URL,
+        httpStatus: resp.status || 302,
+        detail: 'UCL Moodle redirected to an SSO sign-in page',
+      };
+    }
+    return {
+      status: 'OFFLINE_OR_NETWORK_ERROR',
+      url: MOODLE_COURSES_URL,
+      httpStatus: resp.status,
+      detail: originalErr instanceof Error ? originalErr.message : String(originalErr),
+    };
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    return {
+      status: 'OFFLINE_OR_NETWORK_ERROR',
+      url: MOODLE_COURSES_URL,
+      detail: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    probeTimeout.cleanup();
   }
 }
 
@@ -321,7 +550,11 @@ export async function disambiguateFetchError(
   signal?: AbortSignal
 ): Promise<SessionCheckResult> {
   const preflight = await preflightMoodleSession(resolveFetch(fetchImpl), signal);
-  if (preflight.status === 'NEEDS_LOGIN' || preflight.status === 'NEEDS_VERIFICATION') {
+  if (
+    preflight.status === 'NEEDS_LOGIN' ||
+    preflight.status === 'NEEDS_VERIFICATION' ||
+    preflight.status === 'NEEDS_ACTION'
+  ) {
     return preflight;
   }
   if (preflight.status === 'OFFLINE_OR_NETWORK_ERROR') {

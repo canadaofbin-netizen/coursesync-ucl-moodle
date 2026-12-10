@@ -202,7 +202,7 @@ describe('SyncEngine full 2-phase per-section pipeline integration', () => {
     expect(entry102?.allyPdfStatus).toBe('skipped_native_pdf');
 
     // Verify Candidate Number copy ABCD1.Rmd was created once
-    const candKey = Array.from(adapter.files.keys()).find((k) => k.endsWith('/ABCD1.Rmd'));
+    const candKey = Array.from(adapter.files.keys()).find((k) => /\/ABCD1(_[^/]*)?\.Rmd$/.test(k));
     expect(candKey).toBeDefined();
     expect(new TextDecoder().decode(adapter.files.get(candKey!)!)).toBe('# Blank HW v1');
 

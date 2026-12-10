@@ -156,7 +156,31 @@ export const WINDOWS_RESERVED_NAMES = new Set([
   'LPT7',
   'LPT8',
   'LPT9',
+  // Windows also reserves the 0 and superscript-digit variants plus console device names.
+  'COM0',
+  'COM\u00B9',
+  'COM\u00B2',
+  'COM\u00B3',
+  'LPT0',
+  'LPT\u00B9',
+  'LPT\u00B2',
+  'LPT\u00B3',
+  'CONIN$',
+  'CONOUT$',
+  'CLOCK$',
 ]);
+
+/**
+ * Trailing extensions Chromium's downloads API treats as shell-integrated/dangerous
+ * (path components ending in these are rejected), neutralized by `sanitizePathSegment`.
+ */
+export const SHELL_DANGEROUS_EXTENSIONS = new Set(['.lnk', '.local', '.scf', '.url', '.desktop']);
+
+/**
+ * Fixed filename budget reserved by `clampRelativePath` so directory truncation depends only on
+ * the directory path (siblings with different filename lengths always share the same folder).
+ */
+export const RESERVED_FILENAME_LENGTH = 32;
 
 export const SUPPORT_COURSE_KEYWORDS = [
   'handbook',

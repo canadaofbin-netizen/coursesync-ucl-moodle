@@ -1,6 +1,6 @@
 {
   "manifest_version": 3,
-  "minimum_chrome_version": "117",
+  "minimum_chrome_version": "120",
   "name": "CourseSync for UCL Moodle (Unofficial)",
   "short_name": "CourseSync",
   "version": "0.1.0",

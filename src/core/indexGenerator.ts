@@ -49,7 +49,9 @@ export function buildCourseIndexMarkdown(
     '| :--- | ---: | :---: | :--- |',
   ];
 
-  const fingerprintParts: string[] = [`course:${course.id}:${course.fullname}`];
+  const fingerprintParts: string[] = [
+    `course:${course.id}:${course.fullname}:${course.primaryCode}:${course.academicYear ?? 'unknown'}`,
+  ];
 
   for (const e of synced) {
     const relFromCourse = e.relativePath.startsWith(`${courseRootFolder}/`)
@@ -65,7 +67,9 @@ export function buildCourseIndexMarkdown(
             ? 'Pending'
             : '-';
     lines.push(`| \`${escapeMarkdownCodeCell(relFromCourse)}\` | ${formatBytes(e.bytesWritten)} | ${allyBadge} | ${shaPrefix} |`);
-    fingerprintParts.push(`${e.relativePath}|${e.sha256 ?? ''}|${e.allyPdfStatus}|${e.allySha256 ?? ''}`);
+    fingerprintParts.push(
+      `${e.relativePath}|${e.bytesWritten}|${e.sha256 ?? ''}|${e.allyPdfStatus}|${e.allyRelativePath ?? ''}|${e.allySha256 ?? ''}`
+    );
 
     if (e.allyPdfStatus === 'synced' && e.allyRelativePath) {
       const allyRel = e.allyRelativePath.startsWith(`${courseRootFolder}/`)
@@ -99,10 +103,18 @@ export function buildMasterIndexAndManifest(
   const totalBytes = synced.reduce((acc, e) => acc + e.bytesWritten, 0);
   const inventoryFingerprint = computeStringSha256(
     synced
-      .map((e) => `${e.relativePath}|${e.sha256 ?? ''}|${e.allyRelativePath ?? ''}|${e.allySha256 ?? ''}`)
+      .map(
+        (e) =>
+          `${e.relativePath}|${e.courseId}|${e.bytesWritten}|${e.sha256 ?? ''}|${e.allyPdfStatus}|${e.allyRelativePath ?? ''}|${e.allySha256 ?? ''}`
+      )
       .join('\n') +
       '\n' +
-      courses.map((c) => `${c.course.id}:${c.rootFolder}`).join('\n')
+      courses
+        .map(
+          (c) =>
+            `${c.course.id}:${c.rootFolder}:${c.effectiveCategory ?? c.course.categoryType}:${c.course.cleanTitle}`
+        )
+        .join('\n')
   );
 
   const credit = courses.filter((c) => (c.effectiveCategory ?? c.course.categoryType) === 'credit');
@@ -156,11 +168,11 @@ export function buildMasterIndexAndManifest(
 
   for (const e of synced) {
     manifestLines.push(
-      `| \`${e.relativePath}\` | ${e.bytesWritten.toLocaleString('en-US')} B | \`${e.sha256 ?? 'legacy_import'}\` |`
+      `| \`${escapeMarkdownCodeCell(e.relativePath)}\` | ${e.bytesWritten.toLocaleString('en-US')} B | \`${e.sha256 ?? 'legacy_import'}\` |`
     );
     if (e.allyPdfStatus === 'synced' && e.allyRelativePath) {
       manifestLines.push(
-        `| \`${e.allyRelativePath}\` | *(Ally PDF)* | \`${e.allySha256 ?? ''}\` |`
+        `| \`${escapeMarkdownCodeCell(e.allyRelativePath)}\` | *(Ally PDF)* | \`${e.allySha256 ?? ''}\` |`
       );
     }
   }

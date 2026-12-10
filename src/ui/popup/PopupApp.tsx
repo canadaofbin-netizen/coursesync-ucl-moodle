@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -13,9 +13,20 @@ import {
   Square,
   WifiOff,
 } from 'lucide-react';
-import { DEFAULT_CONFIG, INITIAL_PROGRESS, PRIVACY_POLICY_URL } from '../../shared/constants';
+import {
+  DEFAULT_CONFIG,
+  INITIAL_PROGRESS,
+  PRIVACY_POLICY_URL,
+  STORAGE_KEYS,
+} from '../../shared/constants';
 import { sendUiMessage } from '../../shared/messaging';
-import type { SyncConfig, SyncProgressState } from '../../shared/types';
+import type { SyncConfig, SyncProgressState, UiTriggerResponse } from '../../shared/types';
+
+/**
+ * Progress arrives live via chrome.storage.onChanged; this slower poll only lets the SW heal a
+ * run that died without a terminal update (UI_GET_STATE runs the stuck-progress check).
+ */
+const RUNNING_HEAL_POLL_MS = 5000;
 
 interface StatePayload {
   config: SyncConfig;
@@ -81,6 +92,12 @@ function renderStatusBadge(status: SyncProgressState['status']) {
           <AlertTriangle size={12} aria-hidden="true" /> Verify Moodle
         </span>
       );
+    case 'needs_action':
+      return (
+        <span className="badge badge-warn" role="status">
+          <AlertTriangle size={12} aria-hidden="true" /> Moodle Action
+        </span>
+      );
     case 'needs_folder_permission':
     case 'needs_folder_selection':
       return (
@@ -127,6 +144,9 @@ export const PopupApp: React.FC = () => {
   const [nextScheduledAt, setNextScheduledAt] = useState<number | null>(null);
   const [hydrated, setHydrated] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<{ kind: 'warn' | 'danger'; text: string } | null>(null);
+  const configReqRef = useRef(0);
+  const progressReqRef = useRef(0);
   const [isOnline, setIsOnline] = useState<boolean>(
     typeof navigator === 'undefined' ? true : navigator.onLine
   );
@@ -134,11 +154,17 @@ export const PopupApp: React.FC = () => {
   const brandIconUrl = getBrandIconUrl();
 
   const refresh = useCallback(async () => {
+    const cfgReqId = ++configReqRef.current;
+    const progReqId = ++progressReqRef.current;
     try {
-      const res = await sendUiMessage<StatePayload>({ type: 'UI_GET_STATE' });
-      if (res?.config) setConfig(res.config);
-      if (res?.progress) setProgress(res.progress);
-      setNextScheduledAt(res?.nextScheduledAt ?? null);
+      const res = await sendUiMessage<Partial<StatePayload>>({ type: 'UI_GET_STATE' });
+      if (cfgReqId === configReqRef.current) {
+        if (res?.config) setConfig(res.config);
+        if (res?.config || res?.progress) setNextScheduledAt(res?.nextScheduledAt ?? null);
+      }
+      if (progReqId === progressReqRef.current && res?.progress) {
+        setProgress(res.progress);
+      }
     } catch {
       // Ignore transient wake errors
     } finally {
@@ -153,8 +179,21 @@ export const PopupApp: React.FC = () => {
     // Acknowledge green new-file toolbar badge on view without clearing errors/running state
     void sendUiMessage({ type: 'UI_ACK_BADGE' }).catch(() => {});
 
-    const onStorageChanged = () => {
-      void refresh();
+    const onStorageChanged = (
+      changes: Record<string, chrome.storage.StorageChange>,
+      areaName: string
+    ) => {
+      if (areaName === 'local' && changes[STORAGE_KEYS.CONFIG]) {
+        void refresh(); // Config (and next alarm) changed
+        return;
+      }
+      if (areaName === 'session' && changes[STORAGE_KEYS.PROGRESS]) {
+        // Use the payload directly instead of a full round-trip on every ~300ms progress write.
+        // Only invalidate older in-flight progress snapshots — never discard config/nextScheduledAt.
+        const next = changes[STORAGE_KEYS.PROGRESS].newValue as SyncProgressState | undefined;
+        progressReqRef.current++;
+        setProgress(next ? { ...INITIAL_PROGRESS, ...next } : INITIAL_PROGRESS);
+      }
     };
     const onOnline = () => setIsOnline(true);
     const onOffline = () => setIsOnline(false);
@@ -172,7 +211,7 @@ export const PopupApp: React.FC = () => {
   // Zero idle CPU polling: poll only while a sync/scan is actively running
   useEffect(() => {
     if (!isRunning) return;
-    const timer = setInterval(() => void refresh(), 1000);
+    const timer = setInterval(() => void refresh(), RUNNING_HEAL_POLL_MS);
     return () => clearInterval(timer);
   }, [isRunning, refresh]);
 
@@ -184,17 +223,31 @@ export const PopupApp: React.FC = () => {
 
   const handleSync = async (mode: 'sync' | 'scan') => {
     setBusy(true);
+    setNotice(null);
     try {
-      await sendUiMessage({ type: 'UI_TRIGGER_SYNC', mode });
+      const res = await sendUiMessage<UiTriggerResponse>({ type: 'UI_TRIGGER_SYNC', mode });
+      if (res?.alreadyRunning) {
+        setNotice({ kind: 'warn', text: res.error ?? 'A sync is already running.' });
+      } else if (!res?.ok) {
+        setNotice({ kind: 'danger', text: res?.error ?? 'Failed to start sync.' });
+      }
       await refresh();
+    } catch (err) {
+      setNotice({ kind: 'danger', text: `Failed to start sync: ${String(err)}` });
     } finally {
       setBusy(false);
     }
   };
 
   const handleCancel = async () => {
-    await sendUiMessage({ type: 'UI_CANCEL_SYNC' });
-    await refresh();
+    setNotice(null);
+    try {
+      const res = await sendUiMessage<{ ok?: boolean; error?: string }>({ type: 'UI_CANCEL_SYNC' });
+      if (!res?.ok) setNotice({ kind: 'danger', text: res?.error ?? 'Failed to cancel sync.' });
+      await refresh();
+    } catch (err) {
+      setNotice({ kind: 'danger', text: `Failed to cancel sync: ${String(err)}` });
+    }
   };
 
   const openRecoveryTab = async (action: 'regrant-fsaa' | 'moodle-login') => {
@@ -255,7 +308,32 @@ export const PopupApp: React.FC = () => {
         </div>
       )}
 
+      {notice && (
+        <div className={`alert ${notice.kind === 'warn' ? 'alert-warn' : 'alert-danger'}`} role="status">
+          <span>{notice.text}</span>
+        </div>
+      )}
+
       {/* Actionable Recovery Banners */}
+      {progress.status === 'needs_action' && (
+        <div className="alert alert-warn" role="alert">
+          <div>
+            <strong>Moodle needs you to complete an action (policy/MFA) in the browser</strong>
+            <div style={{ marginTop: 2 }}>
+              Open UCL Moodle in a normal tab, accept the site policy or finish multi-factor
+              sign-in, then click Sync Now.
+            </div>
+          </div>
+          <button
+            type="button"
+            className="btn btn-warn btn-sm"
+            onClick={() => void openRecoveryTab('moodle-login')}
+          >
+            <LogIn size={13} aria-hidden="true" /> Open UCL Moodle
+          </button>
+        </div>
+      )}
+
       {(progress.status === 'needs_login' || progress.status === 'needs_verification') && (
         <div className="alert alert-warn" role="alert">
           <div>

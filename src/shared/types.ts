@@ -21,6 +21,7 @@ export type SyncStatusCode =
   | 'scanning'
   | 'needs_login'
   | 'needs_verification'
+  | 'needs_action' // Moodle policy acceptance / MFA / interstitial page needs the user in a real tab
   | 'needs_folder_permission'
   | 'needs_folder_selection'
   | 'needs_google_auth'
@@ -203,7 +204,12 @@ export interface SyncProgressState {
   authUrl?: string;
   errorMessage?: string;
   scanPreview?: ScanPreviewItem[];
+  /** Per-run id of the offscreen run that last wrote this state (guards late progress updates). */
+  runId?: string | null;
 }
+
+/** Moodle session problems that need the user to act in a normal browser tab. */
+export type AuthRequiredReason = 'needs_login' | 'needs_verification' | 'needs_action';
 
 export interface PendingDownloadRecord {
   downloadId: number;
@@ -219,8 +225,12 @@ export interface PendingDownloadRecord {
 export type SwRpcRequest =
   | { type: 'RPC_GET_CONFIG' }
   | { type: 'RPC_SAVE_COURSES'; courses: DiscoveredCourse[] }
-  | { type: 'RPC_SAVE_COURSE_PREFERENCES'; coursePreferences: Record<number, CoursePreference> }
-  | { type: 'RPC_UPDATE_PROGRESS'; progress: Partial<SyncProgressState> }
+  | {
+      type: 'RPC_SAVE_COURSE_PREFERENCES';
+      /** Partial map allowed: only listed courses are updated; each entry is shallow-merged per courseId. */
+      coursePreferences: Record<number, Partial<CoursePreference>>;
+    }
+  | { type: 'RPC_UPDATE_PROGRESS'; progress: Partial<SyncProgressState>; runId?: string }
   | { type: 'RPC_SET_DOWNLOADS_UI'; enabled: boolean }
   | {
       type: 'RPC_DOWNLOAD_BLOB';
@@ -233,17 +243,19 @@ export type SwRpcRequest =
   | { type: 'RPC_SEARCH_DOWNLOAD'; downloadId: number }
   | { type: 'RPC_GOOGLE_GET_TOKEN'; interactive: boolean }
   | { type: 'RPC_GOOGLE_INVALIDATE_TOKEN'; token: string }
-  | { type: 'RPC_NOTIFY_AUTH_REQUIRED'; reason: 'needs_login' | 'needs_verification'; url: string }
-  | { type: 'RPC_NOTIFY_FSAA_PERMISSION_REQUIRED' }
-  | { type: 'RPC_NOTIFY_DRIVE_QUOTA_FULL' }
-  | { type: 'RPC_NOTIFY_DRIVE_AUTH_EXPIRED' }
-  | { type: 'RPC_DISCOVERY_FINISHED'; progress: Partial<SyncProgressState> }
-  | { type: 'RPC_SYNC_FINISHED'; result: SyncProgressState; hadNetworkError: boolean };
+  | { type: 'RPC_NOTIFY_AUTH_REQUIRED'; reason: AuthRequiredReason; url: string; runId?: string }
+  | { type: 'RPC_NOTIFY_FSAA_PERMISSION_REQUIRED'; runId?: string }
+  | { type: 'RPC_NOTIFY_DRIVE_QUOTA_FULL'; runId?: string }
+  | { type: 'RPC_NOTIFY_DRIVE_AUTH_EXPIRED'; runId?: string }
+  | { type: 'RPC_DISCOVERY_FINISHED'; progress: Partial<SyncProgressState>; runId?: string }
+  | { type: 'RPC_SYNC_FINISHED'; result: SyncProgressState; hadNetworkError: boolean; runId?: string };
 
 export type OffscreenCommand =
   | { type: 'OFFSCREEN_START_SYNC'; mode: 'sync' | 'scan'; courseIds?: number[]; forceVerify?: boolean; forceRebuildIndex?: boolean }
   | { type: 'OFFSCREEN_DISCOVER_COURSES' }
   | { type: 'OFFSCREEN_CANCEL_SYNC' }
+  /** Answered with {@link OffscreenSyncActiveResponse} via navigator.locks.query(). */
+  | { type: 'OFFSCREEN_QUERY_SYNC_ACTIVE' }
   | {
       type: 'OFFSCREEN_DOWNLOAD_COMPLETED';
       requestId: string;
@@ -251,6 +263,24 @@ export type OffscreenCommand =
       state: 'complete' | 'interrupted';
       error?: string;
     };
+
+/** Response to OFFSCREEN_START_SYNC / OFFSCREEN_DISCOVER_COURSES once the Web Lock decision is known. */
+export interface OffscreenStartResponse {
+  ok: boolean;
+  acquired: boolean;
+  error?: string;
+}
+
+export interface OffscreenSyncActiveResponse {
+  active: boolean;
+}
+
+/** Response to UI_TRIGGER_SYNC / UI_DISCOVER_COURSES. */
+export interface UiTriggerResponse {
+  ok: boolean;
+  alreadyRunning?: boolean;
+  error?: string;
+}
 
 export type UiToSwMessage =
   | { type: 'UI_GET_STATE' }
@@ -260,6 +290,10 @@ export type UiToSwMessage =
   | { type: 'UI_DISCOVER_COURSES' }
   | { type: 'UI_CANCEL_SYNC' }
   | { type: 'UI_SAVE_CONFIG'; patch: Partial<SyncConfig> }
+  /** Shallow-merges `pref` into the stored preference of one course (serialized in the SW config queue). */
+  | { type: 'UI_SET_COURSE_PREF'; courseId: number; pref: Partial<CoursePreference> }
+  /** Bulk variant: shallow-merges each entry per courseId; courses not listed are untouched. */
+  | { type: 'UI_SET_COURSE_PREFS'; prefs: Record<number, Partial<CoursePreference>> }
   | { type: 'UI_OPEN_RECOVERY_TAB'; action: 'regrant-fsaa' | 'moodle-login' }
   | { type: 'UI_GOOGLE_CONNECT' }
   | { type: 'UI_GOOGLE_DISCONNECT' }

@@ -27,16 +27,24 @@
 
 ## Build & Verification Commands
 ```bash
+npm ci                     # Install exact locked dependencies (package-lock.json)
 npm run typecheck          # Strict TypeScript check
-npm run test                    # Full Vitest unit, UI, hardening & multi-env matrix suite (54 tests)
-node scripts/test-env-matrix.mjs # 8-cell build env-var & CWS/OAuth negative compliance verifier
+npm run test               # Full Vitest unit, UI, hardening & multi-env suite
+node scripts/test-env-matrix.mjs # Build env-var matrix & CWS/OAuth negative compliance checks
 npm run build:dev          # Development build (optional .env.local CWS key)
 npm run build:cws          # Production Chrome Web Store build (strips "key")
 npm run build:edge         # Production Microsoft Edge Add-ons build (strips "key")
-python3 scripts/package-releases.py   # Produces verified CWS & Edge release ZIPs in release/
+python3 scripts/package-releases.py   # Typecheck + tests, then verified CWS & Edge release ZIPs in release/
 ```
+
+### Build environment checks
+- Copy `.env.example` to `.env.local`; it lists every variable `scripts/build.mjs` reads.
+- `npm run build:cws` with `VITE_ENABLE_GDRIVE=true` **fails** unless `VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID_CWS` is set and differs from the dev `VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID`. `verify-build.mjs --target=cws` applies the same rule to the built manifest.
+- `VITE_HOSTED_PICKER_MATCH_PATTERN` should be `https://coursesync.me/*` (the github.io URL redirects to the custom domain).
+- `test-env-matrix.mjs` builds every cell into a temporary directory with `COURSESYNC_IGNORE_ENV_LOCAL=1` and `COURSESYNC_OUT_DIR`, so it never modifies `.env.local` or `dist/`.
+- `package-releases.py` rebuilds the dev `dist/` at the end even if packaging fails.
 
 ## Documentation & Submission Guides
 - [Google Cloud OAuth & Hosted Picker Setup Guide ($0)](./docs/GCP_OAUTH_SETUP_GUIDE.md)
 - [Chrome Web Store & Microsoft Edge Add-ons Submission Pack](./docs/CWS_AND_EDGE_SUBMISSION_PACK.md)
-- [Live Privacy Policy & Hosted Picker (`hosted-pages/`)](https://canadaofbin-netizen.github.io/coursesync-ucl-moodle/)
+- [Live Privacy Policy & Hosted Picker (`hosted-pages/`)](https://coursesync.me/)

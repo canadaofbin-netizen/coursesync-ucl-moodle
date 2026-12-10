@@ -2,6 +2,8 @@ import crypto from 'node:crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   computeNextDailyAlarmTimestamp,
+  generateScheduleJitterMinutes,
+  isValidDailyTime,
   getNextOfflineRetryDelayMinutes,
   isMissedTodaysSchedule,
   isWakeFromSleepAlarm,
@@ -43,6 +45,39 @@ describe('scheduler, streamPipeline & legacy RID import', () => {
     expect(getNextOfflineRetryDelayMinutes(1)).toBe(10);
     expect(getNextOfflineRetryDelayMinutes(2)).toBe(30);
     expect(getNextOfflineRetryDelayMinutes(3)).toBeNull();
+  });
+
+  it('treats 08:00..08:00+jitter as not-yet-missed so catch-up does not double-sync with the jittered alarm', () => {
+    const at0805 = new Date(2026, 11, 9, 8, 5, 0, 0);
+    const yesterday = new Date(2026, 11, 8, 8, 9, 0, 0).getTime();
+    // Alarm fires at 08:07 with 7 min jitter: at 08:05 nothing has been missed yet
+    expect(isMissedTodaysSchedule('08:00', yesterday, at0805, 7)).toBe(false);
+    expect(isMissedTodaysSchedule('08:00', yesterday, at0805, 0)).toBe(true);
+    const at0810 = new Date(2026, 11, 9, 8, 10, 0, 0);
+    expect(isMissedTodaysSchedule('08:00', yesterday, at0810, 7)).toBe(true);
+    // A success at 08:03 (before the 08:07 jittered slot) doesn't count for today's slot
+    expect(isMissedTodaysSchedule('08:00', new Date(2026, 11, 9, 8, 3).getTime(), at0810, 7)).toBe(true);
+    expect(isMissedTodaysSchedule('08:00', new Date(2026, 11, 9, 8, 8).getTime(), at0810, 7)).toBe(false);
+    // Jitter is clamped like computeNextDailyAlarmTimestamp (max 15 minutes)
+    const at0816 = new Date(2026, 11, 9, 8, 16, 0, 0);
+    expect(isMissedTodaysSchedule('08:00', yesterday, at0816, 999)).toBe(true);
+    expect(new Date(computeNextDailyAlarmTimestamp('08:00', new Date(2026, 11, 9, 7, 0), 999)).getMinutes()).toBe(15);
+  });
+
+  it('generates 0-10 minute install jitter and validates HH:MM daily times', () => {
+    expect(generateScheduleJitterMinutes(() => 0)).toBe(0);
+    expect(generateScheduleJitterMinutes(() => 0.999999)).toBe(10);
+    for (let i = 0; i < 50; i++) {
+      const j = generateScheduleJitterMinutes();
+      expect(j).toBeGreaterThanOrEqual(0);
+      expect(j).toBeLessThanOrEqual(10);
+    }
+    expect(isValidDailyTime('08:00')).toBe(true);
+    expect(isValidDailyTime('23:59')).toBe(true);
+    expect(isValidDailyTime('')).toBe(false);
+    expect(isValidDailyTime('24:00')).toBe(false);
+    expect(isValidDailyTime('8:00')).toBe(false);
+    expect(isValidDailyTime('08:6')).toBe(false);
   });
 
   it('matches Node SHA-256 incrementally over splitStreamHeader chunks without buffering full stream', async () => {

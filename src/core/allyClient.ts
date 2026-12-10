@@ -4,6 +4,7 @@ import {
   ALLY_MAX_POLL_MS,
   DEFAULT_ALLY_BASE_URL,
   DEFAULT_ALLY_CLIENT_ID,
+  FETCH_TIMEOUT_MS,
   MOODLE_ORIGIN,
   resolveFetch,
 } from '../shared/constants';
@@ -11,8 +12,10 @@ import type { AllyPdfStatus } from '../shared/types';
 import { computeBackoffMs, parseRetryAfterMs, sleep } from './rateLimiter';
 import {
   SyncAuthError,
+  SyncNetworkError,
   createTimeoutController,
   inspectMoodleHtmlResponse,
+  preflightMoodleSession,
 } from './sessionDetector';
 
 export interface AllyCourseContext {
@@ -66,6 +69,93 @@ function extractBalancedJsonObject(source: string, openBraceIdx: number): string
   return null;
 }
 
+const ALLY_BASE_URL_RE = /^https:\/\/[a-z0-9.-]+\.ally\.ac\/?$/i;
+const CLIENT_ID_KEYS = new Set(['clientid', 'client_id']);
+
+function unescapeJsonSlashes(value: string): string {
+  return value.replace(/\\\//g, '/');
+}
+
+/**
+ * Parses the `amd.init(...)` argument list of filter_ally/main.
+ * clientId precedence: a named `clientId` / `client_id` key anywhere in the args, then the
+ * argument immediately after the Ally base URL (positional `init(jwt, baseUrl, clientId)` form).
+ * Free-floating digits elsewhere (course ids, JWT fragments) are never used.
+ */
+function extractAllyInitArgs(argStr: string): {
+  jwt: string | null;
+  baseUrl: string | null;
+  clientId: string | null;
+} {
+  const out: { jwt: string | null; baseUrl: string | null; clientId: string | null } = {
+    jwt: null,
+    baseUrl: null,
+    clientId: null,
+  };
+
+  let args: unknown[] | null = null;
+  try {
+    // JSON.parse also un-escapes `\/` inside strings
+    const parsed = JSON.parse(`[${argStr}]`) as unknown;
+    if (Array.isArray(parsed)) args = parsed;
+  } catch {
+    args = null;
+  }
+
+  if (args) {
+    let namedClientId: string | null = null;
+    const visit = (val: unknown, depth: number): void => {
+      if (depth > 4) return;
+      if (typeof val === 'string') {
+        if (!out.jwt && JWT_THREE_SEGMENT_RE.test(val)) out.jwt = val;
+        else if (!out.baseUrl && ALLY_BASE_URL_RE.test(val)) out.baseUrl = val.replace(/\/+$/, '');
+        return;
+      }
+      if (Array.isArray(val)) {
+        for (const v of val) visit(v, depth + 1);
+        return;
+      }
+      if (val && typeof val === 'object') {
+        for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+          if (!namedClientId && CLIENT_ID_KEYS.has(k.toLowerCase()) && /^\d+$/.test(String(v))) {
+            namedClientId = String(v);
+          } else {
+            visit(v, depth + 1);
+          }
+        }
+      }
+    };
+    for (const arg of args) visit(arg, 0);
+
+    let positionalClientId: string | null = null;
+    const baseIdx = args.findIndex((arg) => typeof arg === 'string' && ALLY_BASE_URL_RE.test(arg));
+    if (baseIdx !== -1 && baseIdx + 1 < args.length) {
+      const next = args[baseIdx + 1];
+      if ((typeof next === 'number' && Number.isInteger(next)) || (typeof next === 'string' && /^\d+$/.test(next))) {
+        positionalClientId = String(next);
+      }
+    }
+    out.clientId = namedClientId ?? positionalClientId;
+    return out;
+  }
+
+  // Not valid JSON (e.g. single-quoted JS literals): regex over the un-escaped argument text.
+  const text = unescapeJsonSlashes(argStr);
+  for (const m of text.matchAll(/["']([^"']+)["']/g)) {
+    const val = m[1];
+    if (!out.jwt && JWT_THREE_SEGMENT_RE.test(val)) out.jwt = val;
+    else if (!out.baseUrl && ALLY_BASE_URL_RE.test(val)) out.baseUrl = val.replace(/\/+$/, '');
+  }
+  const named = text.match(/["']?client_?id["']?\s*:\s*["']?(\d+)["']?/i);
+  if (named) {
+    out.clientId = named[1];
+  } else {
+    const positional = text.match(/["']https:\/\/[a-z0-9.-]+\.ally\.ac\/?["']\s*,\s*["']?(\d+)["']?\s*(?:,|$)/i);
+    if (positional) out.clientId = positional[1];
+  }
+  return out;
+}
+
 /**
  * Extracts Blackboard Ally JWT anchored specifically to `filter_ally/main`,
  * plus dynamic Ally baseUrl/clientId and multi-section `ally_module_maps`.
@@ -82,28 +172,19 @@ export function extractAllyContextFromHtml(html: string, courseId: number): Ally
     domContentHashes: {},
   };
 
-  let foundBaseUrlInMain = false;
-  let foundClientIdInMain = false;
-
-  // 1. Anchored JWT extraction near filter_ally/main
+  // 1. Anchored extraction from the filter_ally/main amd.init(...) argument list.
+  // Moodle's js_call_amd() JSON-encodes args, so URLs arrive as `https:\/\/prod-...ally.ac`.
   const allyBlockRe = /filter_ally\/main[\s\S]{0,1200}?amd\.init\(([\s\S]{0,800}?)\)/;
   const allyBlock = html.match(allyBlockRe);
+  let foundBaseUrlInMain = false;
   if (allyBlock) {
-    const argStr = allyBlock[1];
-    const quoted = Array.from(argStr.matchAll(/["']([^"']+)["']/g)).map((m) => m[1]);
-    for (const val of quoted) {
-      if (JWT_THREE_SEGMENT_RE.test(val) && !ctx.jwt) {
-        ctx.jwt = val;
-      } else if (/^https:\/\/[a-z0-9.-]+\.ally\.ac/i.test(val)) {
-        ctx.baseUrl = val.replace(/\/+$/, '');
-        foundBaseUrlInMain = true;
-      }
+    const fromArgs = extractAllyInitArgs(allyBlock[1]);
+    if (fromArgs.jwt) ctx.jwt = fromArgs.jwt;
+    if (fromArgs.baseUrl) {
+      ctx.baseUrl = fromArgs.baseUrl;
+      foundBaseUrlInMain = true;
     }
-    const clientIdMatch = argStr.match(/\b(\d{2,6})\b/);
-    if (clientIdMatch && argStr.includes('ally.ac')) {
-      ctx.clientId = clientIdMatch[1];
-      foundClientIdInMain = true;
-    }
+    if (fromArgs.clientId) ctx.clientId = fromArgs.clientId;
   }
 
   // Secondary anchored fallback: standalone amd.init("eyJ...") when filter_ally is present on page
@@ -117,17 +198,11 @@ export function extractAllyContextFromHtml(html: string, courseId: number): Ally
     }
   }
 
-  // Dynamic Ally base URL / clientId fallback ONLY if not already extracted from filter_ally/main
+  // Dynamic Ally base URL fallback ONLY if not already extracted from filter_ally/main
   if (!foundBaseUrlInMain) {
-    const allyProdUrl = html.match(/https:\/\/prod-[a-z0-9.-]+\.ally\.ac/i);
+    const allyProdUrl = html.match(/https:(?:\\?\/){2}prod-[a-z0-9.-]+\.ally\.ac/i);
     if (allyProdUrl) {
-      ctx.baseUrl = allyProdUrl[0].replace(/\/+$/, '');
-    }
-  }
-  if (!foundClientIdInMain && allyBlock) {
-    const allyClientCfg = allyBlock[0].match(/["']clientId["']\s*:\s*["']?(\d+)["']?/i);
-    if (allyClientCfg) {
-      ctx.clientId = allyClientCfg[1];
+      ctx.baseUrl = unescapeJsonSlashes(allyProdUrl[0]).replace(/\/+$/, '');
     }
   }
 
@@ -168,12 +243,21 @@ export function extractAllyContextFromHtml(html: string, courseId: number): Ally
   return ctx;
 }
 
-export function mergeAllyContexts(a: AllyCourseContext, b: AllyCourseContext): AllyCourseContext {
+/**
+ * Merges Ally context `b` into `a`. By default a missing JWT in `b` keeps `a.jwt` (sub-pages often
+ * lack the filter_ally block). Pass `{ isRefresh: true }` when `b` comes from a JWT refresh so the
+ * refreshed value always wins, even `null`; otherwise an expired JWT would survive a failed refresh.
+ */
+export function mergeAllyContexts(
+  a: AllyCourseContext,
+  b: AllyCourseContext,
+  options: { isRefresh?: boolean } = {}
+): AllyCourseContext {
   return {
     courseId: a.courseId,
     baseUrl: b.baseUrl !== DEFAULT_ALLY_BASE_URL ? b.baseUrl : a.baseUrl,
     clientId: b.clientId !== DEFAULT_ALLY_CLIENT_ID ? b.clientId : a.clientId,
-    jwt: b.jwt ?? a.jwt,
+    jwt: options.isRefresh ? b.jwt : (b.jwt ?? a.jwt),
     fileResources: { ...a.fileResources, ...b.fileResources },
     folderFiles: { ...a.folderFiles, ...b.folderFiles },
     assignmentFiles: { ...a.assignmentFiles, ...b.assignmentFiles },
@@ -285,7 +369,17 @@ export async function requestAllyTaggedPdfUrl(options: {
 
   let ctx = options.ctx;
   if (isJwtExpiringSoon(ctx.jwt)) {
+    const staleJwt = ctx.jwt;
     ctx = await refreshCourseContext();
+    // A refresh that yields nothing, or the same already-expired token, is a failed refresh.
+    const exp = decodeJwtExp(ctx.jwt);
+    if (ctx.jwt && ctx.jwt === staleJwt && exp !== null && exp * 1000 <= Date.now()) {
+      return {
+        ok: false,
+        status: 'pending_retry',
+        reason: 'Blackboard Ally JWT refresh failed (course page still returns the expired token)',
+      };
+    }
   }
   if (!ctx.jwt) {
     return {
@@ -298,25 +392,53 @@ export async function requestAllyTaggedPdfUrl(options: {
   const fmtUrl = `${ctx.baseUrl}/api/v1/${ctx.clientId}/formats/${ctx.courseId}/${encodeURIComponent(contentHash)}/Pdf?acceptTOU=true&asAttachment=true`;
 
   const startedAt = Date.now();
+  const deadline = startedAt + ALLY_MAX_POLL_MS;
   let refreshedOnce = false;
   let pollAttempt = 0;
 
-  while (Date.now() - startedAt < ALLY_MAX_POLL_MS) {
-    const resp = await fetchImpl(fmtUrl, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${ctx.jwt}`,
-        Accept: 'application/json',
-      },
-      signal,
-    });
+  while (Date.now() < deadline) {
+    const remainingMs = deadline - Date.now();
+    // Per-request timeout bounded by the overall polling deadline; held until the body is read.
+    const timeout = createTimeoutController(signal, Math.max(1, Math.min(FETCH_TIMEOUT_MS, remainingMs)));
+    let resp: Response;
+    let bodyText: string;
+    try {
+      resp = await fetchImpl(fmtUrl, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${ctx.jwt}`,
+          Accept: 'application/json',
+        },
+        signal: timeout.signal,
+      });
+      bodyText = await resp.text();
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      if (timeout.signal.aborted) {
+        // This poll hung; try again while the overall deadline allows
+        continue;
+      }
+      throw err instanceof SyncNetworkError
+        ? err
+        : new SyncNetworkError(`Ally API request failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      timeout.cleanup();
+    }
 
     if (resp.status === 401) {
       if (!refreshedOnce) {
         refreshedOnce = true;
+        const rejectedJwt: string | null = ctx.jwt;
         ctx = await refreshCourseContext();
         if (!ctx.jwt) {
           return { ok: false, status: 'pending_retry', reason: 'Ally JWT refresh failed after 401' };
+        }
+        if (ctx.jwt === rejectedJwt) {
+          return {
+            ok: false,
+            status: 'pending_retry',
+            reason: 'Ally JWT refresh failed after 401 (course page returned the same rejected token)',
+          };
         }
         continue;
       }
@@ -329,7 +451,7 @@ export async function requestAllyTaggedPdfUrl(options: {
 
     if (resp.status === 429) {
       const waitMs = parseRetryAfterMs(resp.headers.get('retry-after')) ?? computeBackoffMs(pollAttempt++);
-      await sleep(waitMs, signal);
+      await sleep(Math.min(waitMs, Math.max(0, deadline - Date.now())), signal);
       continue;
     }
 
@@ -341,22 +463,28 @@ export async function requestAllyTaggedPdfUrl(options: {
       };
     }
 
-    let data: { url?: string; status?: string } = {};
+    let data: { url?: string; status?: string } | null = null;
     try {
-      data = (await resp.json()) as { url?: string; status?: string };
+      data = bodyText.trim() ? (JSON.parse(bodyText) as { url?: string; status?: string }) : null;
     } catch {
-      return { ok: false, status: 'pending_retry', reason: 'Invalid JSON from Ally API' };
+      data = null;
     }
 
-    if (data.url) {
+    if (data?.url) {
       return { ok: true, pdfDownloadUrl: data.url };
     }
 
-    if (resp.status === 202 || data.status === 'Pending' || data.status === 'InProgress') {
+    // 202 Accepted means "conversion in progress"; its body may be empty or non-JSON, so check it
+    // before treating a parse failure as an error.
+    if (resp.status === 202 || data?.status === 'Pending' || data?.status === 'InProgress') {
       const delay = pollAttempt < 5 ? 2000 : 4000;
       pollAttempt++;
-      await sleep(delay, signal);
+      await sleep(Math.min(delay, Math.max(0, deadline - Date.now())), signal);
       continue;
+    }
+
+    if (data === null) {
+      return { ok: false, status: 'pending_retry', reason: 'Invalid JSON from Ally API' };
     }
 
     return {
@@ -389,12 +517,30 @@ export async function refreshAllyCourseContext(
       signal: timeout.signal,
     });
     if (resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400)) {
-      throw new SyncAuthError('needs_login', url, 'Moodle session expired while refreshing Ally JWT');
+      // A 3xx can also be a policy/MFA interstitial for a still-valid session; let the preflight decide.
+      await resp.body?.cancel().catch(() => {});
+      const preflight = await preflightMoodleSession(safeFetch, signal);
+      if (preflight.status === 'NEEDS_ACTION') {
+        throw new SyncAuthError('needs_action', preflight.url, preflight.detail ?? 'Moodle requires an action');
+      }
+      if (preflight.status === 'NEEDS_VERIFICATION') {
+        throw new SyncAuthError('needs_verification', preflight.url, preflight.detail ?? 'Verification required');
+      }
+      if (preflight.status === 'NEEDS_LOGIN') {
+        throw new SyncAuthError('needs_login', url, 'Moodle session expired while refreshing Ally JWT');
+      }
+      throw new SyncNetworkError(
+        preflight.detail ?? 'Unexpected redirect while refreshing Ally JWT',
+        preflight.httpStatus
+      );
     }
     const html = await resp.text();
     const check = inspectMoodleHtmlResponse(resp, html, { isContainerPage: true });
     if (check.status === 'NEEDS_LOGIN') {
       throw new SyncAuthError('needs_login', check.url, check.detail ?? 'Login required');
+    }
+    if (check.status === 'NEEDS_ACTION') {
+      throw new SyncAuthError('needs_action', check.url, check.detail ?? 'Moodle requires an action');
     }
     if (check.status === 'NEEDS_VERIFICATION') {
       throw new SyncAuthError('needs_verification', check.url, check.detail ?? 'Verification required');
