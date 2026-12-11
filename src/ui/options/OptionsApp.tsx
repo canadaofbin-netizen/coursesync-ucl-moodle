@@ -1,25 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import {
-  Activity,
-  BookOpen,
-  CalendarClock,
-  CheckCircle2,
-  Cloud,
-  Copy,
-  Download,
-  FolderKey,
-  FolderOpen,
-  HardDrive,
-  Loader2,
-  RefreshCw,
-  Search,
-  ShieldCheck,
-  Sliders,
-  Square,
-  Trash2,
-  Upload,
-  X,
-} from 'lucide-react';
+import { Loader2, X } from 'lucide-react';
 import {
   DEFAULT_CONFIG,
   INITIAL_PROGRESS,
@@ -578,45 +558,41 @@ export const OptionsApp: React.FC = () => {
 
   return (
     <div className="options-shell">
-      <header className="row-between options-header" style={{ marginBottom: 18 }}>
+      <header className="row-between options-header" style={{ marginBottom: 20 }}>
         <div className="row" style={{ gap: 10 }}>
           {brandIconUrl && (
             <img src={brandIconUrl} alt="" aria-hidden="true" className="brand-icon-lg" />
           )}
-          <div className="col" style={{ gap: 2 }}>
-            <h1 style={{ margin: 0, fontSize: 22 }}>CourseSync for UCL Moodle</h1>
-            <span className="muted">
-              Unofficial student-built sync utility (not affiliated with UCL or Moodle Pty Ltd) •
-              100% on-device, zero relay servers
-            </span>
+          <div className="col" style={{ gap: 1 }}>
+            <h1 style={{ margin: 0, fontSize: 19, fontWeight: 600 }}>CourseSync</h1>
+            <span className="muted">UCL Moodle file sync (unofficial)</span>
           </div>
         </div>
         {isRunning ? (
           <div className="row" style={{ gap: 8 }}>
             <span className="badge badge-running" role="status">
-              <Loader2 size={12} className="spin" aria-hidden="true" />{' '}
-              {progress?.status === 'scanning' ? 'Scanning...' : 'Syncing...'}
+              <Loader2 size={11} className="spin" aria-hidden="true" />{' '}
+              {progress?.status === 'scanning' ? 'Scanning' : 'Syncing'}
             </span>
             <button
               type="button"
               className="btn btn-danger btn-sm"
               onClick={() => void handleCancelSync()}
             >
-              <Square size={12} aria-hidden="true" /> Cancel
+              Cancel
             </button>
           </div>
         ) : (
           <button
             type="button"
             className="btn btn-primary"
-            onClick={() => void triggerSync({ mode: 'sync' }, 'Sync started in background.')}
+            onClick={() => void triggerSync({ mode: 'sync' }, 'Sync started.')}
           >
-            <RefreshCw size={14} aria-hidden="true" /> Sync Now
+            Sync Now
           </button>
         )}
       </header>
 
-      {/* Non-layout-shifting Floating Snackbar Toast */}
       {toast && (
         <div
           role="status"
@@ -645,16 +621,17 @@ export const OptionsApp: React.FC = () => {
         <div className="alert alert-warn" role="alert" style={{ marginBottom: 16 }}>
           <div className="row-between" style={{ flexWrap: 'wrap' }}>
             <div>
-              <strong>Moodle needs you to complete an action (policy/MFA) in the browser</strong>
+              <strong>UCL Moodle action needed</strong>
               <div>
-                Open UCL Moodle in a normal tab, accept the site policy or finish multi-factor
-                sign-in, then click Sync Now.
+                Open Moodle in a tab, complete the prompt (policy or MFA), then run Sync Now.
               </div>
             </div>
             <button
               type="button"
               className="btn btn-warn btn-sm"
-              onClick={() => void sendUiMessage({ type: 'UI_OPEN_RECOVERY_TAB', action: 'moodle-login' })}
+              onClick={() =>
+                void sendUiMessage({ type: 'UI_OPEN_RECOVERY_TAB', action: 'moodle-login' })
+              }
             >
               Open UCL Moodle
             </button>
@@ -662,30 +639,28 @@ export const OptionsApp: React.FC = () => {
         </div>
       )}
 
-      {/* Dedicated Full-Tab Mode C Recovery Banner */}
       {(isRegrantMode || (config.destinationMode === 'local_fsaa' && fsaaPerm === 'prompt')) && (
         <div className="alert alert-warn" role="alert" style={{ marginBottom: 16 }}>
           <div className="row-between" style={{ flexWrap: 'wrap' }}>
             <div>
-              <strong>Action Required: Re-authorize Local Folder Permission</strong>
+              <strong>Local folder permission needed</strong>
               <div>
-                Chrome reset write access to <code>{config.fsaaFolderName ?? 'your folder'}</code>{' '}
-                after restart. Click below to grant write permission and resume syncing immediately.
+                Re-confirm write access to <code>{config.fsaaFolderName ?? 'your folder'}</code> to
+                continue syncing.
               </div>
             </div>
             <button
               type="button"
-              className="btn btn-warn"
+              className="btn btn-warn btn-sm"
               onClick={() => void handleRegrantAndResume()}
             >
-              <FolderKey size={15} aria-hidden="true" /> Grant Permission &amp; Resume Sync
+              Grant permission &amp; sync
             </button>
           </div>
         </div>
       )}
 
-      {/* Navigation Tabs (WAI-ARIA Tablist + Arrow Key Navigation) */}
-      <div className="tabs" role="tablist" aria-label="CourseSync settings sections">
+      <div className="tabs" role="tablist" aria-label="Settings sections">
         <button
           ref={(el) => {
             tabRefs.current.destination = el;
@@ -700,7 +675,7 @@ export const OptionsApp: React.FC = () => {
           onClick={() => setActiveTab('destination')}
           onKeyDown={(e) => handleTabKeyDown(e, 'destination')}
         >
-          <HardDrive size={15} aria-hidden="true" /> Destination
+          Storage
         </button>
         <button
           ref={(el) => {
@@ -716,7 +691,7 @@ export const OptionsApp: React.FC = () => {
           onClick={() => setActiveTab('schedule')}
           onKeyDown={(e) => handleTabKeyDown(e, 'schedule')}
         >
-          <CalendarClock size={15} aria-hidden="true" /> Schedule
+          Schedule
         </button>
         <button
           ref={(el) => {
@@ -732,7 +707,7 @@ export const OptionsApp: React.FC = () => {
           onClick={() => setActiveTab('courses')}
           onKeyDown={(e) => handleTabKeyDown(e, 'courses')}
         >
-          <BookOpen size={15} aria-hidden="true" /> Courses ({config.discoveredCourses.length})
+          Courses ({config.discoveredCourses.length})
         </button>
         <button
           ref={(el) => {
@@ -748,7 +723,7 @@ export const OptionsApp: React.FC = () => {
           onClick={() => setActiveTab('organization')}
           onKeyDown={(e) => handleTabKeyDown(e, 'organization')}
         >
-          <Sliders size={15} aria-hidden="true" /> Organization &amp; Ally
+          Files
         </button>
         <button
           ref={(el) => {
@@ -767,20 +742,20 @@ export const OptionsApp: React.FC = () => {
           }}
           onKeyDown={(e) => handleTabKeyDown(e, 'logs')}
         >
-          <Activity size={15} aria-hidden="true" /> Activity Log &amp; Tools
+          Log
         </button>
       </div>
 
-      {/* TAB 1: DESTINATION */}
+      {/* TAB 1: STORAGE */}
       {activeTab === 'destination' && (
         <div
           id="panel-destination"
           role="tabpanel"
           aria-labelledby="tab-destination"
           className="col"
-          style={{ gap: 14 }}
+          style={{ gap: 10 }}
         >
-          <div role="radiogroup" aria-label="Sync destination mode" className="col" style={{ gap: 14 }}>
+          <div role="radiogroup" aria-label="Storage destination" className="col" style={{ gap: 10 }}>
             <div
               role="radio"
               aria-checked={config.destinationMode === 'downloads'}
@@ -789,51 +764,34 @@ export const OptionsApp: React.FC = () => {
               onClick={() => void updateConfig({ destinationMode: 'downloads' })}
               onKeyDown={radioKeyHandler(() => void updateConfig({ destinationMode: 'downloads' }))}
             >
-              <div className="row-between" style={{ flexWrap: 'wrap' }}>
+              <div className="row-between">
                 <div className="row">
-                  <Download size={18} color="var(--primary)" aria-hidden="true" />
-                  <strong>Mode B — Chrome Downloads Subfolder (100% Unattended Local)</strong>
+                  <span className="radio-dot" aria-hidden="true" />
+                  <strong>Downloads subfolder</strong>
                 </div>
-                <span className="badge badge-success">Recommended • Zero Prompts</span>
+                <span className="muted">Default</span>
               </div>
-              <p className="muted" style={{ margin: '6px 0 10px' }}>
-                Saves organized course materials directly inside your Chrome default{' '}
-                <code>Downloads/</code> directory without permission prompts on browser restart.
+              <p className="muted" style={{ margin: '6px 0 10px 22px' }}>
+                Saves course files inside your browser&rsquo;s <code>Downloads/</code> folder. Keep
+                &ldquo;Ask where to save each file&rdquo; turned off in browser settings so files
+                save without prompts.
               </p>
               <div
                 className="row"
                 onClick={(e) => e.stopPropagation()}
                 onKeyDown={(e) => e.stopPropagation()}
-                style={{ maxWidth: 420, marginBottom: 10 }}
+                style={{ maxWidth: 360, marginLeft: 22 }}
               >
-                <span className="mono">Downloads/</span>
+                <span className="mono muted">Downloads/</span>
                 <input
                   className="input"
-                  aria-label="Chrome Downloads subfolder name"
+                  aria-label="Downloads subfolder name"
                   value={draftValue('downloadsSubfolder')}
                   onChange={(e) => setDraft('downloadsSubfolder', e.target.value)}
                   onBlur={() =>
                     void commitDraft('downloadsSubfolder', (v) => v.trim() || 'UCL_Moodle_Sync')
                   }
                 />
-              </div>
-              <div
-                className="alert alert-info"
-                onClick={(e) => e.stopPropagation()}
-                onKeyDown={(e) => e.stopPropagation()}
-              >
-                <strong>Mode B Checklist for Unattended Sync:</strong>
-                <ul style={{ margin: '2px 0 0 18px', padding: 0 }}>
-                  <li>
-                    Ensure Chrome setting{' '}
-                    <em>&ldquo;Ask where to save each file before downloading&rdquo;</em> is{' '}
-                    <strong>OFF</strong> (otherwise Chrome prompts per file).
-                  </li>
-                  <li>
-                    Disable third-party download-manager extensions that override download
-                    subfolders.
-                  </li>
-                </ul>
               </div>
             </div>
 
@@ -845,51 +803,37 @@ export const OptionsApp: React.FC = () => {
               onClick={() => void updateConfig({ destinationMode: 'local_fsaa' })}
               onKeyDown={radioKeyHandler(() => void updateConfig({ destinationMode: 'local_fsaa' }))}
             >
-              <div className="row-between" style={{ flexWrap: 'wrap' }}>
+              <div className="row-between">
                 <div className="row">
-                  <FolderOpen size={18} color="var(--primary)" aria-hidden="true" />
-                  <strong>
-                    Mode C — Arbitrary Local Folder (Desktop, Documents, External Drive)
-                  </strong>
+                  <span className="radio-dot" aria-hidden="true" />
+                  <strong>Custom local folder</strong>
                 </div>
-                <span
-                  className={`badge ${
-                    fsaaPerm === 'granted'
-                      ? 'badge-success'
-                      : fsaaPerm === 'prompt'
-                        ? 'badge-warn'
-                        : fsaaPerm === 'denied'
-                          ? 'badge-danger'
-                          : 'badge-idle'
-                  }`}
-                >
-                  {fsaaPerm === 'granted'
-                    ? 'Write Access Granted'
-                    : fsaaPerm === 'prompt'
-                      ? 'Needs 1-Click Re-grant'
-                      : fsaaPerm === 'denied'
-                        ? 'Access Denied — Pick Again'
-                        : 'Not Selected'}
-                </span>
+                {fsaaPerm === 'granted' ? (
+                  <span className="badge badge-success">Connected</span>
+                ) : fsaaPerm === 'prompt' ? (
+                  <span className="badge badge-warn">Permission needed</span>
+                ) : fsaaPerm === 'denied' ? (
+                  <span className="badge badge-danger">Access denied</span>
+                ) : null}
               </div>
-              <p className="muted" style={{ margin: '6px 0 10px' }}>
-                Pick any folder on your computer using Chrome&rsquo;s native File System Access API.
-                Streams 150 MB+ decks directly to disk with true filesystem existence checks.
+              <p className="muted" style={{ margin: '6px 0 10px 22px' }}>
+                Save directly to any folder on your computer (Desktop, Documents, or external
+                drive). Your browser may ask to re-confirm access after a restart.
               </p>
               <div
                 className="row"
+                style={{ marginLeft: 22 }}
                 onClick={(e) => e.stopPropagation()}
                 onKeyDown={(e) => e.stopPropagation()}
               >
                 <button
                   type="button"
-                  className="btn btn-primary btn-sm"
+                  className="btn btn-sm"
                   onClick={() => void handlePickLocalFolder()}
                 >
-                  <FolderOpen size={14} aria-hidden="true" />{' '}
                   {config.fsaaFolderName
-                    ? `Change Folder (${config.fsaaFolderName})`
-                    : 'Choose Local Folder'}
+                    ? `Change folder (${config.fsaaFolderName})`
+                    : 'Choose folder...'}
                 </button>
                 {(fsaaPerm === 'prompt' || fsaaPerm === 'denied') && (
                   <button
@@ -897,7 +841,7 @@ export const OptionsApp: React.FC = () => {
                     className="btn btn-warn btn-sm"
                     onClick={() => void handleRegrantAndResume()}
                   >
-                    <FolderKey size={14} aria-hidden="true" /> Re-authorize Now
+                    Re-authorize
                   </button>
                 )}
               </div>
@@ -916,40 +860,23 @@ export const OptionsApp: React.FC = () => {
               >
                 <div className="row-between" style={{ flexWrap: 'wrap' }}>
                   <div className="row">
-                    <Cloud size={18} color="var(--primary)" aria-hidden="true" />
-                    <strong>Mode A — Google Drive Folder (drive.file + Google Picker)</strong>
+                    <span className="radio-dot" aria-hidden="true" />
+                    <strong>Google Drive</strong>
                   </div>
-                  <span
-                    className={`badge ${
-                      config.googleConnected || config.googleConnectedEmail
-                        ? 'badge-success'
-                        : 'badge-idle'
-                    }`}
-                  >
-                    {config.googleConnectedEmail
-                      ? `Connected: ${config.googleConnectedEmail}`
-                      : config.googleConnected
-                        ? 'Connected'
-                        : 'Not Connected'}
-                  </span>
+                  {(config.googleConnected || config.googleConnectedEmail) && (
+                    <span className="muted">
+                      {config.googleConnectedEmail || 'Connected'}
+                    </span>
+                  )}
                 </div>
-                <p className="muted" style={{ margin: '6px 0 10px' }}>
-                  Unattended daily uploads directly to your own Google Drive (My Drive or Shared
-                  Drives). Uses strictly the least-privilege <code>drive.file</code> scope —
-                  CourseSync can only access folders &amp; files it creates or that you select,
-                  never your other Drive files.{' '}
-                  <a
-                    href={PRIVACY_POLICY_URL}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    Privacy Policy &amp; Google Limited Use
-                  </a>
+                <p className="muted" style={{ margin: '6px 0 10px 22px' }}>
+                  Upload new files to a folder in your Google Drive. Uses the{' '}
+                  <code>drive.file</code> scope (only accesses folders and files created or chosen
+                  for CourseSync).
                 </p>
                 <div
                   className="col"
-                  style={{ gap: 8 }}
+                  style={{ gap: 8, marginLeft: 22 }}
                   onClick={(e) => e.stopPropagation()}
                   onKeyDown={(e) => e.stopPropagation()}
                 >
@@ -957,30 +884,29 @@ export const OptionsApp: React.FC = () => {
                     {!(config.googleConnected || config.googleConnectedEmail) ? (
                       <button
                         type="button"
-                        className="btn btn-primary btn-sm"
+                        className="btn btn-sm"
                         onClick={() =>
                           void handleGoogleAction(
                             'UI_GOOGLE_CONNECT',
-                            'Connected Google Drive account.'
+                            'Google Drive connected.'
                           )
                         }
                       >
-                        <Cloud size={14} aria-hidden="true" /> Connect Google Drive
+                        Connect Google Drive
                       </button>
                     ) : (
                       <>
                         <button
                           type="button"
-                          className="btn btn-primary btn-sm"
+                          className="btn btn-sm"
                           onClick={() =>
                             void handleGoogleAction(
                               'UI_GOOGLE_CREATE_DEFAULT_FOLDER',
-                              'Default folder My Drive/UCL_Moodle_Sync ready.'
+                              'Folder UCL_Moodle_Sync ready.'
                             )
                           }
                         >
-                          <FolderOpen size={14} aria-hidden="true" /> Use Default Folder
-                          (UCL_Moodle_Sync)
+                          Use &ldquo;UCL_Moodle_Sync&rdquo;
                         </button>
                         <button
                           type="button"
@@ -988,12 +914,11 @@ export const OptionsApp: React.FC = () => {
                           onClick={() =>
                             void handleGoogleAction(
                               'UI_GOOGLE_OPEN_PICKER',
-                              'Opened Google Picker window.'
+                              'Opened folder picker.'
                             )
                           }
                         >
-                          <FolderKey size={14} aria-hidden="true" /> Pick Existing Folder (Google
-                          Picker)
+                          Choose folder...
                         </button>
                         <button
                           type="button"
@@ -1001,51 +926,51 @@ export const OptionsApp: React.FC = () => {
                           onClick={() =>
                             void handleGoogleAction(
                               'UI_GOOGLE_DISCONNECT',
-                              'Disconnected & revoked Google Drive access.'
+                              'Google Drive disconnected.'
                             )
                           }
                         >
-                          Disconnect &amp; Revoke
+                          Disconnect
                         </button>
                       </>
                     )}
                   </div>
 
                   {config.googleDriveFolderName && (
-                    <div className="alert alert-success">
-                      Selected Drive Folder: <strong>{config.googleDriveFolderName}</strong>{' '}
-                      <span className="mono">({config.googleDriveFolderId})</span>
+                    <div className="muted">
+                      Selected folder: <strong style={{ color: 'var(--text)' }}>{config.googleDriveFolderName}</strong>
                     </div>
                   )}
 
-                  <details style={{ marginTop: 4 }}>
+                  <details style={{ marginTop: 2 }}>
                     <summary className="muted" style={{ cursor: 'pointer', fontSize: 12 }}>
-                      Developer / Self-Hosting Overrides (Not needed for normal use)
+                      Advanced (custom OAuth / Picker settings)
                     </summary>
-                    <div className="col" style={{ gap: 8, marginTop: 8, maxWidth: 520 }}>
+                    <div className="col" style={{ gap: 8, marginTop: 8, maxWidth: 460 }}>
                       <label className="muted">
-                        Hosted Picker URL (e.g.
-                        https://&lt;user&gt;.github.io/coursesync-ucl/picker.html)
+                        Hosted Picker URL
                         <input
                           className="input"
-                          placeholder="https://your-domain.example/picker.html"
+                          placeholder="https://coursesync.me/picker.html"
                           value={draftValue('googlePickerBaseUrl')}
                           onChange={(e) => setDraft('googlePickerBaseUrl', e.target.value)}
                           onBlur={() => void commitDraft('googlePickerBaseUrl', (v) => v.trim())}
                         />
                       </label>
                       <label className="muted">
-                        GCP Project Number (<code>appId</code> for Google Picker)
+                        GCP Project Number (<code>appId</code>)
                         <input
                           className="input"
-                          placeholder="e.g. 123456789012"
+                          placeholder="123456789012"
                           value={draftValue('googleGcpProjectNumber')}
                           onChange={(e) => setDraft('googleGcpProjectNumber', e.target.value)}
-                          onBlur={() => void commitDraft('googleGcpProjectNumber', (v) => v.trim())}
+                          onBlur={() =>
+                            void commitDraft('googleGcpProjectNumber', (v) => v.trim())
+                          }
                         />
                       </label>
                       <label className="muted">
-                        Google Picker API Key (restricted strictly to Google Picker API)
+                        Google Picker API Key
                         <input
                           type="password"
                           className="input"
@@ -1056,8 +981,7 @@ export const OptionsApp: React.FC = () => {
                         />
                       </label>
                       <label className="muted">
-                        Web OAuth Client ID (for Edge / Brave / Naver Whale{' '}
-                        <code>launchWebAuthFlow</code>)
+                        Web OAuth Client ID (Edge / Brave / Whale)
                         <input
                           className="input"
                           placeholder="xxxx.apps.googleusercontent.com"
@@ -1090,12 +1014,12 @@ export const OptionsApp: React.FC = () => {
               checked={config.scheduleEnabled}
               onChange={(e) => void updateConfig({ scheduleEnabled: e.target.checked })}
             />
-            <strong>Enable automatic daily Moodle sync</strong>
+            <strong>Sync automatically every day</strong>
           </label>
 
-          <div className="col" style={{ maxWidth: 340 }}>
-            <label htmlFor="daily-sync-time" style={{ fontWeight: 600 }}>
-              Daily Sync Time (Local Wall-Clock, DST-Safe)
+          <div className="col" style={{ maxWidth: 300 }}>
+            <label htmlFor="daily-sync-time" style={{ fontWeight: 500 }}>
+              Time
             </label>
             <div className="row">
               <input
@@ -1106,12 +1030,11 @@ export const OptionsApp: React.FC = () => {
                 onChange={(e) => {
                   const v = e.target.value;
                   setDraft('dailyTime', v);
-                  // Clearing the field (or a partial value) emits '' / invalid: never save that
                   if (isValidDailyTime(v)) void commitDailyTime(v);
                 }}
                 onBlur={() => {
                   if (!isValidDailyTime(drafts.dailyTime ?? config.dailyTime)) {
-                    clearDraft('dailyTime'); // Revert to the saved time
+                    clearDraft('dailyTime');
                   }
                 }}
               />
@@ -1138,10 +1061,7 @@ export const OptionsApp: React.FC = () => {
               checked={config.catchUpOnWakeOrStartup}
               onChange={(e) => void updateConfig({ catchUpOnWakeOrStartup: e.target.checked })}
             />
-            <span>
-              <strong>Catch up after sleep/restart:</strong> If your laptop was asleep at{' '}
-              <code>{config.dailyTime}</code>, wait briefly for Wi-Fi and sync automatically.
-            </span>
+            <span>Run missed sync if computer was asleep at {config.dailyTime}</span>
           </label>
 
           <label className="row" style={{ cursor: 'pointer' }}>
@@ -1150,14 +1070,12 @@ export const OptionsApp: React.FC = () => {
               checked={config.notificationsEnabled}
               onChange={(e) => void updateConfig({ notificationsEnabled: e.target.checked })}
             />
-            <span>
-              Show desktop notifications for new materials, login expiry, or folder prompts
-            </span>
+            <span>Show desktop notifications</span>
           </label>
 
-          <div className="col" style={{ maxWidth: 440 }}>
-            <label htmlFor="revision-window" style={{ fontWeight: 600 }}>
-              Lecturer In-Place Revision Check Window
+          <div className="col" style={{ maxWidth: 420 }}>
+            <label htmlFor="revision-window" style={{ fontWeight: 500 }}>
+              Already downloaded files
             </label>
             <select
               id="revision-window"
@@ -1170,12 +1088,10 @@ export const OptionsApp: React.FC = () => {
               }
             >
               <option value="manual_only">
-                Append-Only (Default — never overwrite already-synced files)
+                Keep existing files as-is (only download new files)
               </option>
-              <option value="30d">
-                Rolling 30 days (re-check &amp; overwrite if lecturer edits slides)
-              </option>
-              <option value="all_active">All active-course files every sync</option>
+              <option value="30d">Check last 30 days for lecturer updates</option>
+              <option value="all_active">Check all files on every sync</option>
             </select>
           </div>
         </div>
@@ -1188,80 +1104,71 @@ export const OptionsApp: React.FC = () => {
           role="tabpanel"
           aria-labelledby="tab-courses"
           className="col"
-          style={{ gap: 14 }}
+          style={{ gap: 12 }}
         >
-          <div className="row-between" style={{ flexWrap: 'wrap' }}>
-            <span className="muted">
-              Active in-progress courses are enabled automatically; archived past years stay
-              unchecked to prevent surprise multi-GB downloads.
-            </span>
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              disabled={discoveringCourses}
-              onClick={() => void handleRefreshCourses()}
-            >
-              {discoveringCourses ? (
-                <Loader2 size={13} className="spin" aria-hidden="true" />
-              ) : (
-                <RefreshCw size={13} aria-hidden="true" />
-              )}{' '}
-              {discoveringCourses ? 'Scanning Moodle...' : 'Refresh Courses from Moodle'}
-            </button>
+          <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+            <input
+              type="search"
+              className="input"
+              style={{ maxWidth: 280 }}
+              aria-label="Filter courses by code or title"
+              placeholder="Search courses..."
+              value={courseQuery}
+              onChange={(e) => setCourseQuery(e.target.value)}
+            />
+            <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+              {config.discoveredCourses.length > 0 && (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void bulkSetCourses('active_only')}
+                  >
+                    Select current
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void bulkSetCourses('none')}
+                  >
+                    Clear all
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={discoveringCourses}
+                onClick={() => void handleRefreshCourses()}
+              >
+                {discoveringCourses && (
+                  <Loader2 size={12} className="spin" aria-hidden="true" />
+                )}
+                {discoveringCourses ? 'Refreshing...' : 'Refresh from Moodle'}
+              </button>
+            </div>
           </div>
 
-          {config.discoveredCourses.length > 0 && (
-            <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
-              <div className="row" style={{ flex: 1, maxWidth: 320, position: 'relative' }}>
-                <Search size={14} color="var(--muted)" aria-hidden="true" />
-                <input
-                  type="search"
-                  className="input"
-                  aria-label="Filter courses by code or title"
-                  placeholder="Filter by code or title (e.g. BASC0047)..."
-                  value={courseQuery}
-                  onChange={(e) => setCourseQuery(e.target.value)}
-                />
-              </div>
-              <div className="row" style={{ gap: 6 }}>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => void bulkSetCourses('active_only')}
-                >
-                  Active Only
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => void bulkSetCourses('none')}
-                >
-                  Deselect All
-                </button>
-              </div>
-            </div>
-          )}
-
           {config.discoveredCourses.length === 0 ? (
-            <div className="card">
-              No courses discovered yet. Make sure you are signed into{' '}
-              <code>moodle.ucl.ac.uk</code> and click <strong>Refresh Courses from Moodle</strong>.
+            <div className="card muted">
+              No courses loaded yet. Sign into <code>moodle.ucl.ac.uk</code> and click{' '}
+              <strong style={{ color: 'var(--text)' }}>Refresh from Moodle</strong>.
             </div>
           ) : visibleCourses.length === 0 ? (
             <div className="card muted">No courses match &ldquo;{courseQuery}&rdquo;.</div>
           ) : (
             Object.entries(groupedCourses).map(([groupLabel, list]) => (
               <div key={groupLabel} className="card col" style={{ gap: 8 }}>
-                <strong>{groupLabel}</strong>
+                <strong style={{ fontSize: 13 }}>{groupLabel}</strong>
                 <div className="table-wrap">
                   <table className="table">
                     <thead>
                       <tr>
-                        <th style={{ width: 34 }}>Sync</th>
-                        <th>Code</th>
-                        <th>Course Title</th>
-                        <th>Category</th>
-                        <th>Status</th>
+                        <th style={{ width: 36 }}>Sync</th>
+                        <th style={{ width: 100 }}>Code</th>
+                        <th>Title</th>
+                        <th style={{ width: 110 }}>Group</th>
+                        <th style={{ width: 85 }}>Term</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -1285,23 +1192,17 @@ export const OptionsApp: React.FC = () => {
                               <select
                                 className="select"
                                 aria-label={`Category for ${c.primaryCode}`}
-                                style={{ padding: '3px 6px', width: 110 }}
+                                style={{ padding: '3px 6px', width: 100, fontSize: 12 }}
                                 value={cat}
                                 onChange={(e) =>
                                   void overrideCategory(c, e.target.value as CourseCategoryType)
                                 }
                               >
-                                <option value="credit">Credit</option>
+                                <option value="credit">Module</option>
                                 <option value="support">Support</option>
                               </select>
                             </td>
-                            <td>
-                              <span
-                                className={`badge ${c.isInProgress ? 'badge-success' : 'badge-idle'}`}
-                              >
-                                {c.isInProgress ? 'In Progress' : 'Archived'}
-                              </span>
-                            </td>
+                            <td className="muted">{c.isInProgress ? 'Current' : 'Past'}</td>
                           </tr>
                         );
                       })}
@@ -1314,19 +1215,24 @@ export const OptionsApp: React.FC = () => {
         </div>
       )}
 
-      {/* TAB 4: ORGANIZATION & ALLY */}
+      {/* TAB 4: FILES */}
       {activeTab === 'organization' && (
         <div
           id="panel-organization"
           role="tabpanel"
           aria-labelledby="tab-organization"
           className="col"
-          style={{ gap: 14 }}
+          style={{ gap: 12 }}
         >
           <div className="card col" style={{ gap: 10 }}>
-            <strong>Folder &amp; Filename Naming Preset</strong>
+            <strong>Folder structure</strong>
 
-            <div role="radiogroup" aria-label="Folder and filename naming preset" className="col" style={{ gap: 10 }}>
+            <div
+              role="radiogroup"
+              aria-label="Folder structure preset"
+              className="col"
+              style={{ gap: 8 }}
+            >
               <div
                 role="radio"
                 aria-checked={config.namingPreset === 'clean_mirror'}
@@ -1338,11 +1244,14 @@ export const OptionsApp: React.FC = () => {
                 )}
               >
                 <div className="row-between">
-                  <strong>Clean Moodle Mirror (Default for UCL Students)</strong>
-                  <span className="badge badge-success">Default</span>
+                  <div className="row">
+                    <span className="radio-dot" aria-hidden="true" />
+                    <strong>Original Moodle names</strong>
+                  </div>
+                  <span className="muted">Default</span>
                 </div>
-                <div className="muted" style={{ marginTop: 4 }}>
-                  Preserves original lecturer filenames inside ordered section folders:{' '}
+                <div className="muted" style={{ marginTop: 4, marginLeft: 22 }}>
+                  Keeps original filenames inside section folders:{' '}
                   <code>BASC0047 - Machine Reasoning/01_Week 1/Lecture 1.pptx</code>
                 </div>
               </div>
@@ -1359,19 +1268,14 @@ export const OptionsApp: React.FC = () => {
                   void updateConfig({ namingPreset: 'ucl_strict', generateIndexMd: true })
                 )}
               >
-                <div className="row-between">
-                  <strong>
-                    UCL Strict Academic Mode (<code>ucl_format_rules.md</code> +{' '}
-                    <code>INDEX.md</code>)
-                  </strong>
-                  <span className="badge badge-idle">Opt-in Power Mode</span>
+                <div className="row">
+                  <span className="radio-dot" aria-hidden="true" />
+                  <strong>Structured academic folders</strong>
                 </div>
-                <div className="muted" style={{ marginTop: 4 }}>
-                  Deterministic{' '}
-                  <code>01_BASC0047_.../02_Lectures/Week_01_.../BASC0047_Week_01_...</code> naming,{' '}
-                  <code>Homework/</code> &amp; <code>Readings/</code> isolation,{' '}
-                  <code>90_Support_and_Handbooks/</code>, and Obsidian-compatible{' '}
-                  <code>INDEX.md</code> + SHA-256 Master Manifest.
+                <div className="muted" style={{ marginTop: 4, marginLeft: 22 }}>
+                  Numbered folders with separate <code>Homework/</code> and <code>Readings/</code>{' '}
+                  subfolders plus an <code>INDEX.md</code> file list:{' '}
+                  <code>01_BASC0047_.../02_Lectures/Week_01_.../BASC0047_Week_01_...</code>
                 </div>
               </div>
             </div>
@@ -1384,14 +1288,13 @@ export const OptionsApp: React.FC = () => {
                 onChange={(e) => void updateConfig({ generateIndexMd: e.target.checked })}
               />
               <span>
-                Generate course <code>INDEX.md</code> &amp; SHA-256 Master Manifest (skips rewrite
-                when unchanged)
+                Create an <code>INDEX.md</code> summary file in each course folder
               </span>
             </label>
           </div>
 
           <div className="card col" style={{ gap: 10 }}>
-            <strong>Blackboard Ally (A↓) Tagged PDF Dual-Format Conversion</strong>
+            <strong>File options</strong>
             <label className="row" style={{ cursor: 'pointer' }}>
               <input
                 type="checkbox"
@@ -1399,9 +1302,8 @@ export const OptionsApp: React.FC = () => {
                 onChange={(e) => void updateConfig({ allyEnabled: e.target.checked })}
               />
               <span>
-                Automatically generate searchable Tagged PDFs alongside <code>.pptx</code>,{' '}
-                <code>.ppt</code>, and <code>.docx</code> files (skips automatically if lecturer
-                uploaded a native PDF)
+                Also download PDF versions of slides/docs via Blackboard Ally (skipped if a PDF
+                already exists)
               </span>
             </label>
             <label className="row" style={{ cursor: 'pointer', paddingLeft: 22 }}>
@@ -1412,35 +1314,9 @@ export const OptionsApp: React.FC = () => {
                 onChange={(e) => void updateConfig({ allyAlwaysKeepCopy: e.target.checked })}
               />
               <span>
-                Always keep an extra <code>*_Ally.pdf</code> even when a native lecturer PDF exists
+                Keep Ally PDF (<code>*_Ally.pdf</code>) even when a lecturer PDF exists
               </span>
             </label>
-          </div>
-
-          <div className="card col" style={{ gap: 10 }}>
-            <div className="row">
-              <ShieldCheck size={16} color="var(--success)" aria-hidden="true" />
-              <strong>Anonymous Marking Candidate Copy &amp; Guardrails</strong>
-            </div>
-
-            <div className="col" style={{ maxWidth: 360 }}>
-              <label htmlFor="candidate-number" style={{ fontWeight: 600 }}>
-                UCL Candidate Number (Optional)
-              </label>
-              <input
-                id="candidate-number"
-                className="input"
-                placeholder="e.g. ABCD1 (leave blank to disable)"
-                value={draftValue('candidateNumber')}
-                onChange={(e) => setDraft('candidateNumber', e.target.value)}
-                onBlur={() => void commitDraft('candidateNumber', (v) => v.trim().toUpperCase())}
-              />
-              <span className="muted">
-                Creates a <strong>create-once, never-overwrite</strong> working copy (e.g.{' '}
-                <code>Homework/ABCD1.Rmd</code>) alongside blank homework templates. Your edits are
-                strictly protected.
-              </span>
-            </div>
 
             <label className="row" style={{ cursor: 'pointer' }}>
               <input
@@ -1450,7 +1326,7 @@ export const OptionsApp: React.FC = () => {
                   void updateConfig({ includeAssignmentFeedback: e.target.checked })
                 }
               />
-              <span>Download personal tutor feedback files from Moodle Assignments</span>
+              <span>Include assignment feedback files</span>
             </label>
 
             <label className="row" style={{ cursor: 'pointer' }}>
@@ -1460,101 +1336,58 @@ export const OptionsApp: React.FC = () => {
                 onChange={(e) => void updateConfig({ skipLargeMedia: e.target.checked })}
               />
               <span>
-                Skip large video/audio files over{' '}
-                <strong>{Math.round(config.maxMediaSizeBytes / (1024 * 1024))} MiB</strong>{' '}
-                (prevents downloading multi-GB media dumps)
+                Skip video/audio files over{' '}
+                {Math.round(config.maxMediaSizeBytes / (1024 * 1024))} MB
               </span>
             </label>
+
+            <hr className="divider" style={{ margin: '4px 0' }} />
+
+            <div className="col" style={{ maxWidth: 340 }}>
+              <label htmlFor="candidate-number" style={{ fontWeight: 500 }}>
+                Candidate number for homework templates (optional)
+              </label>
+              <input
+                id="candidate-number"
+                className="input"
+                placeholder="e.g. ABCD1"
+                value={draftValue('candidateNumber')}
+                onChange={(e) => setDraft('candidateNumber', e.target.value)}
+                onBlur={() => void commitDraft('candidateNumber', (v) => v.trim().toUpperCase())}
+              />
+              <span className="muted">
+                Creates a working copy (e.g. <code>ABCD1_Week1_homework.Rmd</code>) once and never
+                overwrites it.
+              </span>
+            </div>
           </div>
         </div>
       )}
 
-      {/* TAB 5: LOGS & TOOLS */}
+      {/* TAB 5: LOG */}
       {activeTab === 'logs' && (
         <div
           id="panel-logs"
           role="tabpanel"
           aria-labelledby="tab-logs"
           className="col"
-          style={{ gap: 14 }}
+          style={{ gap: 12 }}
         >
           <div className="card col" style={{ gap: 10 }}>
-            <strong>Maintenance &amp; Tools</strong>
-            <div className="row" style={{ flexWrap: 'wrap' }}>
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() =>
-                  void triggerSync(
-                    { mode: 'sync', forceVerify: true, forceRebuildIndex: true },
-                    'Started Force Verify & Index Rebuild.'
-                  )
-                }
-              >
-                <CheckCircle2 size={13} aria-hidden="true" /> Force Verify &amp; Rebuild INDEX.md
-              </button>
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => void handleClearCache()}
-              >
-                Clear Sync Cache
-              </button>
-              <button
-                type="button"
-                className="btn btn-danger btn-sm"
-                onClick={() => void handleResetAll()}
-              >
-                <Trash2 size={13} aria-hidden="true" /> Reset All Data
-              </button>
-            </div>
-            <details style={{ marginTop: 4 }}>
-              <summary className="muted" style={{ cursor: 'pointer', fontSize: 12 }}>
-                Migrating from Python <code>ucl_sync.py</code>? Import legacy{' '}
-                <code>.moodle_rid_cache.json</code>
-              </summary>
-              <div className="col" style={{ gap: 8, marginTop: 8 }}>
-                <span className="muted">
-                  Paste your <code>.moodle_rid_cache.json</code> below to mark existing resource IDs
-                  as already synced without re-downloading duplicates.
-                </span>
-                <textarea
-                  className="textarea"
-                  aria-label="Legacy moodle_rid_cache.json content"
-                  placeholder='{"8850997": "BASC0047 Lecture 5 .pptx", ...}'
-                  value={ridJsonInput}
-                  onChange={(e) => setRidJsonInput(e.target.value)}
-                />
-                <div className="row">
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    disabled={!ridJsonInput.trim()}
-                    onClick={() => void handleImportRidJson()}
-                  >
-                    <Upload size={13} aria-hidden="true" /> Import Resource IDs
-                  </button>
-                </div>
-              </div>
-            </details>
-          </div>
-
-          <div className="card col" style={{ gap: 10 }}>
-            <div className="row-between" style={{ flexWrap: 'wrap' }}>
-              <strong className="tnum">
-                Activity Log ({filteredLogs.length})
-                {progress?.status ? ` • Status: ${progress.status}` : ''}
+            <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+              <strong className="tnum" style={{ fontSize: 13 }}>
+                Activity ({filteredLogs.length})
               </strong>
-              <div className="row" style={{ flexWrap: 'wrap' }}>
+              <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
                 <select
                   className="select"
                   aria-label="Filter activity log level"
-                  style={{ width: 140, padding: '4px 8px' }}
+                  style={{ width: 135, padding: '4px 8px', fontSize: 12 }}
                   value={logFilter}
                   onChange={(e) => setLogFilter(e.target.value as 'all' | 'warn' | 'error')}
                 >
                   <option value="all">All events</option>
-                  <option value="warn">Warnings &amp; Errors</option>
+                  <option value="warn">Warnings &amp; errors</option>
                   <option value="error">Errors only</option>
                 </select>
                 <button
@@ -1562,14 +1395,14 @@ export const OptionsApp: React.FC = () => {
                   className="btn btn-sm"
                   onClick={() => void handleCopyLogs()}
                 >
-                  <Copy size={12} aria-hidden="true" /> Copy Log
+                  Copy Log
                 </button>
                 <button
                   type="button"
                   className="btn btn-sm"
                   onClick={() => void refreshState()}
                 >
-                  <RefreshCw size={12} aria-hidden="true" /> Refresh
+                  Refresh
                 </button>
               </div>
             </div>
@@ -1579,7 +1412,7 @@ export const OptionsApp: React.FC = () => {
                   <tr>
                     <th style={{ width: 145 }}>Time</th>
                     <th style={{ width: 70 }}>Level</th>
-                    <th style={{ width: 95 }}>Course</th>
+                    <th style={{ width: 90 }}>Course</th>
                     <th>Message</th>
                   </tr>
                 </thead>
@@ -1587,13 +1420,15 @@ export const OptionsApp: React.FC = () => {
                   {filteredLogs.length === 0 ? (
                     <tr>
                       <td colSpan={4} className="muted">
-                        No log entries yet.
+                        No activity yet.
                       </td>
                     </tr>
                   ) : (
                     filteredLogs.slice(0, 100).map((entry) => (
                       <tr key={entry.id ?? entry.timestamp}>
-                        <td className="mono tnum">{new Date(entry.timestamp).toLocaleString()}</td>
+                        <td className="mono tnum muted">
+                          {new Date(entry.timestamp).toLocaleString()}
+                        </td>
                         <td>
                           <span
                             className={`badge ${
@@ -1609,7 +1444,7 @@ export const OptionsApp: React.FC = () => {
                             {entry.level}
                           </span>
                         </td>
-                        <td className="mono">{entry.courseCode ?? '-'}</td>
+                        <td className="mono">{entry.courseCode ?? '–'}</td>
                         <td>
                           {entry.message}
                           {entry.detail && (
@@ -1625,15 +1460,72 @@ export const OptionsApp: React.FC = () => {
               </table>
             </div>
           </div>
+
+          <div className="card col" style={{ gap: 10 }}>
+            <strong style={{ fontSize: 13 }}>Maintenance</strong>
+            <div className="row" style={{ flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() =>
+                  void triggerSync(
+                    { mode: 'sync', forceVerify: true, forceRebuildIndex: true },
+                    'Started verification and index rebuild.'
+                  )
+                }
+              >
+                Verify &amp; rebuild index
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => void handleClearCache()}
+              >
+                Clear sync cache
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger btn-sm"
+                onClick={() => void handleResetAll()}
+              >
+                Reset all data
+              </button>
+            </div>
+            <details style={{ marginTop: 2 }}>
+              <summary className="muted" style={{ cursor: 'pointer', fontSize: 12 }}>
+                Import sync history (.json)
+              </summary>
+              <div className="col" style={{ gap: 8, marginTop: 8 }}>
+                <span className="muted">
+                  Paste a resource-ID JSON map to mark existing files as already synced.
+                </span>
+                <textarea
+                  className="textarea"
+                  aria-label="Resource ID JSON map"
+                  placeholder='{"8850997": "Lecture_05.pptx"}'
+                  value={ridJsonInput}
+                  onChange={(e) => setRidJsonInput(e.target.value)}
+                />
+                <div className="row">
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={!ridJsonInput.trim()}
+                    onClick={() => void handleImportRidJson()}
+                  >
+                    Import
+                  </button>
+                </div>
+              </div>
+            </details>
+          </div>
         </div>
       )}
 
       <footer className="options-footer">
-        <span>
-          CourseSync for UCL Moodle v{extVersion} • Unofficial • 100% On-Device
-        </span>
+        <span>CourseSync v{extVersion} · Unofficial UCL utility</span>
         <a href={PRIVACY_POLICY_URL} target="_blank" rel="noopener noreferrer">
-          Privacy Policy &amp; Google Limited Use
+          Privacy Policy
         </a>
       </footer>
     </div>

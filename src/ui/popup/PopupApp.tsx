@@ -1,18 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import {
-  AlertTriangle,
-  CheckCircle2,
-  ExternalLink,
-  FolderKey,
-  FolderOpen,
-  Loader2,
-  LogIn,
-  RefreshCw,
-  Search,
-  Settings,
-  Square,
-  WifiOff,
-} from 'lucide-react';
+import { Loader2 } from 'lucide-react';
 import {
   DEFAULT_CONFIG,
   INITIAL_PROGRESS,
@@ -22,10 +9,6 @@ import {
 import { sendUiMessage } from '../../shared/messaging';
 import type { SyncConfig, SyncProgressState, UiTriggerResponse } from '../../shared/types';
 
-/**
- * Progress arrives live via chrome.storage.onChanged; this slower poll only lets the SW heal a
- * run that died without a terminal update (UI_GET_STATE runs the stuck-progress check).
- */
 const RUNNING_HEAL_POLL_MS = 5000;
 
 interface StatePayload {
@@ -50,6 +33,12 @@ function formatTime(ts: number | null): string {
   });
 }
 
+function shortFileName(relPath: string): { name: string; folder: string } {
+  const idx = relPath.lastIndexOf('/');
+  if (idx < 0) return { name: relPath, folder: '' };
+  return { name: relPath.slice(idx + 1), folder: relPath.slice(0, idx) };
+}
+
 function getBrandIconUrl(): string | null {
   try {
     return typeof chrome !== 'undefined' && chrome.runtime?.getURL
@@ -65,76 +54,72 @@ function renderStatusBadge(status: SyncProgressState['status']) {
     case 'running':
       return (
         <span className="badge badge-running" role="status">
-          <Loader2 size={12} className="spin" aria-hidden="true" /> Syncing
+          <Loader2 size={11} className="spin" aria-hidden="true" /> Syncing
         </span>
       );
     case 'scanning':
       return (
         <span className="badge badge-running" role="status">
-          <Loader2 size={12} className="spin" aria-hidden="true" /> Scanning
+          <Loader2 size={11} className="spin" aria-hidden="true" /> Scanning
         </span>
       );
     case 'up_to_date':
       return (
         <span className="badge badge-success" role="status">
-          <CheckCircle2 size={12} aria-hidden="true" /> Up to Date
+          Up to Date
         </span>
       );
     case 'needs_login':
       return (
         <span className="badge badge-warn" role="status">
-          <LogIn size={12} aria-hidden="true" /> Login Needed
+          Sign-in required
         </span>
       );
     case 'needs_verification':
       return (
         <span className="badge badge-warn" role="status">
-          <AlertTriangle size={12} aria-hidden="true" /> Verify Moodle
+          Verify Moodle
         </span>
       );
     case 'needs_action':
       return (
         <span className="badge badge-warn" role="status">
-          <AlertTriangle size={12} aria-hidden="true" /> Moodle Action
+          Action needed
         </span>
       );
     case 'needs_folder_permission':
     case 'needs_folder_selection':
       return (
         <span className="badge badge-warn" role="status">
-          <FolderKey size={12} aria-hidden="true" /> Folder Needed
+          Folder needed
         </span>
       );
     case 'needs_google_auth':
       return (
         <span className="badge badge-warn" role="status">
-          <LogIn size={12} aria-hidden="true" /> Drive Sign-In
+          Drive sign-in
         </span>
       );
     case 'drive_quota_full':
       return (
         <span className="badge badge-danger" role="status">
-          <AlertTriangle size={12} aria-hidden="true" /> Drive Full
+          Drive full
         </span>
       );
     case 'partial_error':
       return (
         <span className="badge badge-warn" role="status">
-          <AlertTriangle size={12} aria-hidden="true" /> Partial Errors
+          Partial error
         </span>
       );
     case 'error':
       return (
         <span className="badge badge-danger" role="status">
-          <AlertTriangle size={12} aria-hidden="true" /> Error
+          Error
         </span>
       );
     default:
-      return (
-        <span className="badge badge-idle" role="status">
-          Ready
-        </span>
-      );
+      return null;
   }
 }
 
@@ -176,7 +161,6 @@ export const PopupApp: React.FC = () => {
 
   useEffect(() => {
     void refresh();
-    // Acknowledge green new-file toolbar badge on view without clearing errors/running state
     void sendUiMessage({ type: 'UI_ACK_BADGE' }).catch(() => {});
 
     const onStorageChanged = (
@@ -184,12 +168,10 @@ export const PopupApp: React.FC = () => {
       areaName: string
     ) => {
       if (areaName === 'local' && changes[STORAGE_KEYS.CONFIG]) {
-        void refresh(); // Config (and next alarm) changed
+        void refresh();
         return;
       }
       if (areaName === 'session' && changes[STORAGE_KEYS.PROGRESS]) {
-        // Use the payload directly instead of a full round-trip on every ~300ms progress write.
-        // Only invalidate older in-flight progress snapshots — never discard config/nextScheduledAt.
         const next = changes[STORAGE_KEYS.PROGRESS].newValue as SyncProgressState | undefined;
         progressReqRef.current++;
         setProgress(next ? { ...INITIAL_PROGRESS, ...next } : INITIAL_PROGRESS);
@@ -208,7 +190,6 @@ export const PopupApp: React.FC = () => {
     };
   }, [refresh]);
 
-  // Zero idle CPU polling: poll only while a sync/scan is actively running
   useEffect(() => {
     if (!isRunning) return;
     const timer = setInterval(() => void refresh(), RUNNING_HEAL_POLL_MS);
@@ -251,7 +232,6 @@ export const PopupApp: React.FC = () => {
   };
 
   const openRecoveryTab = async (action: 'regrant-fsaa' | 'moodle-login') => {
-    // NEVER invoke showDirectoryPicker or requestPermission inside the toolbar popup!
     await sendUiMessage({ type: 'UI_OPEN_RECOVERY_TAB', action });
     window.close();
   };
@@ -264,12 +244,10 @@ export const PopupApp: React.FC = () => {
     config.destinationMode === 'downloads'
       ? `Downloads/${config.downloadsSubfolder}/`
       : config.destinationMode === 'local_fsaa'
-        ? config.fsaaFolderName
-          ? `Local Folder: ${config.fsaaFolderName}`
-          : 'Local Folder (Not Selected)'
+        ? config.fsaaFolderName || 'Local folder (not set)'
         : config.googleDriveFolderName
-          ? `Google Drive: ${config.googleDriveFolderName}`
-          : 'Google Drive (Not Configured)';
+          ? `Drive: ${config.googleDriveFolderName}`
+          : 'Google Drive (not set)';
 
   const canQuickOpenDestination =
     config.destinationMode === 'downloads' ||
@@ -277,6 +255,13 @@ export const PopupApp: React.FC = () => {
 
   const newScanCount =
     progress.scanPreview?.filter((i) => i.status === 'new' || i.status === 'modified').length ?? 0;
+
+  const hasSyncSummary =
+    !isRunning &&
+    (progress.lastSuccessAt !== null ||
+      progress.newFilesCount > 0 ||
+      progress.updatedFilesCount > 0 ||
+      progress.bytesDownloaded > 0);
 
   return (
     <main className="popup-shell" aria-label="CourseSync for UCL Moodle">
@@ -286,25 +271,44 @@ export const PopupApp: React.FC = () => {
             <img src={brandIconUrl} alt="" aria-hidden="true" className="brand-icon" />
           )}
           <div className="col" style={{ gap: 1, minWidth: 0, flex: 1 }}>
-            <strong style={{ fontSize: 14.5 }} className="truncate">
-              CourseSync for UCL Moodle
+            <strong style={{ fontSize: 14 }} className="truncate">
+              CourseSync
             </strong>
-            <span className="muted truncate" style={{ fontSize: 11 }} title={destLabel}>
-              Unofficial • {destLabel}
+            <span className="muted truncate" style={{ fontSize: 11.5 }} title={destLabel}>
+              {destLabel}
             </span>
           </div>
         </div>
-        {renderStatusBadge(progress.status)}
+        <div className="row" style={{ gap: 4, flexShrink: 0 }}>
+          {renderStatusBadge(progress.status)}
+          {canQuickOpenDestination && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              title={
+                config.destinationMode === 'google_drive'
+                  ? 'Open folder in Google Drive'
+                  : 'Open Downloads folder'
+              }
+              onClick={() => void handleOpenDestination()}
+            >
+              {config.destinationMode === 'google_drive' ? 'Drive' : 'Folder'}
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => chrome.runtime.openOptionsPage()}
+          >
+            Settings
+          </button>
+        </div>
       </header>
 
-      {/* Offline Indicator */}
       {!isOnline && (
         <div className="alert alert-info" role="status">
-          <div className="row" style={{ gap: 6 }}>
-            <WifiOff size={14} aria-hidden="true" />
-            <strong>Offline</strong>
-          </div>
-          <span>CourseSync will sync automatically once your internet reconnects.</span>
+          <strong>Offline</strong>
+          <span>Will sync once your connection is back.</span>
         </div>
       )}
 
@@ -314,14 +318,12 @@ export const PopupApp: React.FC = () => {
         </div>
       )}
 
-      {/* Actionable Recovery Banners */}
       {progress.status === 'needs_action' && (
         <div className="alert alert-warn" role="alert">
           <div>
-            <strong>Moodle needs you to complete an action (policy/MFA) in the browser</strong>
+            <strong>UCL Moodle action needed</strong>
             <div style={{ marginTop: 2 }}>
-              Open UCL Moodle in a normal tab, accept the site policy or finish multi-factor
-              sign-in, then click Sync Now.
+              Open Moodle in a tab, complete the prompt (policy or MFA), then sync again.
             </div>
           </div>
           <button
@@ -329,7 +331,7 @@ export const PopupApp: React.FC = () => {
             className="btn btn-warn btn-sm"
             onClick={() => void openRecoveryTab('moodle-login')}
           >
-            <LogIn size={13} aria-hidden="true" /> Open UCL Moodle
+            Open UCL Moodle
           </button>
         </div>
       )}
@@ -343,8 +345,7 @@ export const PopupApp: React.FC = () => {
                 : 'UCL Moodle sign-in required'}
             </strong>
             <div style={{ marginTop: 2 }}>
-              Open UCL Moodle in a normal browser tab to sign in or complete verification, then
-              click Sync Now.
+              Sign in or complete the check on Moodle, then click Sync Now.
             </div>
           </div>
           <button
@@ -352,7 +353,7 @@ export const PopupApp: React.FC = () => {
             className="btn btn-warn btn-sm"
             onClick={() => void openRecoveryTab('moodle-login')}
           >
-            <LogIn size={13} aria-hidden="true" /> Open UCL Moodle
+            Open UCL Moodle
           </button>
         </div>
       )}
@@ -362,8 +363,7 @@ export const PopupApp: React.FC = () => {
           <div>
             <strong>Local folder access needed</strong>
             <div style={{ marginTop: 2 }}>
-              Chrome requires a 1-click confirmation in a full tab to write to your chosen local
-              folder.
+              Re-confirm write access to your selected local folder.
             </div>
           </div>
           <button
@@ -371,7 +371,7 @@ export const PopupApp: React.FC = () => {
             className="btn btn-warn btn-sm"
             onClick={() => void openRecoveryTab('regrant-fsaa')}
           >
-            <FolderKey size={13} aria-hidden="true" /> Authorize Folder in Tab
+            Authorize Folder in Tab
           </button>
         </div>
       )}
@@ -379,16 +379,9 @@ export const PopupApp: React.FC = () => {
       {progress.status === 'needs_folder_selection' && (
         <div className="alert alert-warn" role="alert">
           <div>
-            <strong>
-              {config.destinationMode === 'google_drive'
-                ? 'Google Drive folder required'
-                : 'Local folder required'}
-            </strong>
+            <strong>Destination folder not set</strong>
             <div style={{ marginTop: 2 }}>
-              {progress.errorMessage ||
-                (config.destinationMode === 'google_drive'
-                  ? 'Select or create a destination folder in Google Drive Settings.'
-                  : 'Choose a destination folder in CourseSync Settings.')}
+              {progress.errorMessage || 'Select a destination folder in Settings.'}
             </div>
           </div>
           <button
@@ -402,7 +395,7 @@ export const PopupApp: React.FC = () => {
               }
             }}
           >
-            <FolderKey size={13} aria-hidden="true" /> Open Settings
+            Open Settings
           </button>
         </div>
       )}
@@ -410,17 +403,15 @@ export const PopupApp: React.FC = () => {
       {progress.status === 'needs_google_auth' && (
         <div className="alert alert-warn" role="alert">
           <div>
-            <strong>Google Drive reconnect needed</strong>
-            <div style={{ marginTop: 2 }}>
-              Your Google Drive authorization expired. Reconnect in Settings to resume syncing.
-            </div>
+            <strong>Google Drive sign-in expired</strong>
+            <div style={{ marginTop: 2 }}>Reconnect Google Drive in Settings.</div>
           </div>
           <button
             type="button"
             className="btn btn-warn btn-sm"
             onClick={() => void chrome.runtime.openOptionsPage()}
           >
-            <LogIn size={13} aria-hidden="true" /> Reconnect Drive
+            Open Settings
           </button>
         </div>
       )}
@@ -428,36 +419,67 @@ export const PopupApp: React.FC = () => {
       {progress.status === 'drive_quota_full' && (
         <div className="alert alert-danger" role="alert">
           <strong>Google Drive storage is full</strong>
-          <span>
-            {progress.errorMessage ||
-              'Free up space in Google Drive or switch to a local folder in Settings.'}
-          </span>
+          <span>{progress.errorMessage || 'Free up space in Drive or switch to a local folder.'}</span>
         </div>
       )}
 
       {progress.status === 'partial_error' && (
         <div className="alert alert-warn" role="alert">
-          <strong>Sync finished with {progress.errorCount} item error(s)</strong>
-          <span>New items were saved; open Settings → Activity Log to view skipped/failed files.</span>
+          <strong>Finished with {progress.errorCount} failed item(s)</strong>
+          <span>Check Settings → Log for details.</span>
         </div>
       )}
 
       {progress.status === 'error' && progress.errorMessage && (
         <div className="alert alert-danger" role="alert">
-          <strong>Sync paused with error</strong>
+          <strong>Sync failed</strong>
           <span>{progress.errorMessage}</span>
         </div>
       )}
 
+      {/* Primary Action Row */}
+      <div className="row">
+        {!isRunning ? (
+          <>
+            <button
+              type="button"
+              className="btn btn-primary"
+              style={{ flex: 1 }}
+              disabled={busy || !isOnline}
+              onClick={() => void handleSync('sync')}
+            >
+              Sync Now
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={busy || !isOnline}
+              onClick={() => void handleSync('scan')}
+            >
+              Scan Preview
+            </button>
+          </>
+        ) : (
+          <button
+            type="button"
+            className="btn btn-danger"
+            style={{ flex: 1 }}
+            onClick={() => void handleCancel()}
+          >
+            Cancel Sync
+          </button>
+        )}
+      </div>
+
       {/* Live Progress */}
       {isRunning && (
-        <div className="card col" style={{ gap: 8 }} aria-live="polite">
+        <div className="card-subtle col" style={{ gap: 7 }} aria-live="polite">
           <div className="row-between">
-            <strong style={{ fontSize: 12 }} className="truncate">
-              {progress.currentCourse ?? 'Connecting to UCL Moodle...'}
-            </strong>
+            <span style={{ fontSize: 12, fontWeight: 500 }} className="truncate">
+              {progress.currentCourse ?? 'Checking Moodle...'}
+            </span>
             <span className="muted tnum" style={{ flexShrink: 0 }}>
-              {progress.completedItems}/{progress.totalItems || '?'}
+              {progress.completedItems}/{progress.totalItems || '–'}
             </span>
           </div>
           <div
@@ -479,74 +501,32 @@ export const PopupApp: React.FC = () => {
         </div>
       )}
 
-      {/* Calm Day-0 Set-and-Forget Welcome (shown only after initial hydration to prevent flicker) */}
+      {/* Quiet Day-0 Line */}
       {hydrated && !isRunning && progress.status === 'idle' && progress.lastSuccessAt === null && (
-        <div className="card-subtle col" style={{ gap: 4 }}>
-          <strong style={{ fontSize: 12 }}>Ready for automatic daily sync</strong>
-          <span className="muted" style={{ fontSize: 11.5 }}>
-            {config.scheduleEnabled
-              ? `Checks UCL Moodle daily at ${config.dailyTime} and organizes new files into ${destLabel} automatically.`
-              : `Click Sync Now to organize your UCL Moodle files into ${destLabel}.`}
-          </span>
+        <div className="muted" style={{ fontSize: 12 }}>
+          {config.scheduleEnabled
+            ? `Scheduled daily at ${config.dailyTime}.`
+            : 'Automatic daily sync is off.'}
         </div>
       )}
 
-      {/* Primary Action Buttons */}
-      <div className="row">
-        {!isRunning ? (
-          <>
-            <button
-              type="button"
-              className="btn btn-primary"
-              style={{ flex: 1 }}
-              disabled={busy || !isOnline}
-              onClick={() => void handleSync('sync')}
-            >
-              <RefreshCw size={14} aria-hidden="true" /> Sync Now
-            </button>
-            <button
-              type="button"
-              className="btn"
-              disabled={busy || !isOnline}
-              onClick={() => void handleSync('scan')}
-            >
-              <Search size={14} aria-hidden="true" /> Scan Preview
-            </button>
-          </>
-        ) : (
-          <button
-            type="button"
-            className="btn btn-danger"
-            style={{ flex: 1 }}
-            onClick={() => void handleCancel()}
-          >
-            <Square size={13} aria-hidden="true" /> Cancel Sync
-          </button>
-        )}
-      </div>
+      {/* Compact Last-Run Summary (only shown after a sync has run) */}
+      {hasSyncSummary && (
+        <div className="row-between muted tnum" style={{ fontSize: 11.5 }}>
+          <span>
+            {progress.newFilesCount + progress.updatedFilesCount} new
+            {progress.allyPdfsCount > 0 ? ` · ${progress.allyPdfsCount} Ally PDF` : ''}
+          </span>
+          <span>{formatBytes(progress.bytesDownloaded)}</span>
+        </div>
+      )}
 
-      {/* Summary Metrics */}
-      <section className="stat-grid" aria-label="Last sync summary">
-        <div className="stat-box">
-          <div className="stat-val">{progress.newFilesCount + progress.updatedFilesCount}</div>
-          <div className="stat-lbl">New / Updated</div>
-        </div>
-        <div className="stat-box">
-          <div className="stat-val">{progress.allyPdfsCount}</div>
-          <div className="stat-lbl">Ally PDFs</div>
-        </div>
-        <div className="stat-box">
-          <div className="stat-val">{formatBytes(progress.bytesDownloaded)}</div>
-          <div className="stat-lbl">Downloaded</div>
-        </div>
-      </section>
-
-      {/* Scan Preview Summary */}
-      {progress.mode === 'scan' && progress.scanPreview && progress.scanPreview.length > 0 && (
-        <div className="card col" style={{ gap: 6 }}>
+      {/* Scan Preview List */}
+      {!isRunning && progress.mode === 'scan' && progress.scanPreview && progress.scanPreview.length > 0 && (
+        <div className="col" style={{ gap: 5 }}>
           <div className="row-between">
-            <strong style={{ fontSize: 12 }}>Scan Preview</strong>
-            <span className="muted tnum">{newScanCount} new/updated</span>
+            <span style={{ fontSize: 12, fontWeight: 500 }}>Preview</span>
+            <span className="muted tnum">{newScanCount} new</span>
           </div>
           <ul className="file-list">
             {progress.scanPreview
@@ -554,81 +534,53 @@ export const PopupApp: React.FC = () => {
               .slice(0, 6)
               .map((item, idx) => (
                 <li key={idx}>
-                  <strong>[{item.status.toUpperCase()}]</strong> {item.courseCode}: {item.filename}
-                  {item.willGenerateAllyPdf ? ' (+Ally PDF)' : ''}
+                  <span className="truncate" title={item.relativePath}>
+                    <span className="muted">{item.courseCode} · </span>
+                    {item.filename}
+                  </span>
+                  {item.willGenerateAllyPdf && <span className="muted" style={{ flexShrink: 0 }}>+PDF</span>}
                 </li>
               ))}
-            {newScanCount === 0 && <li>All tracked course materials are up to date.</li>}
+            {newScanCount === 0 && <li className="muted">Everything is up to date.</li>}
           </ul>
         </div>
       )}
 
       {/* Recent Files */}
-      {progress.recentFiles.length > 0 && (
-        <div className="card col" style={{ gap: 6 }}>
-          <strong style={{ fontSize: 12 }}>Recent Synced Files</strong>
+      {!isRunning && progress.recentFiles.length > 0 && (
+        <div className="col" style={{ gap: 5 }}>
+          <span style={{ fontSize: 12, fontWeight: 500 }}>Recent files</span>
           <ul className="file-list">
-            {progress.recentFiles.slice(0, 5).map((f, idx) => (
-              <li key={idx} className="mono">
-                {f.path} ({formatBytes(f.bytes)})
-              </li>
-            ))}
+            {progress.recentFiles.slice(0, 5).map((f, idx) => {
+              const { name, folder } = shortFileName(f.path);
+              return (
+                <li key={idx} title={f.path}>
+                  <span className="truncate">
+                    {name}
+                    {folder ? <span className="muted"> — {folder}</span> : null}
+                  </span>
+                  <span className="muted tnum" style={{ flexShrink: 0 }}>
+                    {formatBytes(f.bytes)}
+                  </span>
+                </li>
+              );
+            })}
           </ul>
         </div>
       )}
 
-      {/* Footer Controls */}
-      <div className="row-between" style={{ paddingTop: 2 }}>
-        <div className="col" style={{ gap: 1, minWidth: 0 }}>
-          <span className="muted tnum" style={{ fontSize: 11 }}>
-            Last sync: {formatTime(progress.lastSuccessAt)}
-          </span>
-          <span className="muted tnum" style={{ fontSize: 11 }}>
-            Next auto: {config.scheduleEnabled ? formatTime(nextScheduledAt) : 'Disabled'}
-          </span>
-        </div>
-        <div className="row" style={{ gap: 6, flexShrink: 0 }}>
-          {canQuickOpenDestination && (
-            <button
-              type="button"
-              className="btn btn-sm"
-              title={
-                config.destinationMode === 'google_drive'
-                  ? 'Open destination folder in Google Drive'
-                  : 'Open Chrome Downloads folder'
-              }
-              onClick={() => void handleOpenDestination()}
-            >
-              {config.destinationMode === 'google_drive' ? (
-                <>
-                  <ExternalLink size={12} aria-hidden="true" /> Drive
-                </>
-              ) : (
-                <>
-                  <FolderOpen size={12} aria-hidden="true" /> Folder
-                </>
-              )}
-            </button>
-          )}
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => chrome.runtime.openOptionsPage()}
-          >
-            <Settings size={13} aria-hidden="true" /> Settings
-          </button>
-        </div>
-      </div>
-
       <footer className="row-between muted popup-footer-bar">
-        <span>100% On-Device • Zero Servers</span>
+        <span className="tnum">
+          Last: {formatTime(progress.lastSuccessAt)} · Next:{' '}
+          {config.scheduleEnabled ? formatTime(nextScheduledAt) : 'Off'}
+        </span>
         <a
           href={PRIVACY_POLICY_URL}
           target="_blank"
           rel="noopener noreferrer"
           style={{ textDecoration: 'none' }}
         >
-          Privacy Policy
+          Privacy
         </a>
       </footer>
     </main>

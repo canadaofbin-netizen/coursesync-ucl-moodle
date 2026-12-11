@@ -434,16 +434,16 @@ describe('Multi-Environment Matrix — Storage Modes, Presets, Browsers, OS, and
     };
 
     try {
-      // 1. Day-0 Welcome Popup + Privacy Policy link
+      // 1. Day-0 Quiet Schedule Line + Privacy link
       await act(async () => {
         root.render(React.createElement(PopupApp));
       });
       await act(async () => {
         await Promise.resolve();
       });
-      expect(container.textContent).toContain('Ready for automatic daily sync');
-      expect(container.textContent).toContain('Privacy Policy');
-      expect(container.textContent).toContain('100% On-Device • Zero Servers');
+      expect(container.textContent).toContain('Scheduled daily at');
+      expect(container.textContent).toContain('Privacy');
+      expect(container.querySelector('a[href*="privacy.html"]')).not.toBeNull();
 
       // 2. Drive Reconnect Banner in Popup
       mockProgress = { ...INITIAL_PROGRESS, status: 'needs_google_auth' as unknown as 'idle', lastSuccessAt: null };
@@ -457,7 +457,7 @@ describe('Multi-Environment Matrix — Storage Modes, Presets, Browsers, OS, and
       await act(async () => {
         await Promise.resolve();
       });
-      expect(container.textContent).toContain('Google Drive reconnect needed');
+      expect(container.textContent).toContain('Google Drive sign-in expired');
       await act(async () => {
         root2.unmount();
       });
@@ -470,9 +470,9 @@ describe('Multi-Environment Matrix — Storage Modes, Presets, Browsers, OS, and
       await act(async () => {
         await Promise.resolve();
       });
-      expect(container.textContent).toContain('Use Default Folder (UCL_Moodle_Sync)');
-      expect(container.textContent).toContain('Disconnect & Revoke');
-      expect(container.textContent).toMatch(/Privacy Policy & Google Limited Use/i);
+      expect(container.textContent).toMatch(/Use .*UCL_Moodle_Sync/);
+      expect(container.textContent).toContain('Disconnect');
+      expect(container.textContent).toMatch(/Privacy Policy/i);
       const pwInput = container.querySelector('input[type="password"]');
       expect(pwInput).not.toBeNull();
       await act(async () => {

@@ -226,11 +226,10 @@ def main():
             popup.on("pageerror", lambda e: console_errors.append(f"popup pageerror: {e}"))
             popup.on("console", lambda m: console_errors.append(f"popup console.error: {m.text}") if m.type == "error" else None)
 
-            # E2E-2: Popup Day-0 Set-and-Forget Welcome + Privacy Link + Auto Daily Alarm
+            # E2E-2: Popup Day-0 Minimal UI + Privacy Link + Auto Daily Alarm
             popup.goto(f"chrome-extension://{ext_id}/popup/index.html", wait_until="networkidle")
-            popup.wait_for_selector("text=Ready for automatic daily sync", timeout=8000)
-            popup.wait_for_selector("a:has-text('Privacy Policy')", timeout=5000)
-            popup.wait_for_selector("text=100% On-Device • Zero Servers", timeout=5000)
+            popup.wait_for_selector("text=Scheduled daily at", timeout=8000)
+            popup.wait_for_selector("a:has-text('Privacy')", timeout=5000)
             alarm_info = popup.evaluate(
                 """() => new Promise(r => chrome.alarms.get('daily-moodle-sync', a => r(a || null)))"""
             )
@@ -239,19 +238,19 @@ def main():
             # Verify consistent Light-Mode-only rendering even when OS prefers dark
             popup.emulate_media(color_scheme="dark")
             time.sleep(0.25)
-            popup_bg = popup.evaluate("() => getComputedStyle(document.body).backgroundColor")
-            assert popup_bg == "rgb(248, 250, 252)", f"Expected clean light mode bg rgb(248, 250, 252), got {popup_bg}"
+            popup_bg = popup.evaluate("() => getComputedStyle(document.querySelector('.popup-shell')).backgroundColor")
+            assert popup_bg == "rgb(255, 255, 255)", f"Expected clean light mode popup bg rgb(255, 255, 255), got {popup_bg}"
             popup.emulate_media(color_scheme="light")
-            record("E2E-2", "Popup Day-0 Welcome, Clean Light Mode, Privacy Link & Daily Alarm", f"alarm={alarm_info['name']}, lightBg={popup_bg}")
+            record("E2E-2", "Popup Minimal UI, Clean Light Mode, Privacy Link & Daily Alarm", f"alarm={alarm_info['name']}, lightBg={popup_bg}")
 
-            # E2E-3: Options 5 Tabs, Append-Only Default, Password-Masked Picker Key, Legacy Import
+            # E2E-3: Options 5 Minimal Tabs, Append-Only Default, Password-Masked Picker Key
             opts = ctx.new_page()
             opts.set_viewport_size({"width": 1120, "height": 840})
             opts.on("pageerror", lambda e: console_errors.append(f"options pageerror: {e}"))
             opts.on("console", lambda m: console_errors.append(f"options console.error: {m.text}") if m.type == "error" else None)
             opts.goto(f"chrome-extension://{ext_id}/options/index.html", wait_until="networkidle")
-            opts.wait_for_selector("text=Mode B — Chrome Downloads Subfolder", timeout=8000)
-            opts.wait_for_selector("text=Privacy Policy & Google Limited Use", timeout=5000)
+            opts.wait_for_selector("text=Downloads subfolder", timeout=8000)
+            opts.wait_for_selector("a:has-text('Privacy Policy')", timeout=5000)
             assert opts.locator("input[type='password']").count() == 1
             opts.click("button:has-text('Schedule')")
             rev_val = opts.locator("select").first.input_value()
@@ -260,9 +259,9 @@ def main():
             opts.emulate_media(color_scheme="dark")
             time.sleep(0.25)
             opts_bg = opts.evaluate("() => getComputedStyle(document.body).backgroundColor")
-            assert opts_bg == "rgb(248, 250, 252)", f"Expected clean options light mode bg, got {opts_bg}"
+            assert opts_bg == "rgb(246, 247, 248)", f"Expected clean options light mode bg rgb(246, 247, 248), got {opts_bg}"
             opts.emulate_media(color_scheme="light")
-            record("E2E-3", "Options UI, Clean Light Mode, ARIA Tabs, Append-Only Default & Masked Key", "revisionCheckWindow=manual_only, password input & clean light mode verified")
+            record("E2E-3", "Options Minimal UI, Clean Light Mode, ARIA Tabs, Append-Only Default & Masked Key", "revisionCheckWindow=manual_only, password input & clean light mode verified")
 
             # E2E-4: Scan Preview (real Moodle AJAX + folder + coursework + book + Ally + zero downloads!)
             ctrl_reset("normal")

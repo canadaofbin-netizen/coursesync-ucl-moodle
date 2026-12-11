@@ -61,7 +61,7 @@ describe('PopupApp & OptionsApp UI integration', () => {
       root.render(<PopupApp />);
     });
 
-    expect(container.textContent).toContain('CourseSync for UCL Moodle');
+    expect(container.textContent).toContain('CourseSync');
     expect(container.textContent).toContain('Local folder access needed');
 
     const authBtn = Array.from(container.querySelectorAll('button')).find((b) =>
@@ -97,32 +97,32 @@ describe('PopupApp & OptionsApp UI integration', () => {
       root.render(<OptionsApp />);
     });
 
-    // Regrant recovery banner + 3 destination modes + zero internal "Phase 1" dev jargon
-    expect(container.textContent).toContain('Action Required: Re-authorize Local Folder Permission');
-    expect(container.textContent).toContain('Mode B — Chrome Downloads Subfolder');
-    expect(container.textContent).toContain('Recommended • Zero Prompts');
+    // Regrant recovery banner + 3 clean storage options + zero internal spec jargon
+    expect(container.textContent).toContain('Local folder permission needed');
+    expect(container.textContent).toContain('Downloads subfolder');
     expect(container.textContent).not.toContain('Active in Phase 1');
-    expect(container.textContent).toContain('Mode C — Arbitrary Local Folder');
-    expect(container.textContent).toContain('Mode A — Google Drive Folder');
+    expect(container.textContent).not.toContain('Mode B');
+    expect(container.textContent).toContain('Custom local folder');
+    expect(container.textContent).toContain('Google Drive');
 
     // WCAG ARIA tablist + radio cards
     expect(container.querySelector('[role="tablist"]')).not.toBeNull();
     expect(container.querySelectorAll('[role="tab"]').length).toBe(5);
     expect(container.querySelectorAll('[role="radio"]').length).toBeGreaterThanOrEqual(3);
 
-    // Switch to Organization & Ally tab and confirm Clean Moodle Mirror default + UCL Strict toggle
-    const orgTab = Array.from(container.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('Organization & Ally')
+    // Switch to Files tab and confirm Original Moodle names default + Structured academic folders toggle
+    const orgTab = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Files'
     );
     await act(async () => {
       orgTab!.click();
     });
-    expect(container.textContent).toContain('Clean Moodle Mirror (Default for UCL Students)');
-    expect(container.textContent).toContain('UCL Strict Academic Mode');
+    expect(container.textContent).toContain('Original Moodle names');
+    expect(container.textContent).toContain('Structured academic folders');
 
-    // Switch to Activity Log & Tools and confirm Copy Log button
-    const logsTab = Array.from(container.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('Activity Log')
+    // Switch to Log tab and confirm Copy Log button
+    const logsTab = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Log'
     );
     await act(async () => {
       logsTab!.click();
