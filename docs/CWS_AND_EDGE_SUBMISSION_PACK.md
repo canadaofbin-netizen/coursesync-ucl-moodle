@@ -1,8 +1,8 @@
 # Chrome Web Store & Microsoft Edge Add-ons Submission Pack
 
 All store packages are pre-built and verified inside `release/`:
-- **Microsoft Edge Add-ons Store (\$0 FREE — Zero Developer Fee!):** `release/coursesync-ucl-moodle-edge-v0.1.0.zip` (`"key"` stripped, Edge Partner Center compliant)
-- **Chrome Web Store (\$5 one-time developer registration fee):** `release/coursesync-ucl-moodle-cws-v0.1.0.zip` (`"key"` stripped, zero unused permissions, zero remote scripts/WASM)
+- **Microsoft Edge Add-ons Store (\$0 FREE — PUBLISHED LIVE!):** `release/coursesync-ucl-moodle-edge-v0.1.1.zip` (`"key"` stripped, Edge Partner Center compliant, live at https://microsoftedge.microsoft.com/addons/detail/coursesync-for-ucl-moodle/gnglnkmoiheahjhdnfiljgdplmpnlmla)
+- **Chrome Web Store (\$5 one-time developer registration fee):** `release/coursesync-ucl-moodle-cws-v0.1.1.zip` (build with `VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID_CWS` set after CWS item ID is assigned; `"key"` stripped, zero unused permissions, zero remote scripts/WASM)
 
 ---
 
@@ -74,9 +74,10 @@ All store packages are pre-built and verified inside `release/`:
 ---
 
 ## 5. Store Submission Status
-- **Microsoft Edge Add-ons Partner Center** ([partner.microsoft.com/dashboard/microsoftedge](https://partner.microsoft.com/dashboard/microsoftedge)) — **SUBMITTED (`In review`, \$0 FREE):**
+- **Microsoft Edge Add-ons Partner Center** ([partner.microsoft.com/dashboard/microsoftedge](https://partner.microsoft.com/dashboard/microsoftedge)) — **APPROVED & PUBLISHED LIVE (\$0 FREE):**
+  - Live Store URL: https://microsoftedge.microsoft.com/addons/detail/coursesync-for-ucl-moodle/gnglnkmoiheahjhdnfiljgdplmpnlmla
   - Store ID: `0RDCKDPRBBBZ` | Permanent Edge CRX ID: `gnglnkmoiheahjhdnfiljgdplmpnlmla` (already bound in GCP Web OAuth Client Redirect URIs).
-  - Package uploaded: `release/coursesync-ucl-moodle-edge-v0.1.0.zip` (`Complete`, 0 warnings).
+  - Live version: `v0.1.0` | Ready update package: `release/coursesync-ucl-moodle-edge-v0.1.1.zip` (`coursesync.me` `externally_connectable` + streaming/Drive/UI hardening fixes).
 - **Chrome Web Store Developer Dashboard** ([chrome.google.com/webstore/devconsole](https://chrome.google.com/webstore/devconsole)):
   - Requires a **\$5 one-time** Google developer registration fee (held for your manual approval/payment).
-  - Once registered, upload `release/coursesync-ucl-moodle-cws-v0.1.0.zip` directly and paste the metadata above.
+  - Once registered, upload the CWS ZIP (`python3 scripts/package-releases.py --target cws` after adding `VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID_CWS` to `.env.local`) and paste the metadata above.

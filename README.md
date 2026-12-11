@@ -16,7 +16,9 @@
   - **UCL Strict Academic Mode (Opt-in Toggle):** Deterministic naming (`01_CODE_Title/02_Lectures/Week_01_.../CODE_Week_01_...`), `Homework/` & `Readings/` isolation, preserved STEM dataset extensions (`.csv`, `.Rmd`, `.RData`, `.py`, `.ipynb`, etc.), dirty-hash-gated `INDEX.md` + SHA-256 Master Manifest, and optional create-once **Candidate Number** anonymous submission copies (strictly never overwritten).
 - **100% On-Device Privacy & Anti-Bot Respect:** Zero relay servers, zero analytics. Immediately pauses and notifies you if UCL SSO sign-in or Cloudflare verification is needed — never attempts bypass.
 
-## Quick Start (Local Unpacked Load)
+## Install
+- **Microsoft Edge Add-ons Store (Official Live Listing):** [CourseSync for UCL Moodle (Unofficial) on Microsoft Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/coursesync-for-ucl-moodle/gnglnkmoiheahjhdnfiljgdplmpnlmla)
+- **Google Chrome / Brave / Naver Whale (Local Unpacked Load):**
 1. Install dependencies and build:
    ```bash
    npm install
@@ -34,7 +36,7 @@ node scripts/test-env-matrix.mjs # Build env-var matrix & CWS/OAuth negative com
 npm run build:dev          # Development build (optional .env.local CWS key)
 npm run build:cws          # Production Chrome Web Store build (strips "key")
 npm run build:edge         # Production Microsoft Edge Add-ons build (strips "key")
-python3 scripts/package-releases.py   # Typecheck + tests, then verified CWS & Edge release ZIPs in release/
+python3 scripts/package-releases.py --target edge   # Typecheck + tests, then verified Edge release ZIP in release/
 ```
 
 ### Build environment checks

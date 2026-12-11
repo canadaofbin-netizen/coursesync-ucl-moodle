@@ -1,7 +1,7 @@
 {
   "name": "coursesync-ucl-moodle",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "description": "CourseSync for UCL Moodle (Unofficial) — Manifest V3 Chrome Extension",
   "scripts": {

@@ -92,10 +92,10 @@ function getBrandIconUrl(): string | null {
 function getExtensionVersion(): string {
   try {
     return typeof chrome !== 'undefined' && chrome.runtime?.getManifest
-      ? chrome.runtime.getManifest().version || '0.1.0'
-      : '0.1.0';
+      ? chrome.runtime.getManifest().version || '0.1.1'
+      : '0.1.1';
   } catch {
-    return '0.1.0';
+    return '0.1.1';
   }
 }
 
