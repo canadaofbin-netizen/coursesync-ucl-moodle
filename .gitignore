@@ -7,3 +7,4 @@ release/
 *.zip
 .DS_Store
 coverage/
+hosted-pages/demo/

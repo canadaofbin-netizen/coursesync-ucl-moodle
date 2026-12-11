@@ -236,14 +236,13 @@ def main():
             )
             assert alarm_info is not None and alarm_info.get("scheduledTime", 0) > time.time() * 1000
             popup.screenshot(path=os.path.join(SHOT_DIR, "e2e_popup_live.png"))
-            # Verify Dark Mode rendering cleanly
+            # Verify consistent Light-Mode-only rendering even when OS prefers dark
             popup.emulate_media(color_scheme="dark")
             time.sleep(0.25)
-            popup_dark_bg = popup.evaluate("() => getComputedStyle(document.body).backgroundColor")
-            assert popup_dark_bg == "rgb(15, 23, 42)", f"Expected dark mode bg rgb(15, 23, 42), got {popup_dark_bg}"
-            popup.screenshot(path=os.path.join(SHOT_DIR, "e2e_popup_dark.png"))
+            popup_bg = popup.evaluate("() => getComputedStyle(document.body).backgroundColor")
+            assert popup_bg == "rgb(248, 250, 252)", f"Expected clean light mode bg rgb(248, 250, 252), got {popup_bg}"
             popup.emulate_media(color_scheme="light")
-            record("E2E-2", "Popup Day-0 Welcome, Dark Mode, Privacy Link & Daily Alarm", f"alarm={alarm_info['name']}, darkBg={popup_dark_bg}")
+            record("E2E-2", "Popup Day-0 Welcome, Clean Light Mode, Privacy Link & Daily Alarm", f"alarm={alarm_info['name']}, lightBg={popup_bg}")
 
             # E2E-3: Options 5 Tabs, Append-Only Default, Password-Masked Picker Key, Legacy Import
             opts = ctx.new_page()
@@ -260,11 +259,10 @@ def main():
             opts.screenshot(path=os.path.join(SHOT_DIR, "e2e_options_live.png"))
             opts.emulate_media(color_scheme="dark")
             time.sleep(0.25)
-            opts_dark_bg = opts.evaluate("() => getComputedStyle(document.body).backgroundColor")
-            assert opts_dark_bg == "rgb(15, 23, 42)", f"Expected options dark mode bg, got {opts_dark_bg}"
-            opts.screenshot(path=os.path.join(SHOT_DIR, "e2e_options_dark.png"))
+            opts_bg = opts.evaluate("() => getComputedStyle(document.body).backgroundColor")
+            assert opts_bg == "rgb(248, 250, 252)", f"Expected clean options light mode bg, got {opts_bg}"
             opts.emulate_media(color_scheme="light")
-            record("E2E-3", "Options UI, Dark Mode, ARIA Tabs, Append-Only Default & Masked Key", "revisionCheckWindow=manual_only, password input & dark mode verified")
+            record("E2E-3", "Options UI, Clean Light Mode, ARIA Tabs, Append-Only Default & Masked Key", "revisionCheckWindow=manual_only, password input & clean light mode verified")
 
             # E2E-4: Scan Preview (real Moodle AJAX + folder + coursework + book + Ally + zero downloads!)
             ctrl_reset("normal")

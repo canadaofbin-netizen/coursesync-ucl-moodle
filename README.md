@@ -17,6 +17,7 @@
 - **100% On-Device Privacy & Anti-Bot Respect:** Zero relay servers, zero analytics. Immediately pauses and notifies you if UCL SSO sign-in or Cloudflare verification is needed — never attempts bypass.
 
 ## Install
+- **Interactive Live Web Demo (No Install Needed):** [Try CourseSync Popup & Settings Live Playground (`https://coursesync.me/demo/`)](https://coursesync.me/demo/)
 - **Microsoft Edge Add-ons Store (Official Live Listing):** [CourseSync for UCL Moodle (Unofficial) on Microsoft Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/coursesync-for-ucl-moodle/gnglnkmoiheahjhdnfiljgdplmpnlmla)
 - **Google Chrome / Brave / Naver Whale (Local Unpacked Load):**
 1. Install dependencies and build:

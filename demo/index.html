@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light" />
+    <title>CourseSync for UCL Moodle — Interactive Live UI Demo</title>
+    <style>
+      .demo-grid {
+        max-width: 1380px;
+        margin: 0 auto;
+        padding: 20px;
+        display: grid;
+        grid-template-columns: 396px minmax(0, 1fr);
+        gap: 24px;
+        align-items: start;
+      }
+      @media (max-width: 960px) {
+        .demo-grid {
+          grid-template-columns: minmax(0, 1fr);
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="demo-root"></div>
+    <script type="module" src="/src/demo/main.tsx"></script>
+  </body>
+</html>

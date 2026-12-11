@@ -1,5 +1,5 @@
 :root {
-  color-scheme: light dark;
+  color-scheme: light;
   --bg: #f8fafc;
   --surface: #ffffff;
   --surface-subtle: #f8fafc;
@@ -36,46 +36,6 @@
   --focus-ring: rgba(37, 99, 235, 0.45);
   --shadow-toast: 0 10px 25px rgba(15, 23, 42, 0.14);
   --radius: 10px;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #0f172a;
-    --surface: #1e293b;
-    --surface-subtle: #162033;
-    --surface-hover: #293548;
-    --border: #334155;
-    --border-strong: #475569;
-    --text: #f1f5f9;
-    --muted: #94a3b8;
-    --primary: #3b82f6;
-    --primary-hover: #2563eb;
-    --primary-soft: rgba(59, 130, 246, 0.14);
-    --primary-border: rgba(96, 165, 250, 0.35);
-    --primary-text: #93c5fd;
-    --link: #60a5fa;
-    --success: #34d399;
-    --success-bg: rgba(16, 185, 129, 0.14);
-    --success-border: rgba(52, 211, 153, 0.35);
-    --success-text: #6ee7b7;
-    --warn: #f59e0b;
-    --warn-hover: #d97706;
-    --warn-bg: rgba(245, 158, 11, 0.14);
-    --warn-border: rgba(251, 191, 36, 0.35);
-    --warn-text: #fcd34d;
-    --danger: #ef4444;
-    --danger-hover: #dc2626;
-    --danger-bg: rgba(239, 68, 68, 0.15);
-    --danger-border: rgba(248, 113, 113, 0.35);
-    --danger-text: #fca5a5;
-    --badge-idle-bg: #334155;
-    --badge-idle-text: #cbd5e1;
-    --badge-running-bg: rgba(59, 130, 246, 0.22);
-    --badge-running-text: #93c5fd;
-    --code-bg: #0f172a;
-    --focus-ring: rgba(96, 165, 250, 0.55);
-    --shadow-toast: 0 12px 28px rgba(0, 0, 0, 0.45);
-  }
 }
 
 * {

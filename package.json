@@ -5,6 +5,7 @@
   "type": "module",
   "description": "CourseSync for UCL Moodle (Unofficial) — Manifest V3 Chrome Extension",
   "scripts": {
+    "dev": "vite --config vite.demo.config.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
@@ -12,6 +13,7 @@
     "build:dev": "node scripts/build.mjs --target=dev",
     "build:cws": "node scripts/build.mjs --target=cws",
     "build:edge": "node scripts/build.mjs --target=edge",
+    "build:demo": "node scripts/build-demo.mjs",
     "verify:build": "node scripts/verify-build.mjs"
   },
   "dependencies": {
