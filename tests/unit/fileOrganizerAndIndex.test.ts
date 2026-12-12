@@ -8,6 +8,7 @@ import {
   buildCourseIndexMarkdown,
   buildMasterIndexAndManifest,
 } from '../../src/core/indexGenerator';
+import { MAX_LOCAL_RELATIVE_PATH_LENGTH } from '../../src/shared/constants';
 import { clearAllDbStores, recordCandidateCopy } from '../../src/shared/db';
 import type { DiscoveredCourse, DiscoveredItem, SyncJournalEntry } from '../../src/shared/types';
 import { FsaaAdapter } from '../../src/storage/fsaaAdapter';
@@ -65,7 +66,7 @@ describe('fileOrganizer, indexGenerator & FsaaAdapter data-loss safety', () => {
       preset: 'clean_mirror',
       candidateNumber: '',
       allyAlwaysKeepCopy: false,
-      maxRelativePathLength: 130,
+      maxRelativePathLength: MAX_LOCAL_RELATIVE_PATH_LENGTH,
       maxSegmentLength: 65,
     });
     const planRes = organizeItemPath({
@@ -76,7 +77,7 @@ describe('fileOrganizer, indexGenerator & FsaaAdapter data-loss safety', () => {
       preset: 'clean_mirror',
       candidateNumber: '',
       allyAlwaysKeepCopy: false,
-      maxRelativePathLength: 130,
+      maxRelativePathLength: MAX_LOCAL_RELATIVE_PATH_LENGTH,
       maxSegmentLength: 65,
     });
 
@@ -190,5 +191,197 @@ describe('fileOrganizer, indexGenerator & FsaaAdapter data-loss safety', () => {
     ).rejects.toThrow('Disk full');
     expect(abortSpy).toHaveBeenCalledTimes(1);
     expect(closeSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe('organizeItemPath: smart_hierarchy', () => {
+  const basc: DiscoveredCourse = {
+    ...sampleCourse,
+    id: 1,
+    fullname: 'BASC0047: Machine Reasoning 26/27',
+    codes: ['BASC0047'],
+    primaryCode: 'BASC0047',
+    cleanTitle: 'Machine Reasoning',
+  };
+  const ROOT = '2026-27/BASC0047 - Machine Reasoning';
+  const mk = (over: Partial<DiscoveredItem>): DiscoveredItem => ({
+    resourceKey: 'rid:1',
+    rid: '1',
+    courseId: 1,
+    sectionNumber: 3,
+    sectionTitle: 'Week 3: Propositional Logic',
+    kind: 'resource',
+    activityName: 'Lecture 3',
+    folderName: null,
+    subfolderSegments: [],
+    url: 'https://moodle.ucl.ac.uk/mod/resource/view.php?id=1',
+    allyContentHash: null,
+    ...over,
+  });
+  const plan = (
+    item: DiscoveredItem,
+    resolvedFilename: string,
+    extra: Partial<Parameters<typeof organizeItemPath>[0]> = {}
+  ) =>
+    organizeItemPath({
+      course: basc,
+      courseRootFolder: ROOT,
+      item,
+      resolvedFilename,
+      preset: 'smart_hierarchy',
+      candidateNumber: '',
+      allyAlwaysKeepCopy: false,
+      maxRelativePathLength: 130,
+      maxSegmentLength: 65,
+      ...extra,
+    });
+
+  it('lectures go to 01 Lectures/<Week NN - Topic> and report the section folder', () => {
+    const p = plan(mk({}), 'L3_prop_logic_v2_FINAL.pptx', { normalizeFilenames: true });
+    expect(p.relativePath).toBe(`${ROOT}/01 Lectures/Week 03 - Propositional Logic/Lecture 03.pptx`);
+    expect(p.sectionFolderName).toBe('Week 03 - Propositional Logic');
+    expect(p.allyPdfRelativePath).toBe(`${ROOT}/01 Lectures/Week 03 - Propositional Logic/Lecture 03.pdf`);
+  });
+
+  it('uses the activity title when normalizing a resource and the raw name otherwise', () => {
+    const item = mk({ activityName: 'L3 Propositional logic File' });
+    expect(plan(item, 'L3_prop_logic_v2_FINAL.pptx', { normalizeFilenames: true }).filename).toBe(
+      'Lecture 03 - Propositional logic.pptx'
+    );
+    expect(plan(item, 'L3_prop_logic_v2_FINAL.pptx').filename).toBe('L3_prop_logic_v2_FINAL.pptx');
+  });
+
+  it('a pinned section folder wins over a renamed Moodle section title', () => {
+    const p = plan(mk({ sectionTitle: 'Week 3 - UPDATED PLEASE READ!!!' }), 'slides.pdf', {
+      pinnedSectionFolderName: 'Week 03 - Propositional Logic',
+    });
+    expect(p.directoryPath).toBe(`${ROOT}/01 Lectures/Week 03 - Propositional Logic`);
+    expect(p.sectionFolderName).toBe('Week 03 - Propositional Logic');
+  });
+
+  it('keeps a Moodle lab folder together under 03 Labs & Data with its subfolders', () => {
+    const lab = mk({ kind: 'folder_file', folderName: 'Lab 01', sectionNumber: 1, sectionTitle: 'Week 1: Foundations' });
+    expect(plan({ ...lab, activityName: 'Guide.pdf' }, 'Guide.pdf').relativePath).toBe(
+      `${ROOT}/03 Labs & Data/Week 01 - Foundations/Lab 01/Guide.pdf`
+    );
+    expect(
+      plan({ ...lab, activityName: 'raw.csv', subfolderSegments: ['data', 'raw'] }, 'raw.csv', { normalizeFilenames: true })
+        .relativePath
+    ).toBe(`${ROOT}/03 Labs & Data/Week 01 - Foundations/Lab 01/data/raw/raw.csv`);
+  });
+
+  it('readings: by_week uses the section folder, flat_tagged prefixes the week', () => {
+    const r = mk({ activityName: 'Essential reading: Pearl 2018' });
+    expect(plan(r, 'pearl.pdf').relativePath).toBe(`${ROOT}/02 Readings/Week 03 - Propositional Logic/pearl.pdf`);
+    const flat = plan(r, 'pearl.pdf', { readingsLayout: 'flat_tagged' });
+    expect(flat.relativePath).toBe(`${ROOT}/02 Readings/W03 - pearl.pdf`);
+    expect(flat.sectionFolderName).toBeNull();
+    const general = mk({ kind: 'folder_file', sectionNumber: 0, sectionTitle: 'General', folderName: 'Reading List', activityName: 'a.pdf' });
+    expect(plan(general, 'a.pdf').relativePath).toBe(`${ROOT}/02 Readings/Reading List/a.pdf`);
+    expect(plan(general, 'a.pdf', { readingsLayout: 'flat_tagged' }).relativePath).toBe(`${ROOT}/02 Readings/a.pdf`);
+  });
+
+  it('assessments: assignment folder, Feedback/ and Solutions/ children, candidate copy', () => {
+    const intro = mk({ kind: 'assign_intro', folderName: 'Coursework 1', activityName: 'Coursework 1 - Week1_homework_blank.Rmd' });
+    const p = plan(intro, 'Week1_homework_blank.Rmd', { candidateNumber: 'ABCD1', normalizeFilenames: true });
+    expect(p.relativePath).toBe(`${ROOT}/04 Assessments/Coursework 1/Week1_homework_blank.Rmd`);
+    expect(p.isHomeworkBlankTemplate).toBe(true);
+    expect(p.candidateCopyRelativePath).toBe(`${ROOT}/04 Assessments/Coursework 1/ABCD1_Week1_homework_blank.Rmd`);
+    expect(p.sectionFolderName).toBeNull();
+
+    const fb = mk({ kind: 'assign_feedback', folderName: 'Coursework 1', activityName: 'Coursework 1 - Marked_CW1.pdf' });
+    expect(plan(fb, 'Marked_CW1.pdf').relativePath).toBe(`${ROOT}/04 Assessments/Coursework 1/Feedback/Marked_CW1.pdf`);
+
+    const sol = mk({ sectionNumber: 2, sectionTitle: 'Week 2', activityName: 'Problem Set 2 Solutions File' });
+    expect(plan(sol, 'ps2_solutions.pdf').relativePath).toBe(`${ROOT}/04 Assessments/Problem Set 2/Solutions/ps2_solutions.pdf`);
+    const ps = mk({ sectionNumber: 2, sectionTitle: 'Week 2', activityName: 'Problem Set 2 File' });
+    expect(plan(ps, 'ps2.pdf').relativePath).toBe(`${ROOT}/04 Assessments/Problem Set 2/ps2.pdf`);
+  });
+
+  it('assessment sections keep their resources in one unit folder', () => {
+    const a = mk({ sectionNumber: 9, sectionTitle: 'Coursework 1', activityName: 'Brief' });
+    const p = plan(a, 'brief.pdf');
+    expect(p.relativePath).toBe(`${ROOT}/04 Assessments/Coursework 1/brief.pdf`);
+    expect(p.sectionFolderName).toBe('Coursework 1');
+  });
+
+  it('exams use the folder name or section; course info has no L4', () => {
+    const exam = mk({ kind: 'folder_file', folderName: 'Past Papers', activityName: '2025.pdf', sectionNumber: 11, sectionTitle: 'Exam preparation' });
+    expect(plan(exam, '2025 Exam Paper.pdf').relativePath).toBe(`${ROOT}/05 Exams & Revision/Past Papers/2025 Exam Paper.pdf`);
+    const rev = mk({ sectionNumber: 10, sectionTitle: 'Week 10: Revision', activityName: 'Summary' });
+    expect(plan(rev, 'summary.pdf').relativePath).toBe(`${ROOT}/05 Exams & Revision/Week 10 - Revision/summary.pdf`);
+    const info = mk({ sectionNumber: 0, sectionTitle: 'General', activityName: 'Module Syllabus File' });
+    const p = plan(info, 'BASC0047_syllabus_2026-27.pdf', { normalizeFilenames: true });
+    expect(p.relativePath).toBe(`${ROOT}/00 Course Info/Module Syllabus.pdf`);
+    expect(p.sectionFolderName).toBeNull();
+  });
+
+  it('section 0 lectures skip the L4 level', () => {
+    expect(plan(mk({ sectionNumber: 0, sectionTitle: 'General', activityName: 'Welcome' }), 'welcome.pdf').relativePath).toBe(
+      `${ROOT}/01 Lectures/welcome.pdf`
+    );
+  });
+
+  it('never truncates year/term/course/bucket segments, shrinks the topic first', () => {
+    const root = '2026-27/Term 1/BASC0047 - Machine Reasoning';
+    const item = mk({
+      kind: 'folder_file',
+      folderName: 'Lab 01 with an unusually long folder name here',
+      activityName: 'x.pdf',
+      sectionTitle: 'Week 3: An extremely long topic title that goes on and on',
+      subfolderSegments: [],
+    });
+    const p = organizeItemPath({
+      course: basc,
+      courseRootFolder: root,
+      item,
+      resolvedFilename: 'some long lab instructions document name.pdf',
+      preset: 'smart_hierarchy',
+      candidateNumber: '',
+      allyAlwaysKeepCopy: false,
+      maxRelativePathLength: 114,
+      maxSegmentLength: 65,
+    });
+    expect(p.relativePath.length).toBeLessThanOrEqual(114);
+    expect(p.relativePath.startsWith(`${root}/03 Labs & Data/Week 03`)).toBe(true);
+    expect(p.directoryPath.split('/').slice(0, 4)).toEqual(['2026-27', 'Term 1', 'BASC0047 - Machine Reasoning', '03 Labs & Data']);
+    expect(p.relativePath.endsWith('.pdf')).toBe(true);
+  });
+
+  it('clean_mirror: normalizeFilenames only changes the filename', () => {
+    const root = buildCourseRootFolder(sampleCourse, 'clean_mirror', 1, 0);
+    const item = mk({ courseId: 62594, sectionNumber: 4, sectionTitle: 'Week 4', activityName: 'Slides File' });
+    const base = {
+      course: sampleCourse,
+      courseRootFolder: root,
+      item,
+      resolvedFilename: 'PALS0045_lec4_mixed_models_FINAL.pptx',
+      preset: 'clean_mirror' as const,
+      candidateNumber: '',
+      allyAlwaysKeepCopy: false,
+      maxRelativePathLength: 130,
+      maxSegmentLength: 65,
+    };
+    const off = organizeItemPath(base);
+    const on = organizeItemPath({ ...base, normalizeFilenames: true });
+    expect(off.relativePath).toBe(`${root}/04_Week 4/PALS0045_lec4_mixed_models_FINAL.pptx`);
+    expect(on.relativePath).toBe(`${root}/04_Week 4/Lecture 04 - Mixed Models.pptx`);
+    expect(on.sectionFolderName).toBeNull();
+  });
+
+  it('ucl_strict ignores normalizeFilenames', () => {
+    const item = mk({ courseId: 62594, sectionNumber: 5, sectionTitle: 'Week 5' });
+    const base = {
+      course: sampleCourse,
+      courseRootFolder: '01_PALS0045_Intermediate',
+      item,
+      resolvedFilename: 'PALS0045 Week 5.pptx',
+      preset: 'ucl_strict' as const,
+      candidateNumber: '',
+      allyAlwaysKeepCopy: false,
+      maxRelativePathLength: 130,
+      maxSegmentLength: 65,
+    };
+    expect(organizeItemPath({ ...base, normalizeFilenames: true }).relativePath).toBe(organizeItemPath(base).relativePath);
   });
 });

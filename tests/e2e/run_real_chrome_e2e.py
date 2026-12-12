@@ -91,6 +91,15 @@ def get_progress(page) -> dict:
     return res
 
 
+# New-install default layout: smart_hierarchy + pdf_unified + normalizeFilenames, Downloads destination.
+# Course 101 ("BASC0047: Machine Reasoning 26/27") lands in 2026-27/BASC0047 - Machine Reasoning/.
+DEFAULT_SUBFOLDER = "UCL_Moodle_Sync"
+COURSE_ROOT = f"{DEFAULT_SUBFOLDER}/2026-27/BASC0047 - Machine Reasoning"
+LECTURES_WEEK1 = f"{COURSE_ROOT}/01 Lectures/Week 01 - Foundations"
+LABS_DIR = f"{COURSE_ROOT}/03 Labs & Data"
+ASSESSMENTS_DIR = f"{COURSE_ROOT}/04 Assessments"
+
+
 def wait_for_sync_status(
     page,
     expected_statuses: set[str],
@@ -274,7 +283,7 @@ def main():
             assert disk0 == {}, f"Scan Preview must download ZERO files! got={disk0}"
             record("E2E-4", "Real-Chrome Scan Preview (Zero Downloads)", f"previewItems={len(preview)}, diskFiles=0")
 
-            # E2E-5: Day 1 Full Real Sync -> Mode B Downloads + REAL 12 MiB OPFS Spooling + Ally 202->200 + Nested Folder + Coursework + Book Ch2!
+            # E2E-5: Day 1 Full Real Sync with the new default layout (Downloads + smart_hierarchy + pdf_unified + tidy names) + Ally-first 202->200 + Nested Folder + Coursework + Book Ch2
             prev_fin = scan_state["progress"].get("finishedAt")
             t0 = time.time()
             popup.click("button:has-text('Sync Now')")
@@ -290,30 +299,45 @@ def main():
                     """() => new Promise(r => chrome.downloads.search({}, items => r(items.map(i => ({id: i.id, filename: i.filename, state: i.state, error: i.error})))))"""
                 )
                 raise AssertionError(f"DL_DIR empty! chrome.downloads.search={dl_items}")
-            # Verify real files exist on disk with valid headers & exact 12 MiB SHA-256!
-            found_deck_a_ally = [k for k in disk1 if k.endswith("DeckA.pdf")]
-            found_deck_b_pdf = [k for k in disk1 if k.endswith("DeckB.pdf")]
-            found_big_12m = [k for k in disk1 if k.endswith("Large_12MiB_Deck.pptx")]
-            found_nested = [k for k in disk1 if "Lab1/SubA/notes.pdf" in k]
-            found_cw = [k for k in disk1 if k.endswith("cw1_brief.pdf")]
-            found_book_csv = [k for k in disk1 if k.endswith("experiment_data.csv")]
-            found_huge_mp4 = [k for k in disk1 if k.endswith(".mp4")]
-            assert found_deck_a_ally, f"Missing Ally PDF DeckA.pdf in {list(disk1)}"
-            assert found_deck_b_pdf, f"Missing native DeckB.pdf in {list(disk1)}"
-            assert found_big_12m, f"Missing 12 MiB OPFS deck in {list(disk1)}"
-            assert found_nested, f"Missing nested folder notes.pdf in {list(disk1)}"
-            assert found_cw, f"Missing mod_coursework cw1_brief.pdf in {list(disk1)}"
-            assert found_book_csv, f"Missing Book ch2 experiment_data.csv in {list(disk1)}"
+            # Verify the default smart_hierarchy + pdf_unified layout on real disk
+            deck_a_pdf = f"{LECTURES_WEEK1}/Deck A.pdf"
+            assert deck_a_pdf in disk1, f"Missing Ally PDF {deck_a_pdf} in {sorted(disk1)}"
+            with open(os.path.join(DL_DIR, deck_a_pdf), "rb") as f:
+                assert f.read(5) == b"%PDF-", "Deck A.pdf is not a PDF"
+            # pdf_unified: no Office originals anywhere (DeckA/12 MiB deck -> Ally PDF, DeckB -> lecturer PDF)
+            found_pptx = [k for k in disk1 if k.lower().endswith(".pptx")]
+            assert not found_pptx, f"pdf_unified must not keep .pptx originals: {found_pptx}"
+            # DeckB: only the lecturer's native PDF (its .pptx is merged into it, never downloaded)
+            found_deck_b_pdf = [
+                k for k in disk1
+                if k.startswith(f"{LECTURES_WEEK1}/") and os.path.basename(k).lower().startswith("deck b") and k.endswith(".pdf")
+            ]
+            assert len(found_deck_b_pdf) == 1, f"Expected exactly one native Deck B PDF in {LECTURES_WEEK1}: {sorted(disk1)}"
+            # 12 MiB deck: Ally succeeds for hash_big12, so it is saved as a PDF only (the 12 MiB PPTX is
+            # never written here; the OPFS >10 MiB spooling SHA check runs in E2E-7 with originals kept)
+            found_big_pdf = [
+                k for k in disk1
+                if k.startswith(f"{LECTURES_WEEK1}/") and "12mib" in os.path.basename(k).lower() and k.endswith(".pdf")
+            ]
+            assert found_big_pdf, f"Missing 12 MiB deck Ally PDF in {LECTURES_WEEK1}: {sorted(disk1)}"
+            found_nested = [
+                k for k in disk1 if k.startswith(f"{LABS_DIR}/") and k.lower().endswith("/lab1/suba/notes.pdf")
+            ]
+            assert found_nested, f"Missing nested lab notes under {LABS_DIR}/.../Lab1/SubA/: {sorted(disk1)}"
+            found_cw = [k for k in disk1 if k.startswith(f"{ASSESSMENTS_DIR}/") and k.endswith(".pdf") and "brief" in k.lower()]
+            assert found_cw, f"Missing coursework brief under {ASSESSMENTS_DIR}/: {sorted(disk1)}"
+            found_book_csv = [k for k in disk1 if k.startswith(f"{LABS_DIR}/") and k.endswith("/experiment_data.csv")]
+            assert found_book_csv, f"Missing book csv (original name) under {LABS_DIR}/: {sorted(disk1)}"
+            found_huge_mp4 = [k for k in disk1 if k.lower().endswith(".mp4")]
             assert not found_huge_mp4, "150 MiB video guardrail failed!"
-
-            actual_12m_sha = sha256_file(os.path.join(DL_DIR, found_big_12m[0]))
-            expected_12m_sha = ctrl_state()["expected_12mib_sha256"]
-            assert actual_12m_sha == expected_12m_sha, "12 MiB OPFS-spooled PPTX SHA-256 mismatch!"
+            stray = [k for k in disk1 if not k.startswith(f"{COURSE_ROOT}/")]
+            assert not stray, f"Files outside {COURSE_ROOT}/: {stray}"
 
             # Verify Ally was NOT called for DeckB (native PDF sibling deduplication!)
             ally_polls = ctrl_state()["ally_polls"]
             assert not any("hash_deckB" in k for k in ally_polls), f"DeckB should skip Ally! polls={ally_polls}"
             assert any("hash_deckA" in k for k in ally_polls), f"DeckA must call Ally! polls={ally_polls}"
+            assert any("hash_big12" in k for k in ally_polls), f"12 MiB deck must call Ally! polls={ally_polls}"
 
             # Verify 0 orphaned OPFS temp files AND Offscreen auto-closes cleanly within 7s!
             time.sleep(6.5)
@@ -331,8 +355,8 @@ def main():
             assert len(opfs_left) == 0, f"Orphaned OPFS temp files leaked: {opfs_left}"
             record(
                 "E2E-5",
-                "Day 1 Full Sync (Downloads + 12 MiB OPFS + Ally + Coursework + Book + 5s Offscreen Close)",
-                f"{len(disk1)} real disk files, 12 MiB SHA-256 matched, 0 OPFS leaks, Offscreen auto-closed in {day1_sec:.1f}s",
+                "Day 1 Full Sync (Default smart_hierarchy + pdf_unified layout, Ally-first PDFs, Coursework + Book + 5s Offscreen Close)",
+                f"{len(disk1)} real disk files under {COURSE_ROOT}/, 0 .pptx, 0 OPFS leaks, Offscreen auto-closed in {day1_sec:.1f}s",
             )
 
             # E2E-6: Day 2 Append-Only Zero-Overwrite (student edits file + server changes ETag -> 0 overwrites, 0 resource GETs!)
@@ -353,6 +377,7 @@ def main():
             record("E2E-6", "Day 2 Append-Only Zero-Overwrite & Zero Re-Probe", f"student edits untouched, 0 synced-file GETs (only skipped probes={counts})")
 
             # E2E-7: UCL Strict Mode + Destination Switch Journal Reset + Create-Once Candidate Copy + INDEX.md
+            # + REAL 12 MiB OPFS spooling (originals kept, so the 12 MiB PPTX is actually downloaded)
             ctrl_reset("normal")
             popup.evaluate(
                 """() => new Promise(r => chrome.runtime.sendMessage({
@@ -362,7 +387,7 @@ def main():
                         namingPreset: 'ucl_strict',
                         generateIndexMd: true,
                         candidateNumber: 'ABCD1',
-                        allyEnabled: false,
+                        fileFormatMode: 'originals_only',
                     }
                 }, r))"""
             )
@@ -377,6 +402,22 @@ def main():
             assert "99_System_and_Reports/00_COURSE_MATERIALS_MASTER_MANIFEST.md" in strict_files
             assert not any("/Week_01_Foundati/" in k for k in strict_files), f"Week folder split detected: {list(strict_files)}"
             assert any("/Week_01_Foundations/" in k and k.endswith("_notes.pdf") for k in strict_files), f"Nested lab file not under intact Week_01_Foundations: {list(strict_files)}"
+            assert any(k.startswith("01_BASC0047_") for k in strict_files), f"ucl_strict numbered course root missing: {list(strict_files)}"
+            found_big_12m = [k for k in strict_files if k.endswith("Large_12MiB_Deck.pptx")]
+            assert found_big_12m, f"Missing 12 MiB OPFS-spooled deck in {list(strict_files)}"
+            assert strict_files[found_big_12m[0]] == 12 * 1024 * 1024, "12 MiB deck size mismatch"
+            actual_12m_sha = sha256_file(os.path.join(DL_DIR, "UCL_Strict_E2E", found_big_12m[0]))
+            expected_12m_sha = ctrl_state()["expected_12mib_sha256"]
+            assert actual_12m_sha == expected_12m_sha, "12 MiB OPFS-spooled PPTX SHA-256 mismatch!"
+            opfs_left_strict = popup.evaluate(
+                """async () => {
+                    const root = await navigator.storage.getDirectory();
+                    const names = [];
+                    for await (const k of root.keys()) names.push(k);
+                    return names;
+                }"""
+            )
+            assert len(opfs_left_strict) == 0, f"Orphaned OPFS temp files leaked after 12 MiB spool: {opfs_left_strict}"
 
             # Edit Candidate Copy and run Force Verify with v2 template -> Candidate Copy MUST stay untouched!
             cand_abs = os.path.join(DL_DIR, "UCL_Strict_E2E", cand_rel[0])
@@ -394,7 +435,7 @@ def main():
             )
             strict_verify_state = wait_for_sync_status(popup, {"up_to_date"}, timeout_s=45, prev_finished_at=prev_fin)
             assert open(cand_abs, "rb").read() == b"# GRADED STUDENT SOLUTION DO NOT OVERWRITE"
-            record("E2E-7", "UCL Strict Mode + Destination Reset + Candidate Copy Lock + INDEX.md", f"{len(strict_files)} strict files, {os.path.basename(cand_rel[0])} immutable, Week_01_Foundations unsplit")
+            record("E2E-7", "UCL Strict Mode + Destination Reset + Candidate Copy Lock + INDEX.md + 12 MiB OPFS", f"{len(strict_files)} strict files, 12 MiB SHA-256 matched, {os.path.basename(cand_rel[0])} immutable, Week_01_Foundations unsplit")
 
             # E2E-8: Session Expiry (302 -> login.microsoftonline.com) -> Login Needed Banner
             ctrl_reset("login_302")
@@ -475,7 +516,7 @@ def main():
                             googleConnectedEmail: 'e2e@ucl.ac.uk',
                             googleDriveFolderId: 'root-drive-folder',
                             googleDriveFolderName: 'UCL_Moodle_Sync',
-                            allyEnabled: false,
+                            fileFormatMode: 'originals_only',
                         }
                     }, r));
                 }"""
@@ -517,6 +558,7 @@ def main():
                         destinationMode: 'downloads',
                         downloadsSubfolder: 'UCL_Stress_50',
                         namingPreset: 'clean_mirror',
+                        // Legacy flag on purpose: the SW must translate it to fileFormatMode 'originals_only'
                         allyEnabled: false,
                         generateIndexMd: false,
                     }

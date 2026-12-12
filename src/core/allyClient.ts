@@ -302,10 +302,12 @@ export function isAllyConvertibleExtension(extWithDot: string): boolean {
 export function normalizeStemForNativePdfMatch(filename: string): string {
   const dot = filename.lastIndexOf('.');
   const base = (dot > 0 ? filename.slice(0, dot) : filename).trim().toLowerCase();
-  return base
-    .replace(/[\s_-]+(slides?|pdf)$/i, '')
-    .replace(/[^a-z0-9]+/g, ' ')
+  const stem = base
+    .replace(/[\s_-]+(slides?|pdf)$/iu, '')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
     .trim();
+  // A stem with no letters at all (`1`, `2024`) carries no identity: `강의1` vs `과제1` must never pair.
+  return /\p{L}/u.test(stem) ? stem : '';
 }
 
 export function hasMatchingNativePdf(officeFilename: string, sectionNativePdfFilenames: string[]): boolean {
@@ -319,6 +321,100 @@ export function hasMatchingNativePdf(officeFilename: string, sectionNativePdfFil
     }
     return normalizeStemForNativePdfMatch(pdfName) === targetStem;
   });
+}
+
+/** One side of a PDF-unification pair check (Moodle file name + activity link text + container). */
+export interface SameContentFile {
+  /** Name Moodle served, including extension. */
+  filename: string;
+  activityName: string;
+  /** Moodle folder / assignment container (null = directly in the section). */
+  folderName: string | null;
+  /** Activity-name matching is only trusted between two plain `/mod/resource` items when provided. */
+  kind?: string;
+  /** Moodle sub-folder path inside `folderName` (from `DiscoveredItem.subfolderSegments`). */
+  subfolderPath?: string | null;
+}
+
+/** PDFs that are companions to a deck rather than an export of it (never treated as the same content). */
+const COMPANION_PDF_WORDS_RE =
+  /\b(notes?|handouts?|study\s?guides?|answers?|solutions?|rubrics?|questions?|worksheets?|transcripts?)\b/i;
+
+function companionWordsText(text: string): string {
+  return text.replace(/[_.+\-]+/g, ' ');
+}
+
+/** Moodle activity name without format labels (`(PDF)`, `(PowerPoint)`, `pptx version`, `slides`) or accesshide ` File`. */
+export function normalizeActivityNameForPdfMatch(name: string): string {
+  let t = name.replace(/\s+/g, ' ').trim();
+  t = t.replace(/\s+(?:File|URL|Folder|Page)$/, '');
+  t = t.toLowerCase();
+  t = t.replace(/\.(?:pdf|pptx?|pptm|ppsx?|docx?|docm)$/, '');
+  const FORMAT = '(?:pdf|pptx?|pptm|ppsx?|docx?|docm|powerpoint|word|keynote)';
+  t = t.replace(new RegExp(`[([]\\s*${FORMAT}(?:\\s+(?:version|format|file|slides?))?\\s*[)\\]]`, 'g'), ' ');
+  t = t.replace(new RegExp(`\\b${FORMAT}\\s+(?:version|format|file)\\b`, 'g'), ' ');
+  t = t.replace(new RegExp(`\\b(?:as|in)\\s+${FORMAT}\\b`, 'g'), ' ');
+  t = t.replace(new RegExp(`\\b${FORMAT}\\b`, 'g'), ' ');
+  t = t.replace(/\b(?:slides?|slide\s+deck)\b/g, ' ');
+  return t.replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+
+/**
+ * True when an Office file and a lecturer PDF in the SAME Moodle section are the same document, so only
+ * the PDF needs to be kept. Conservative by design: a missed duplicate is better than a lost document.
+ * - Both must sit in the same container (`folderName`, null == null).
+ * - PDFs named like companion material (notes, handout, solutions, questions, ...) never match.
+ * - Match on normalized filename stems, or on normalized activity names (plain resources only).
+ */
+function companionWordSet(text: string): Set<string> {
+  const out = new Set<string>();
+  const re = new RegExp(COMPANION_PDF_WORDS_RE.source, 'gi');
+  for (const m of companionWordsText(text).matchAll(re)) {
+    out.add(m[1].toLowerCase().replace(/\s+/g, '').replace(/s$/, ''));
+  }
+  return out;
+}
+
+function companionWordsOf(file: SameContentFile): Set<string> {
+  return new Set([
+    ...companionWordSet(file.filename.replace(/\.[^.]+$/, '')),
+    ...companionWordSet(file.activityName ?? ''),
+  ]);
+}
+
+/**
+ * True when either side carries a companion word (notes, handout, solutions, ...) the other side does not
+ * share: `Lecture 3.pptx` vs `Lecture 3 Notes.pdf` (or `Lecture 3 Notes.docx` vs `Lecture 3.pdf`) are
+ * different documents, while `Lecture 3 Notes.docx` vs `Lecture 3 Notes.pdf` are the same one.
+ */
+function hasUnsharedCompanionWord(office: SameContentFile, pdf: SameContentFile): boolean {
+  const a = companionWordsOf(office);
+  const b = companionWordsOf(pdf);
+  if (a.size !== b.size) return true;
+  for (const w of a) if (!b.has(w)) return true;
+  return false;
+}
+
+export function isSameContentPair(office: SameContentFile, pdf: SameContentFile): boolean {
+  if ((office.folderName ?? null) !== (pdf.folderName ?? null)) return false;
+  if ((office.subfolderPath ?? '') !== (pdf.subfolderPath ?? '')) return false;
+  if (!/\.pdf$/i.test(pdf.filename)) return false;
+  if (hasUnsharedCompanionWord(office, pdf)) return false;
+  // PDFs named like companion material never stand in for a deck, even when the Office name shares the word
+  const pdfStemText = companionWordsText(pdf.filename.replace(/\.pdf$/i, ''));
+  if (COMPANION_PDF_WORDS_RE.test(pdfStemText)) return false;
+
+  const officeStem = normalizeStemForNativePdfMatch(office.filename);
+  if (officeStem && officeStem === normalizeStemForNativePdfMatch(pdf.filename)) return true;
+
+  const bothResources =
+    (office.kind === undefined || office.kind === 'resource') && (pdf.kind === undefined || pdf.kind === 'resource');
+  if (!bothResources) return false;
+  if (COMPANION_PDF_WORDS_RE.test(companionWordsText(pdf.activityName))) return false;
+  const a = normalizeActivityNameForPdfMatch(office.activityName);
+  const b = normalizeActivityNameForPdfMatch(pdf.activityName);
+  // Require a non-trivial name: generic labels (`Slides`, `File`) normalize to nothing
+  return a.length >= 3 && /\p{L}/u.test(a) && a === b;
 }
 
 export function resolveAllyContentHash(
@@ -453,6 +549,18 @@ export async function requestAllyTaggedPdfUrl(options: {
       const waitMs = parseRetryAfterMs(resp.headers.get('retry-after')) ?? computeBackoffMs(pollAttempt++);
       await sleep(Math.min(waitMs, Math.max(0, deadline - Date.now())), signal);
       continue;
+    }
+
+    if (resp.status === 413) {
+      return { ok: false, status: 'unsupported_too_large', reason: 'Ally rejected the file as too large (HTTP 413)' };
+    }
+
+    if (resp.status === 400 || resp.status === 415 || resp.status === 422) {
+      return {
+        ok: false,
+        status: 'failed_permanent',
+        reason: `Ally cannot convert this file (HTTP ${resp.status})`,
+      };
     }
 
     if (resp.status === 404 || resp.status >= 500) {

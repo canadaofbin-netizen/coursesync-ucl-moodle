@@ -3,16 +3,17 @@ import {
   ALARM_OFFLINE_RETRY,
   ALARM_WAKE_STABILIZE,
   AUTH_NOTIF_COOLDOWN_MS,
-  DEFAULT_CONFIG,
   INITIAL_PROGRESS,
   MOODLE_COURSES_URL,
   OFFSCREEN_IDLE_CLOSE_MS,
   STORAGE_KEYS,
 } from '../shared/constants';
+import { mergeCoursePreference, migrateConfig, resolveFormatPatch } from '../shared/configMigration';
 import { clearAllDbStores, clearDriveCacheStore, clearSyncCachesOnly } from '../shared/db';
 import { KEEPALIVE_PORT_NAME } from '../shared/messaging';
 import type {
   CoursePreference,
+  FileFormatMode,
   OffscreenCommand,
   OffscreenStartResponse,
   OffscreenSyncActiveResponse,
@@ -93,8 +94,9 @@ function isActiveStatus(status: SyncStatusCode): boolean {
 }
 
 /**
- * Shallow-merges per-course preference updates into the stored map. Courses not listed in
- * `updates` are untouched, so a partial map (or a stale engine snapshot) can't drop other edits.
+ * Merges per-course preference updates into the stored map. Courses not listed in `updates` are
+ * untouched, so a partial map (or a stale engine snapshot) can't drop other edits. Within a course,
+ * `undefined` keys are ignored and `sectionFolderNames` is merged per section.
  */
 export function mergeCoursePreferences(
   current: Record<number, CoursePreference>,
@@ -109,9 +111,29 @@ export function mergeCoursePreferences(
       courseId,
       enabled: defaultEnabled(courseId),
     };
-    next[courseId] = { ...base, ...update, courseId };
+    next[courseId] = mergeCoursePreference({ ...base, courseId }, update);
   }
   return next;
+}
+
+/**
+ * Completion notification text. In `pdf_unified` mode an Ally PDF replaces its original and is
+ * already counted as a new/updated file, so it is not listed again. In `keep_both` it is an extra
+ * file next to the original, so it is mentioned separately.
+ */
+export function buildCompletionMessage(
+  result: { newFilesCount: number; updatedFilesCount: number; allyPdfsCount: number },
+  mode: FileFormatMode
+): string {
+  const parts: string[] = [];
+  if (result.newFilesCount > 0) parts.push(`${result.newFilesCount} new`);
+  if (result.updatedFilesCount > 0) parts.push(`${result.updatedFilesCount} updated`);
+  const total = result.newFilesCount + result.updatedFilesCount;
+  let msg = parts.length ? `Synced ${parts.join(' and ')} ${total === 1 ? 'file' : 'files'}` : 'Sync complete';
+  if (mode === 'keep_both' && result.allyPdfsCount > 0) {
+    msg += `, plus ${result.allyPdfsCount} Ally ${result.allyPdfsCount === 1 ? 'PDF' : 'PDFs'}`;
+  }
+  return `${msg}.`;
 }
 
 function enqueue<T>(queueRef: 'config' | 'progress' | 'downloads', fn: () => Promise<T>): Promise<T> {
@@ -133,7 +155,7 @@ function enqueue<T>(queueRef: 'config' | 'progress' | 'downloads', fn: () => Pro
 async function loadConfig(): Promise<SyncConfig> {
   const res = await chrome.storage.local.get(STORAGE_KEYS.CONFIG);
   const saved = res[STORAGE_KEYS.CONFIG] as Partial<SyncConfig> | undefined;
-  return { ...DEFAULT_CONFIG, ...(saved ?? {}), schemaVersion: 1 };
+  return migrateConfig(saved);
 }
 
 async function saveConfig(patch: Partial<SyncConfig>): Promise<SyncConfig> {
@@ -143,11 +165,15 @@ async function saveConfig(patch: Partial<SyncConfig>): Promise<SyncConfig> {
       patch.scheduleJitterMinutes ??
       current.scheduleJitterMinutes ??
       generateScheduleJitterMinutes(); // Persisted per-install 0-10 min jitter
+    // `fileFormatMode` is the source of truth (invalid values ignored); a legacy patch that only flips
+    // the Ally flags is translated. The flags are always re-derived so they never contradict the mode.
+    const formatPatch = resolveFormatPatch(current, patch);
     const next: SyncConfig = {
       ...current,
       ...patch,
+      ...formatPatch,
       scheduleJitterMinutes: jitter,
-      schemaVersion: 1,
+      schemaVersion: 2,
     };
 
     const modeChanged = next.destinationMode !== current.destinationMode;
@@ -194,7 +220,7 @@ async function saveCoursePreferences(
         updates,
         (id) => inProgress.get(id) ?? false
       ),
-      schemaVersion: 1,
+      schemaVersion: 2,
     };
     await chrome.storage.local.set({ [STORAGE_KEYS.CONFIG]: next });
     return next;
@@ -865,6 +891,11 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
         const items = await chrome.downloads.search({ id: rawMsg.downloadId });
         return { exists: Boolean(items[0]?.exists) };
       }
+      case 'RPC_REMOVE_DOWNLOAD': {
+        // Retired: Downloads-mode files can't be read back to verify they weren't edited, and
+        // chrome.downloads.removeFile is irreversible, so the extension never deletes them.
+        return { ok: true, removed: false, reason: "Downloads folder can't confirm the file wasn't edited" };
+      }
       case 'RPC_GOOGLE_GET_TOKEN': {
         const config = await loadConfig();
         const token = await getGoogleAccessToken(config, rawMsg.interactive);
@@ -1028,7 +1059,7 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
               type: 'basic',
               iconUrl: chrome.runtime.getURL('icons/icon128.png'),
               title: 'CourseSync Complete',
-              message: `Synced ${rawMsg.result.newFilesCount} new, ${rawMsg.result.updatedFilesCount} updated, and ${rawMsg.result.allyPdfsCount} Ally PDFs.`,
+              message: buildCompletionMessage(rawMsg.result, config.fileFormatMode),
             });
           }
         }

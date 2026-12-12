@@ -302,9 +302,30 @@ function fitFileSegment(fileSegment: string, maxLen: number): string {
 }
 
 /** Shortens an already-sanitized directory segment to `maxLen` (never longer). */
+const WORD_BOUNDARY_CHARS = /[\s_\-.,;:&+]/;
+const TRAILING_SEPARATORS_RE = /[\s_\-.,;:&+]+$/;
+
+/**
+ * Cuts `segment` to at most `maxLen` at a word boundary (`Week 1 Homework Blank` rather than
+ * `Week 1 Homework Blan`) when that keeps at least half of the budget, and drops trailing separators.
+ */
+function cutAtWordBoundary(segment: string, maxLen: number): string {
+  let cut = truncateCodePoints(segment, maxLen);
+  const next = segment.charAt(cut.length);
+  if (next && !WORD_BOUNDARY_CHARS.test(next)) {
+    for (let i = cut.length - 1; i > 0; i--) {
+      if (!WORD_BOUNDARY_CHARS.test(cut.charAt(i))) continue;
+      const head = cut.slice(0, i).replace(TRAILING_SEPARATORS_RE, '');
+      if (head.length >= Math.ceil(maxLen / 2)) cut = head;
+      break;
+    }
+  }
+  return cut.replace(TRAILING_SEPARATORS_RE, '') || cut;
+}
+
 function trimDirSegment(segment: string, maxLen: number): string {
   if (segment.length <= maxLen) return segment;
-  const cut = truncateCodePoints(segment, maxLen);
+  const cut = cutAtWordBoundary(segment, maxLen);
   const trimmed = trimTail(cut) || cut.replace(/[. ]+$/g, '') || truncateCodePoints('Folder', maxLen);
   return neutralizeDangerousTail(guardReservedWithin(trimmed, '_dir', maxLen));
 }
@@ -350,45 +371,108 @@ export function sanitizePathSegment(
   return trimDirSegment(neutralizeDangerousTail(safeDir), maxLen) || 'Folder';
 }
 
+/** Room the course root always leaves for the folders below it (two 8-char folders + separators). */
+const ROOT_TAIL_RESERVE = 18;
+/** Room every folder level leaves for one more nested folder (8 chars + `/`). */
+const LEVEL_TAIL_RESERVE = 9;
+/** A folder level is kept only when at least this many characters fit. */
+const MIN_LEVEL_SEGMENT = 4;
+/** Shortest folder name that still keeps the nested-folder reserve below it. */
+const MIN_RESERVED_LEVEL_SEGMENT = 8;
+
+/** Shortens `segs` (deepest first, floors 16 -> 8 -> 4 -> 1) until the joined path fits `budget`. */
+function trimSegmentsDeepestFirst(input: string[], budget: number): string[] {
+  const segs = [...input];
+  const total = () => segs.join('/').length;
+  for (const floor of [16, 8, 4, 1]) {
+    for (let i = segs.length - 1; i >= 0 && total() > budget; i--) {
+      if (segs[i].length <= floor) continue;
+      segs[i] = trimDirSegment(segs[i], Math.max(floor, segs[i].length - (total() - budget)));
+    }
+    if (total() <= budget) break;
+  }
+  return segs;
+}
+
+/**
+ * Like `trimDirSegment`, but a `Label - Topic` folder whose topic would be cut to a stub
+ * (`Week 01 - F`) is cut back to its label (`Week 01`).
+ */
+function trimLabelledDirSegment(segment: string, maxLen: number): string {
+  const cut = trimDirSegment(segment, maxLen);
+  if (cut === segment) return cut;
+  const sep = cut.lastIndexOf(' - ');
+  if (sep > 0 && cut.length - (sep + 3) < 6) return trimDirSegment(cut.slice(0, sep), maxLen);
+  return cut;
+}
+
+/** Budget of the course root (protected leading segments) inside a directory budget. */
+function rootBudgetOf(dirBudget: number): number {
+  return Math.max(1, dirBudget - Math.min(ROOT_TAIL_RESERVE, Math.floor(dirBudget / 2)));
+}
+
+/** Directory budget used by `clampRelativePath` for a given total limit. */
+function directoryBudgetOf(maxTotalLength: number, maxSegmentLength: number, reservedFilenameLength: number): number {
+  const totalLimit = Math.max(1, maxTotalLength);
+  const reserve = Math.max(1, Math.min(reservedFilenameLength, maxSegmentLength, Math.floor((totalLimit - 1) / 2)));
+  return Math.max(1, totalLimit - 1 - reserve);
+}
+
 /**
  * Clamps directory segments so that the joined directory path fits `budget`. Depends ONLY on the
- * directory segments (never on the filename), so identical directory input always yields identical
- * output. Deepest segments are shortened first, and the leading `protectedLeading` segments (the
- * course root) are only shortened as a last resort.
+ * directory segments (never on the filename), and every folder's clamped value depends only on the
+ * folders ABOVE it plus the fixed budget, never on how deep the file sits:
+ * - The leading `protectedLeading` segments (course root) are clamped against their own fixed budget
+ *   using nothing but their own text, so every file of a course shares one identical root.
+ * - Each deeper level is kept as-is when it fits; a folder that does not fit is shortened (leaving a fixed
+ *   reserve for one nested folder) and when there is no room left the deepest folders are dropped rather
+ *   than shortening the folders above them. A week folder is therefore identical for files directly
+ *   inside it and for files in nested folders below it.
  */
 function clampDirectorySegments(dirs: string[], budget: number, protectedLeading: number): string[] {
-  const segs = [...dirs];
-  const total = () => segs.join('/').length;
-  if (total() <= budget) return segs;
+  const p = Math.min(Math.max(0, protectedLeading), dirs.length);
+  let segs = p > 0 ? trimSegmentsDeepestFirst(dirs.slice(0, p), rootBudgetOf(budget)) : [];
+  while (segs.length > 1 && segs.join('/').length > budget) segs.pop();
+  if (segs.length === 1 && segs[0].length > budget) segs = [trimDirSegment(segs[0], Math.max(1, budget))];
 
-  const firstTrimmable = Math.min(Math.max(0, protectedLeading), segs.length);
-  // Prefer shortening deep nested subfolders (e.g. Lab/Nested_Folder inside a Week folder) down
-  // to floor 8 before touching the parent category/week directories, so files inside a nested
-  // folder never split a week folder into two sibling directories.
-  const firstDeep = Math.min(firstTrimmable + 2, segs.length);
-  const ranges: Array<[number, number]> = [
-    [firstDeep, 16],
-    [firstDeep, 8],
-    [firstTrimmable, 16],
-    [firstTrimmable, 8],
-    [0, 16],
-    [firstTrimmable, 4],
-    [0, 8],
-    [0, 1],
-  ];
-  for (const [lowestIdx, floor] of ranges) {
-    for (let i = segs.length - 1; i >= lowestIdx && total() > budget; i--) {
-      if (segs[i].length <= floor) continue;
-      const excess = total() - budget;
-      segs[i] = trimDirSegment(segs[i], Math.max(floor, segs[i].length - excess));
+  for (let i = p; i < dirs.length; i++) {
+    const used = segs.join('/').length + (segs.length > 0 ? 1 : 0);
+    const room = budget - used;
+    // Every level leaves a fixed reserve for one nested folder, so Moodle subfolders below it are shortened
+    // (down to a small floor) instead of dropped. The reserve is fixed, so the value never depends on depth.
+    const withReserve = room - LEVEL_TAIL_RESERVE;
+    if (dirs[i].length <= withReserve) {
+      segs.push(dirs[i]);
+      continue;
     }
-    if (total() <= budget) return segs;
+    let allowed: number;
+    if (withReserve >= MIN_RESERVED_LEVEL_SEGMENT) allowed = withReserve;
+    // Nearly out of room: take at most half of what is left so a folder below can still get a few chars
+    else if (room >= MIN_LEVEL_SEGMENT) allowed = Math.min(room, Math.max(MIN_LEVEL_SEGMENT, Math.floor(room / 2)));
+    else break; // Absolute last resort: no character left for this folder, deeper folders are dropped
+    segs.push(trimLabelledDirSegment(dirs[i], allowed));
   }
-
-  // Absolute last resort (dozens of nested folders): drop the deepest folders.
-  while (segs.length > 1 && total() > budget) segs.pop();
-  if (total() > budget) segs[0] = trimDirSegment(segs[0], Math.max(1, budget));
+  if (segs.length === 0 && dirs.length > 0) segs = [trimDirSegment(dirs[0], Math.max(1, budget))];
   return segs;
+}
+
+/**
+ * The course root exactly as `clampRelativePath` will emit it for every file of that course under the
+ * given limits (callers use it for INDEX.md so the index lands in the same folder as the files).
+ */
+export function clampCourseRootFolder(
+  rootFolder: string,
+  maxTotalLength = MAX_LOCAL_RELATIVE_PATH_LENGTH,
+  maxSegmentLength = MAX_LOCAL_SEGMENT_LENGTH,
+  reservedFilenameLength = RESERVED_FILENAME_LENGTH
+): string {
+  const segs = rootFolder
+    .split('/')
+    .filter((s) => s && s !== '.' && s !== '..')
+    .map((seg) => sanitizePathSegment(seg, { maxLength: maxSegmentLength }));
+  if (segs.length === 0) return rootFolder;
+  const budget = directoryBudgetOf(maxTotalLength, maxSegmentLength, reservedFilenameLength);
+  return clampDirectorySegments(segs, budget, segs.length).join('/');
 }
 
 /**
@@ -425,11 +509,7 @@ export function clampRelativePath(
     .slice(0, fileIdx)
     .map((seg) => sanitizePathSegment(seg, { maxLength: maxSegmentLength }));
 
-  const reserve = Math.max(
-    1,
-    Math.min(reservedFilenameLength, maxSegmentLength, Math.floor((totalLimit - 1) / 2))
-  );
-  const dirBudget = Math.max(1, totalLimit - 1 - reserve);
+  const dirBudget = directoryBudgetOf(totalLimit, maxSegmentLength, reservedFilenameLength);
   const dirPath = clampDirectorySegments(dirs, dirBudget, protectedLeadingSegments).join('/');
   const fileBudget = Math.max(1, Math.min(maxSegmentLength, totalLimit - dirPath.length - 1));
   return `${dirPath}/${fitFileSegment(fileSeg, fileBudget)}`;

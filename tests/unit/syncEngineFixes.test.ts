@@ -409,7 +409,7 @@ describe('SyncEngine regression fixes', () => {
     expect(entry!.relativePath.startsWith(`${sent.assignedFolderName}/`)).toBe(true);
   });
 
-  it('includes `enabled` in the patch only for courses that had no stored preference', async () => {
+  it('never sends `enabled` in course preference patches (user toggles during a run are not clobbered)', async () => {
     const adapter = new InMemoryStorageAdapter();
     const fetchImpl = makeFetch({
       courses: [COURSE],
@@ -422,7 +422,6 @@ describe('SyncEngine regression fixes', () => {
     expect(updates).toHaveLength(1);
     expect(updates[0][COURSE.id]).toEqual({
       courseId: COURSE.id,
-      enabled: expect.any(Boolean),
       assignedFolderName: expect.any(String),
     });
   });

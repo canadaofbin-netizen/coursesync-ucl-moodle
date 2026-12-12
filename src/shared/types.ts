@@ -1,6 +1,31 @@
 export type DestinationMode = 'downloads' | 'local_fsaa' | 'google_drive';
 
-export type NamingPreset = 'clean_mirror' | 'ucl_strict';
+export type NamingPreset = 'clean_mirror' | 'ucl_strict' | 'smart_hierarchy';
+
+/**
+ * How Office lecture files (.pptx/.docx) relate to PDFs.
+ * - `pdf_unified`: same content is kept as exactly ONE PDF (lecturer PDF > Ally PDF > original as last resort).
+ * - `keep_both`: original + Ally `_Ally.pdf` copy (legacy `allyAlwaysKeepCopy: true`).
+ * - `originals_only`: no Ally conversion; every Moodle file is saved as uploaded.
+ */
+export type FileFormatMode = 'pdf_unified' | 'keep_both' | 'originals_only';
+
+/** `smart_hierarchy` L1 grouping: academic year only, or academic year + term. */
+export type YearGrouping = 'academic_year' | 'year_and_term';
+
+/** `smart_hierarchy` layout inside `02 Readings/`. */
+export type ReadingsLayout = 'by_week' | 'flat_tagged';
+
+export type CourseTerm = 'term_1' | 'term_2' | 'term_3' | 'full_year';
+
+/** Per-item outcome of PDF unification (absent on legacy journal entries). */
+export type PdfUnificationState =
+  | 'not_applicable'
+  | 'unified_by_native_pdf' // Office original intentionally NOT downloaded: lecturer PDF of same content exists
+  | 'unified_by_ally_pdf' // only the Ally PDF is stored at relativePath
+  | 'pdf_pending' // original stored temporarily until the Ally PDF can replace it
+  | 'original_kept_permanent' // no PDF obtainable (Ally disabled / too large / retries exhausted)
+  | 'replace_blocked'; // PDF obtained but the original could not be safely removed (both kept)
 
 export type RevisionCheckWindow = '30d' | 'all_active' | 'manual_only';
 
@@ -36,6 +61,12 @@ export interface CoursePreference {
   categoryOverride?: CourseCategoryType;
   customFolderName?: string;
   assignedFolderName?: string;
+  /** smart_hierarchy: manual term (null = auto-detect). */
+  termOverride?: CourseTerm | null;
+  /** smart_hierarchy: manual academic year in `YY/YY` form (null = auto-detect). */
+  academicYearOverride?: string | null;
+  /** smart_hierarchy: section number -> pinned folder name, fixed on first use so later Moodle renames never split a week. */
+  sectionFolderNames?: Record<number, string>;
 }
 
 export interface DiscoveredCourse {
@@ -51,10 +82,15 @@ export interface DiscoveredCourse {
   academicYear: string | null;
   cleanTitle: string;
   categoryType: CourseCategoryType;
+  /** Term parsed from the title (e.g. `(Term 1)`) before cleanTitle strips it. */
+  term?: CourseTerm | null;
+  /** Moodle course start/end (unix seconds), used to infer academic year & term. */
+  startDate?: number | null;
+  endDate?: number | null;
 }
 
 export interface SyncConfig {
-  schemaVersion: 1;
+  schemaVersion: 2;
   destinationMode: DestinationMode;
   downloadsSubfolder: string;
   fsaaFolderName: string | null;
@@ -78,6 +114,12 @@ export interface SyncConfig {
 
   namingPreset: NamingPreset;
   generateIndexMd: boolean;
+  /** Source of truth for PPT/PDF handling. `allyEnabled`/`allyAlwaysKeepCopy` are derived from it. */
+  fileFormatMode: FileFormatMode;
+  /** Clean up inconsistent lecturer file names (clean_mirror & smart_hierarchy; ucl_strict has its own scheme). */
+  normalizeFilenames: boolean;
+  yearGrouping: YearGrouping;
+  readingsLayout: ReadingsLayout;
   allyEnabled: boolean;
   allyAlwaysKeepCopy: boolean;
   candidateNumber: string;
@@ -139,6 +181,12 @@ export interface SyncJournalEntry {
   allyRetryCount: number;
   allyRelativePath: string | null;
   allySha256: string | null;
+  /** Destination id (Drive file id / Downloads id) of the Ally PDF, for verified-ownership deletion. */
+  allyRemoteId?: string | null;
+  /** Bytes of the Ally PDF as written (lets size-verifying destinations confirm ownership before deleting it). */
+  allyBytesWritten?: number | null;
+  /** PDF unification outcome (undefined on entries written before schema v2). */
+  pdfUnification?: PdfUnificationState;
   syncedAt: number;
   lastCheckedAt: number;
   remoteId?: string;
@@ -175,7 +223,7 @@ export interface ScanPreviewItem {
   filename: string;
   relativePath: string;
   kind: MoodleItemKind;
-  status: 'new' | 'modified' | 'exists' | 'skipped_media' | 'locked' | 'ally_pending';
+  status: 'new' | 'modified' | 'exists' | 'skipped_media' | 'locked' | 'ally_pending' | 'unified_pdf';
   willGenerateAllyPdf: boolean;
 }
 
@@ -241,6 +289,13 @@ export type SwRpcRequest =
       opfsTempName: string | null;
     }
   | { type: 'RPC_SEARCH_DOWNLOAD'; downloadId: number }
+  /** Deletes a file this extension downloaded (PDF unification). Answered with `{ ok, removed }`. */
+  | {
+      type: 'RPC_REMOVE_DOWNLOAD';
+      downloadId: number;
+      /** `<rootSubfolder>/<relativePath>`; the SW refuses unless the item's absolute filename ends with it. */
+      expectedPathSuffix: string;
+    }
   | { type: 'RPC_GOOGLE_GET_TOKEN'; interactive: boolean }
   | { type: 'RPC_GOOGLE_INVALIDATE_TOKEN'; token: string }
   | { type: 'RPC_NOTIFY_AUTH_REQUIRED'; reason: AuthRequiredReason; url: string; runId?: string }

@@ -1,4 +1,5 @@
 import {
+  ALLY_MAX_FILE_BYTES,
   ALLY_MAX_RETRY_SYNCS,
   COURSE_CATALOG_TTL_MS,
   INITIAL_PROGRESS,
@@ -17,10 +18,12 @@ import {
   recordCandidateCopy,
 } from '../shared/db';
 import type {
+  AllyPdfStatus,
   CourseCategoryType,
   CoursePreference,
   DiscoveredCourse,
   DiscoveredItem,
+  PdfUnificationState,
   SyncConfig,
   SyncJournalEntry,
   SyncProgressState,
@@ -31,8 +34,10 @@ import {
   DriveQuotaExceededError,
 } from '../storage/googleDriveAdapter';
 import {
+  type SameContentFile,
   hasMatchingNativePdf,
   isAllyConvertibleExtension,
+  isSameContentPair,
   mergeAllyContexts,
   refreshAllyCourseContext,
   requestAllyTaggedPdfUrl,
@@ -40,13 +45,16 @@ import {
 } from './allyClient';
 import { discoverEnrolledCourses } from './courseDiscovery';
 import { parseCourse } from './courseParser';
-import { clampRelativePath, splitFilenameExt } from './filenameResolver';
+import { clampCourseRootFolder, clampRelativePath, splitFilenameExt } from './filenameResolver';
 import {
+  type OrganizedFilePlan,
   buildCourseRootFolder,
   disambiguateCollisionPath,
   isLargeMediaSkipped,
   organizeItemPath,
 } from './fileOrganizer';
+import { mustKeepOriginalFilename } from './filenameNormalizer';
+import { buildSmartCourseRoot, resolveKnownAcademicYear, smartCourseSegmentMaxFor } from './smartHierarchy';
 import {
   buildCourseIndexMarkdown,
   buildMasterIndexAndManifest,
@@ -60,6 +68,7 @@ import {
 } from './sessionDetector';
 import {
   type CancellableStreamSource,
+  type OpenedDownloadStream,
   detectInPlaceRevision,
   openValidatedDownloadStream,
   probeResourceMetadata,
@@ -138,6 +147,53 @@ function deriveAllyPdfPathFromOriginal(
 }
 
 const CANDIDATE_TEMPLATE_BUFFER_CAP = 5 * 1024 * 1024;
+
+/** Error text safe for the user-visible log: drops URL query strings (presigned S3 signatures, tokens). */
+function redactUrlQueries(message: string): string {
+  return message.replace(/(https?:\/\/[^\s?#]+)[?#][^\s)]*/g, '$1');
+}
+
+function extOf(pathOrName: string): string {
+  return splitFilenameExt(pathOrName.slice(pathOrName.lastIndexOf('/') + 1)).ext.toLowerCase();
+}
+
+/**
+ * PDF unification applies to Ally-convertible lecture files only. Editable templates (blank / template /
+ * starter / worksheet / form) and assessment brief templates keep their original format, because a PDF
+ * cannot be filled in.
+ */
+function isPdfUnificationCandidate(resolvedFilename: string, activityName: string, org: OrganizedFilePlan): boolean {
+  if (!isAllyConvertibleExtension(extOf(resolvedFilename))) return false;
+  if (org.isHomeworkBlankTemplate || org.candidateCopyRelativePath) return false;
+  return !mustKeepOriginalFilename(resolvedFilename, activityName);
+}
+
+/** Ally failure journal update; a temporary original whose PDF can no longer be obtained becomes permanent. */
+function allyFailureEntry(entry: SyncJournalEntry, status: AllyPdfStatus, retryCount: number): SyncJournalEntry {
+  return {
+    ...entry,
+    allyPdfStatus: status,
+    allyRetryCount: retryCount,
+    ...(entry.pdfUnification === 'pdf_pending' && status !== 'pending_retry'
+      ? { pdfUnification: 'original_kept_permanent' as const }
+      : {}),
+  };
+}
+
+/** States whose stored copy the engine itself put there as a stand-in for a PDF (safe to replace). */
+const OWNED_REPLACEABLE_STATES: ReadonlySet<PdfUnificationState> = new Set<PdfUnificationState>([
+  'pdf_pending',
+  'unified_by_ally_pdf',
+  'original_kept_permanent',
+  'replace_blocked',
+]);
+
+/** Unification states whose stored file(s) may be replaced once a lecturer PDF of the same content appears. */
+const REPLACEABLE_BY_NATIVE_PDF: ReadonlySet<PdfUnificationState> = new Set<PdfUnificationState>([
+  'pdf_pending',
+  'unified_by_ally_pdf',
+  'original_kept_permanent',
+]);
 
 function abortReason(signal?: AbortSignal): unknown {
   return signal?.reason ?? new DOMException('Aborted', 'AbortError');
@@ -368,6 +424,8 @@ export class SyncEngine {
     const { config, adapter } = this.deps;
     const { mode, signal, forceVerify = false, forceRebuildIndex = false } = options;
     this.lastRunHadNetworkError = false;
+    // PDF unification: same content is kept as ONE PDF (lecturer PDF > Ally PDF > original as last resort)
+    const unify = config.fileFormatMode === 'pdf_unified' && config.allyEnabled && !config.allyAlwaysKeepCopy;
 
     const progress: SyncProgressState = {
       ...INITIAL_PROGRESS,
@@ -459,7 +517,8 @@ export class SyncEngine {
     // never shift ucl_strict `01_`/`02_` numbering or drop other courses from Master INDEX.md
     const allEnabledCourses = catalog.filter((c) => {
       const pref = config.coursePreferences[c.id];
-      return pref ? pref.enabled : c.isInProgress;
+      // A stored preference without `enabled` (e.g. only pinned folders were saved) keeps the default
+      return typeof pref?.enabled === 'boolean' ? pref.enabled : c.isInProgress;
     });
 
     // Only course entries the engine itself changes (e.g. newly assigned ucl_strict folder) are sent back,
@@ -482,7 +541,17 @@ export class SyncEngine {
       const idx = effectiveCat === 'support' ? ++supportIdx : ++creditIdx;
 
       let rootFolder: string;
-      if (pref?.customFolderName && pref.customFolderName.trim()) {
+      if (config.namingPreset === 'smart_hierarchy') {
+        // Year/term/course root (custom folder name replaces only the course segment); nothing to persist
+        rootFolder = buildSmartCourseRoot({
+          course,
+          effectiveCategory: effectiveCat,
+          yearGrouping: config.yearGrouping,
+          pref,
+          nowMs: Date.now(),
+          maxCourseSegmentLength: smartCourseSegmentMaxFor(adapter.maxRelativePathLength),
+        });
+      } else if (pref?.customFolderName && pref.customFolderName.trim()) {
         // buildCourseRootFolder sanitizes the custom name (so 'A/B' can never nest folders)
         rootFolder = buildCourseRootFolder(
           course,
@@ -511,13 +580,13 @@ export class SyncEngine {
             assignedFolderName: rootFolder,
           };
           updatedPrefs[course.id] = nextPref;
-          // Patch only what the engine changed. `enabled` is included solely when no stored entry
-          // existed, so a merged-into-nothing entry never ends up with `enabled: undefined`.
-          changedPrefs[course.id] = pref
-            ? { courseId: course.id, assignedFolderName: rootFolder }
-            : { courseId: course.id, enabled: nextPref.enabled, assignedFolderName: rootFolder };
+          // Patch only what the engine changed. `enabled` is never sent: the engine must not override a
+          // toggle the user flips while this run is in progress (the receiver owns the default).
+          changedPrefs[course.id] = { courseId: course.id, assignedFolderName: rootFolder };
         }
       }
+      // The root exactly as every file path of this course will carry it (INDEX.md lands in the same folder)
+      rootFolder = clampCourseRootFolder(rootFolder, adapter.maxRelativePathLength, adapter.maxSegmentLength);
       return { course, rootFolder, effectiveCategory: effectiveCat };
     };
 
@@ -637,6 +706,368 @@ export class SyncEngine {
           }
         }
 
+        // ---- Course-scoped helpers (organizer wiring, target paths, Ally-first, safe deletion) ----
+        const rootSegmentCount = rootFolder.split('/').filter(Boolean).length || 1;
+        let coursePinsChanged = false;
+        const organizeFor = (item: DiscoveredItem, resolvedFilename: string): OrganizedFilePlan => {
+          const pinned = updatedPrefs[course.id]?.sectionFolderNames?.[item.sectionNumber];
+          const org = organizeItemPath({
+            course,
+            courseRootFolder: rootFolder,
+            item,
+            resolvedFilename,
+            preset: config.namingPreset,
+            candidateNumber: config.candidateNumber,
+            allyAlwaysKeepCopy: config.allyAlwaysKeepCopy,
+            maxRelativePathLength: adapter.maxRelativePathLength,
+            maxSegmentLength: adapter.maxSegmentLength,
+            effectiveCategory,
+            normalizeFilenames: config.normalizeFilenames,
+            readingsLayout: config.readingsLayout,
+            pinnedSectionFolderName: pinned ?? null,
+          });
+          // Pin the week folder on first use so a later Moodle section rename never splits a week
+          if (mode === 'sync' && config.namingPreset === 'smart_hierarchy' && org.sectionFolderName && !pinned) {
+            const prev = updatedPrefs[course.id];
+            updatedPrefs[course.id] = {
+              ...(prev ?? {}),
+              courseId: course.id,
+              enabled: prev ? prev.enabled : course.isInProgress,
+              sectionFolderNames: { ...(prev?.sectionFolderNames ?? {}), [item.sectionNumber]: org.sectionFolderName },
+            };
+            coursePinsChanged = true;
+          }
+          return org;
+        };
+
+        /** Collision-safe path for an original. In-place revisions keep their stored path (same extension). */
+        const pickOriginalTargetPath = (
+          basePath: string,
+          item: DiscoveredItem,
+          existing: SyncJournalEntry | null | undefined,
+          isRevision: boolean
+        ): string => {
+          if (isRevision && existing?.relativePath && extOf(existing.relativePath) === extOf(basePath)) {
+            return existing.relativePath;
+          }
+          let targetPath = basePath;
+          const collision = courseUsedPaths.get(targetPath.toLowerCase());
+          if (collision && collision.key !== item.resourceKey) {
+            let disambigIdx = 2;
+            let candidateTag = item.rid ? `rid${item.rid}` : `v${disambigIdx}`;
+            targetPath = disambiguateCollisionPath(
+              basePath,
+              candidateTag,
+              adapter.maxRelativePathLength,
+              adapter.maxSegmentLength,
+              rootSegmentCount
+            );
+            while (
+              courseUsedPaths.has(targetPath.toLowerCase()) &&
+              courseUsedPaths.get(targetPath.toLowerCase())?.key !== item.resourceKey &&
+              disambigIdx < 50
+            ) {
+              disambigIdx++;
+              candidateTag = `v${disambigIdx}`;
+              targetPath = disambiguateCollisionPath(
+                basePath,
+                candidateTag,
+                adapter.maxRelativePathLength,
+                adapter.maxSegmentLength,
+                rootSegmentCount
+              );
+            }
+          }
+          return targetPath;
+        };
+
+        /** Collision-safe path for a unified (Ally) PDF: never overwrites another resource's file. */
+        const pickPdfTargetPath = (basePath: string, resourceKey: string): string => {
+          const ownKeys = new Set([resourceKey, `${resourceKey}:ally`]);
+          const isTakenByOther = (p: string) => {
+            const owner = courseUsedPaths.get(p.toLowerCase());
+            return Boolean(owner && !ownKeys.has(owner.key));
+          };
+          let target = basePath;
+          if (isTakenByOther(target)) {
+            let n = 1;
+            do {
+              target = disambiguateCollisionPath(
+                basePath,
+                n === 1 ? 'Ally' : `Ally${n}`,
+                adapter.maxRelativePathLength,
+                adapter.maxSegmentLength,
+                rootSegmentCount
+              );
+              n++;
+            } while (isTakenByOther(target) && n < 50);
+            if (isTakenByOther(target)) throw new Error(`No free path for PDF ${basePath}`);
+          }
+          return target;
+        };
+
+        const tryDeleteOwned = async (
+          relativePath: string,
+          remoteId: string | undefined,
+          expectedSha256: string | null,
+          expectedBytes?: number | null
+        ): Promise<{ removed: boolean; reason?: string }> => {
+          if (!adapter.deleteOwnedFile) {
+            return { removed: false, reason: 'this destination cannot delete files safely' };
+          }
+          try {
+            const res = await adapter.deleteOwnedFile({
+              relativePath,
+              remoteId,
+              expectedSha256,
+              ...(typeof expectedBytes === 'number' ? { expectedBytes } : {}),
+              signal,
+            });
+            return res.removed ? { removed: true } : { removed: false, reason: res.reason ?? 'not removed' };
+          } catch (err) {
+            if (isFatalBatchError(err, signal)) throw err;
+            if (err instanceof SyncNetworkError) this.lastRunHadNetworkError = true;
+            return { removed: false, reason: err instanceof Error ? err.message : String(err) };
+          }
+        };
+
+        const log = async (level: 'info' | 'warn', message: string, detail?: string) => {
+          await appendSyncLog({ timestamp: Date.now(), level, courseCode: course.primaryCode, message, detail });
+        };
+
+        /**
+         * One log line for "PDF written, but the stored original/old PDF could not be removed safely".
+         * Downloads mode can never verify user edits, so that refusal is expected and logged as info.
+         */
+        const logReplaceBlocked = async (reason: string | undefined, path: string) => {
+          if (adapter.mode === 'downloads') {
+            await log('info', "PDF saved; original kept because the Downloads folder can't confirm it wasn't edited", path);
+          } else {
+            await log('warn', `PDF saved but original kept: ${reason ?? 'not removed'} (${path})`);
+          }
+        };
+
+        /**
+         * Removes an outdated Ally PDF still recorded on `entry` (e.g. the v1 PDF of a revised deck whose new
+         * version could not be converted). Removed: fields cleared. Refused: entry marked `replace_blocked`
+         * (both kept, never retried in a loop). Returns the entry to journal.
+         */
+        const cleanupStaleAllyPdf = async (entry: SyncJournalEntry): Promise<SyncJournalEntry> => {
+          const stale = entry.allyRelativePath;
+          if (!stale || stale === entry.relativePath) return entry;
+          const res = await tryDeleteOwned(stale, entry.allyRemoteId ?? undefined, entry.allySha256, entry.allyBytesWritten);
+          if (res.removed) {
+            courseUsedPaths.delete(stale.toLowerCase());
+            await log('info', `Removed outdated PDF of ${entry.finalFilename}`, stale);
+            return { ...entry, allyRelativePath: null, allySha256: null, allyRemoteId: null, allyBytesWritten: null };
+          }
+          await logReplaceBlocked(res.reason, stale);
+          return { ...entry, pdfUnification: 'replace_blocked' };
+        };
+
+        /** Ally failure journal update plus stale-PDF cleanup when the original just became permanent. */
+        const putAllyFailure = async (entry: SyncJournalEntry, status: AllyPdfStatus, retryCount: number) => {
+          let next = allyFailureEntry(entry, status, retryCount);
+          if (next.pdfUnification === 'original_kept_permanent' && entry.pdfUnification !== 'original_kept_permanent') {
+            next = await cleanupStaleAllyPdf(next);
+          }
+          await putJournalEntry(next);
+        };
+
+        const pushRecent = (path: string, bytes: number, kind: 'original' | 'ally_pdf') => {
+          progress.recentFiles = [{ path, bytes, kind, timestamp: Date.now() }, ...progress.recentFiles].slice(0, 10);
+        };
+
+        type AllyPdfOutcome =
+          | { kind: 'ok'; opened: OpenedDownloadStream & { source: CancellableStreamSource } }
+          | { kind: 'transient'; reason: string }
+          | { kind: 'permanent'; status: AllyPdfStatus; reason: string };
+
+        /** Requests the Ally PDF for an item and opens its validated `%PDF-` stream (no original bytes needed). */
+        const requestAllyPdfStream = async (
+          item: DiscoveredItem,
+          originalBytes: number | null,
+          pdfName: string
+        ): Promise<AllyPdfOutcome> => {
+          // Size guard first: a too-large file is permanent whether or not its content hash is known
+          if (originalBytes !== null && originalBytes > ALLY_MAX_FILE_BYTES) {
+            return {
+              kind: 'permanent',
+              status: 'unsupported_too_large',
+              reason: `Original file (${Math.round(originalBytes / (1024 * 1024))} MiB) exceeds Ally 100 MiB ceiling`,
+            };
+          }
+          const contentHash = resolveAllyContentHash(allyCtx, {
+            rid: item.rid,
+            url: item.url,
+            domHash: item.allyContentHash,
+          });
+          if (!contentHash) return { kind: 'transient', reason: 'Ally content hash not found on the course page' };
+          try {
+            const allyRes = await requestAllyTaggedPdfUrl({
+              ctx: allyCtx,
+              contentHash,
+              originalBytes: originalBytes ?? 0,
+              refreshCourseContext: async () => {
+                const refreshed = await refreshAllyCourseContext(course.id, this.fetchImpl, signal);
+                allyCtx = mergeAllyContexts(allyCtx, refreshed, { isRefresh: true });
+                return allyCtx;
+              },
+              fetchImpl: this.fetchImpl,
+              signal,
+            });
+            if (!allyRes.ok) {
+              return allyRes.status === 'pending_retry'
+                ? { kind: 'transient', reason: allyRes.reason }
+                : { kind: 'permanent', status: allyRes.status, reason: allyRes.reason };
+            }
+            const opened = await openValidatedDownloadStream({
+              url: allyRes.pdfDownloadUrl,
+              credentials: 'omit',
+              forceFilename: pdfName,
+              fetchImpl: this.fetchImpl,
+              signal,
+            });
+            if ('skipped' in opened) return { kind: 'transient', reason: `Ally PDF download skipped: ${opened.skipped}` };
+            return { kind: 'ok', opened };
+          } catch (err) {
+            if (isFatalBatchError(err, signal)) throw err;
+            if (err instanceof SyncNetworkError) this.lastRunHadNetworkError = true;
+            return { kind: 'transient', reason: redactUrlQueries(err instanceof Error ? err.message : String(err)) };
+          }
+        };
+
+        /**
+         * Single source of truth for "this stored original gets an Ally PDF retry/backfill in Phase B";
+         * the scan preview uses it too so `ally_pending` / `willGenerateAllyPdf` never disagree with a real sync.
+         */
+        const isAllyRetryQueued = (existing: SyncJournalEntry, ext: string): boolean => {
+          if (!config.allyEnabled || config.fileFormatMode === 'originals_only') return false;
+          if (!isAllyConvertibleExtension(ext) || !existing.relativePath) return false;
+          if (existing.allyRetryCount >= ALLY_MAX_RETRY_SYNCS) return false;
+          if (unify) {
+            // Temporary originals, plus legacy entries migrated while their Ally PDF was still pending
+            return (
+              existing.allyPdfStatus === 'pending_retry' &&
+              (existing.pdfUnification === 'pdf_pending' || existing.pdfUnification === undefined)
+            );
+          }
+          return (
+            existing.allyPdfStatus === 'pending_retry' ||
+            existing.allyPdfStatus === 'not_applicable' ||
+            (config.allyAlwaysKeepCopy && existing.allyPdfStatus === 'skipped_native_pdf')
+          );
+        };
+
+        /** Same decision as Phase A uses when it journals a freshly downloaded original (`pending_retry`). */
+        const shouldQueueAllyForNewOriginal = (ext: string, existing: SyncJournalEntry | undefined): boolean => {
+          if (!config.allyEnabled || config.fileFormatMode === 'originals_only') return false;
+          if (!isAllyConvertibleExtension(ext)) return false;
+          // Unify mode: no Ally copy for kept-original files (templates), except refreshing a legacy entry that had one
+          return !unify || (existing?.pdfUnification === undefined && existing?.allyPdfStatus === 'synced');
+        };
+
+        /**
+         * Swaps a temporary original (`pdf_pending`) for its already-written Ally PDF. The entry is journaled
+         * as `replace_blocked` (both files recorded) BEFORE the delete, so an interruption can never leave a
+         * `pdf_pending` entry whose PDF is synced; it is finalized to `unified_by_ally_pdf` once removed.
+         */
+        const finishPendingSwap = async (
+          entry: SyncJournalEntry,
+          pdfPath: string,
+          pdf: { sha256: string | null; remoteId?: string; bytesWritten: number | null }
+        ): Promise<boolean> => {
+          const blocked: SyncJournalEntry = {
+            ...entry,
+            allyPdfStatus: 'synced',
+            allyRetryCount: 0,
+            allyRelativePath: pdfPath,
+            allySha256: pdf.sha256,
+            allyRemoteId: pdf.remoteId ?? null,
+            allyBytesWritten: pdf.bytesWritten,
+            pdfUnification: 'replace_blocked',
+            lastCheckedAt: Date.now(),
+          };
+          await putJournalEntry(blocked);
+          const res = await tryDeleteOwned(entry.relativePath, entry.remoteId, entry.sha256, entry.bytesWritten);
+          if (res.removed) {
+            courseUsedPaths.delete(entry.relativePath.toLowerCase());
+            courseUsedPaths.set(pdfPath.toLowerCase(), { sha256: pdf.sha256, key: entry.resourceKey });
+            await putJournalEntry({
+              ...blocked,
+              relativePath: pdfPath,
+              sha256: pdf.sha256,
+              bytesWritten: pdf.bytesWritten ?? entry.bytesWritten,
+              remoteId: pdf.remoteId,
+              pdfUnification: 'unified_by_ally_pdf',
+            });
+            await log('info', `Replaced ${entry.finalFilename} with its PDF`);
+            return true;
+          }
+          await logReplaceBlocked(res.reason, entry.relativePath);
+          return false;
+        };
+
+        /**
+         * Late lecturer PDF whose natural path is occupied by our Ally PDF of the same deck (same section):
+         * remove the Ally PDF (verified ownership) so the lecturer PDF takes that exact path, instead of
+         * landing at `_ridNNN` while the Ally PDF is deleted afterwards. Returns true when the path was freed.
+         * Refused: the Office entry is marked `replace_blocked` (both kept) and the caller disambiguates.
+         */
+        const claimPathFromSameContentAllyPdf = async (
+          basePath: string,
+          pdfItem: DiscoveredItem,
+          pdfFilename: string,
+          sectionItemsForCheck: DiscoveredItem[],
+          pdfSide: SameContentFile,
+          officeSideOf: (item: DiscoveredItem, filename: string) => SameContentFile
+        ): Promise<{ freed: boolean; ownerKey: string | null }> => {
+          const owner = courseUsedPaths.get(basePath.toLowerCase());
+          if (!owner) return { freed: false, ownerKey: null };
+          const ownerKey = owner.key.replace(/:ally$/, '');
+          if (ownerKey === pdfItem.resourceKey) return { freed: false, ownerKey: null };
+          const ownerItem = sectionItemsForCheck.find((i) => i.resourceKey === ownerKey);
+          if (!ownerItem) return { freed: false, ownerKey: null };
+          const ownerEntry = await getJournalEntry(ownerKey);
+          if (
+            !ownerEntry ||
+            ownerEntry.pdfUnification !== 'unified_by_ally_pdf' ||
+            ownerEntry.relativePath.toLowerCase() !== basePath.toLowerCase() ||
+            !isSameContentPair(officeSideOf(ownerItem, ownerEntry.finalFilename), pdfSide)
+          ) {
+            return { freed: false, ownerKey: null };
+          }
+          const res = await tryDeleteOwned(
+            ownerEntry.relativePath,
+            ownerEntry.allyRemoteId ?? ownerEntry.remoteId,
+            ownerEntry.allySha256 ?? ownerEntry.sha256,
+            ownerEntry.bytesWritten
+          );
+          if (res.removed) {
+            courseUsedPaths.delete(basePath.toLowerCase());
+            await putJournalEntry({
+              ...ownerEntry,
+              relativePath: '',
+              sha256: null,
+              bytesWritten: 0,
+              remoteId: undefined,
+              originalSynced: false,
+              allyPdfStatus: 'skipped_native_pdf',
+              allyRelativePath: null,
+              allySha256: null,
+              allyRemoteId: null,
+              allyBytesWritten: null,
+              pdfUnification: 'unified_by_native_pdf',
+              lastCheckedAt: Date.now(),
+            });
+            await log('info', `Lecturer PDF replaces ${ownerEntry.finalFilename}`, `${basePath} (${pdfFilename})`);
+            return { freed: true, ownerKey };
+          }
+          await putJournalEntry({ ...ownerEntry, pdfUnification: 'replace_blocked', lastCheckedAt: Date.now() });
+          await logReplaceBlocked(res.reason, basePath);
+          return { freed: false, ownerKey };
+        };
+
         // Group items by sectionNumber for strict 2-Phase Per-Section Pipeline
         const bySection = new Map<number, DiscoveredItem[]>();
         for (const item of parsed.items) {
@@ -647,6 +1078,31 @@ export class SyncEngine {
 
         const sortedSectionNums = Array.from(bySection.keys()).sort((a, b) => a - b);
 
+        // smart_hierarchy: newly pinned week folders are persisted even when the course aborts midway
+        // (cancel, auth loss, fatal error), so the next run never re-derives and splits a week folder.
+        const flushPins = async (rethrowFatal: boolean) => {
+          if (mode !== 'sync' || !coursePinsChanged) return;
+          coursePinsChanged = false;
+          const latest = updatedPrefs[course.id];
+          const patch: Partial<CoursePreference> = {
+            ...(changedPrefs[course.id] ?? {}),
+            courseId: course.id,
+            sectionFolderNames: { ...(latest?.sectionFolderNames ?? {}) },
+          };
+          delete patch.enabled;
+          changedPrefs[course.id] = patch;
+          try {
+            await this.deps.onCoursePreferencesUpdated?.({ [course.id]: patch });
+          } catch (err) {
+            if (rethrowFatal && isFatalBatchError(err, signal)) throw err;
+            await log('warn', 'Failed saving pinned week folder names', err instanceof Error ? err.message : String(err)).catch(
+              () => {}
+            );
+          }
+        };
+
+        let sectionsCompleted = false;
+        try {
         for (const secNum of sortedSectionNums) {
           const sectionItems = bySection.get(secNum) ?? [];
           // Track native PDFs scoped strictly by directoryPath so subfolder PDFs don't suppress root slides
@@ -662,6 +1118,52 @@ export class SyncEngine {
             entry: SyncJournalEntry;
             allyPdfRelativePath: string;
           }> = [];
+
+          // PDF unification state for this section
+          type DeferredOffice = {
+            item: DiscoveredItem;
+            existing: SyncJournalEntry | undefined;
+            isRevision: boolean;
+            resolvedFilename: string;
+            httpContentLength: number | null;
+            etag: string | null;
+            lastModified: string | null;
+            s3ObjectKey: string | null;
+            org: OrganizedFilePlan;
+          };
+          /** Office files whose download decision waits until every lecturer PDF of the section is known. */
+          const deferredOffice: DeferredOffice[] = [];
+          /** Lecturer PDFs present in this section (stored this run or already journaled). */
+          const sectionPdfs: SameContentFile[] = [];
+          /** Already-stored office entries that a lecturer PDF may now replace (step 4). */
+          const replaceableExisting: Array<{ item: DiscoveredItem; entry: SyncJournalEntry }> = [];
+          const officeSide = (item: DiscoveredItem, filename: string): SameContentFile => ({
+            filename,
+            activityName: item.activityName,
+            folderName: item.folderName,
+            kind: item.kind,
+            subfolderPath: (item.subfolderSegments ?? []).join('/'),
+          });
+          const hasSameContentPdf = (item: DiscoveredItem, filename: string) =>
+            sectionPdfs.some((pdf) => isSameContentPair(officeSide(item, filename), pdf));
+          /** Lecturer PDFs already registered for this section (by resourceKey), so nothing is added twice. */
+          const registeredPdfKeys = new Set<string>();
+          const registerSectionPdf = (item: DiscoveredItem, relPath: string, filename: string, sameContent: boolean) => {
+            if (registeredPdfKeys.has(item.resourceKey)) return;
+            registeredPdfKeys.add(item.resourceKey);
+            recordNativePdf(relPath, filename);
+            if (sameContent) sectionPdfs.push(officeSide(item, filename));
+          };
+          /**
+           * A journaled lecturer PDF whose refresh failed this run (probe/download/scan error) still exists at
+           * the destination: keep it registered so its Office sibling is not re-downloaded.
+           */
+          const registerExistingPdfAfterError = (item: DiscoveredItem, existing: SyncJournalEntry | undefined) => {
+            if (!existing || !existing.originalSynced || !existing.relativePath) return;
+            if (extOf(existing.finalFilename) !== '.pdf') return;
+            registerSectionPdf(item, existing.relativePath, existing.finalFilename, true);
+            courseUsedPaths.set(existing.relativePath.toLowerCase(), { sha256: existing.sha256, key: existing.resourceKey });
+          };
 
           // --- PHASE A: Resolve & Sync Originals First ---
           for (const item of sectionItems) {
@@ -687,10 +1189,52 @@ export class SyncEngine {
             }
 
             const existing = await getJournalEntry(item.resourceKey);
+            // Legacy entries (written before PDF unification) are left exactly as they are
+            const unifyItem = unify && !(existing && existing.pdfUnification === undefined);
+
+            // Office file intentionally not stored because a lecturer PDF had the same content:
+            // re-check the pair in Phase A2 instead of re-downloading it. The revision window still
+            // applies (forceVerify / 30d / all_active), using a header-only probe.
+            if (unifyItem && existing && existing.pdfUnification === 'unified_by_native_pdf') {
+              let meta = {
+                isRevision: false,
+                resolvedFilename: existing.finalFilename,
+                httpContentLength: existing.httpContentLength,
+                etag: existing.etag,
+                lastModified: existing.lastModified,
+                s3ObjectKey: existing.s3ObjectKey,
+              };
+              if (shouldProbeCachedEntry(existing, config.revisionCheckWindow, forceVerify)) {
+                try {
+                  const probe = await this.rateLimiter.schedule(
+                    () => probeResourceMetadata(item.url, this.fetchImpl, signal, existing.finalFilename),
+                    signal
+                  );
+                  if (probe.status === 'ok' && detectInPlaceRevision(existing, probe)) {
+                    meta = {
+                      isRevision: true,
+                      resolvedFilename: probe.resolvedFilename ?? existing.finalFilename,
+                      httpContentLength: probe.httpContentLength,
+                      etag: probe.etag,
+                      lastModified: probe.lastModified,
+                      s3ObjectKey: probe.s3ObjectKey,
+                    };
+                  }
+                } catch (err) {
+                  if (isFatalBatchError(err, signal)) throw err;
+                  if (err instanceof SyncNetworkError) this.lastRunHadNetworkError = true;
+                  await log('warn', `Skipped revision check for ${existing.finalFilename}`, err instanceof Error ? err.message : String(err));
+                }
+              }
+              deferredOffice.push({ item, existing, ...meta, org: organizeFor(item, meta.resolvedFilename) });
+              continue;
+            }
+
             let needsDownload = !existing || !existing.originalSynced;
             let isRevision = false;
             let probedFilename: string | null = existing?.finalFilename ?? null;
             let probedContentLength: number | null = existing?.httpContentLength ?? null;
+            let revisionProbe: Awaited<ReturnType<typeof probeResourceMetadata>> | null = null;
 
             // Check in-place revision ONLY when explicitly configured (default is pure Append-Only `manual_only`)
             if (existing && existing.originalSynced) {
@@ -712,6 +1256,7 @@ export class SyncEngine {
                     if (detectInPlaceRevision(existing, probe)) {
                       needsDownload = true;
                       isRevision = true;
+                      revisionProbe = probe;
                     } else {
                       await putJournalEntry({ ...existing, lastCheckedAt: Date.now() });
                     }
@@ -742,10 +1287,34 @@ export class SyncEngine {
               }
             }
 
+            // Revised Office file in unify mode: the probe headers are enough to defer the decision to
+            // Phase A2 (Ally-first needs no original bytes), so no second GET is opened here.
+            if (isRevision && unifyItem && revisionProbe?.resolvedFilename) {
+              const revisedName = revisionProbe.resolvedFilename;
+              const revisedOrg = organizeFor(item, revisedName);
+              if (
+                isPdfUnificationCandidate(revisedName, item.activityName, revisedOrg) &&
+                !isLargeMediaSkipped(revisedName, revisionProbe.httpContentLength, config.skipLargeMedia, config.maxMediaSizeBytes)
+              ) {
+                deferredOffice.push({
+                  item,
+                  existing,
+                  isRevision: true,
+                  resolvedFilename: revisedName,
+                  httpContentLength: revisionProbe.httpContentLength,
+                  etag: revisionProbe.etag,
+                  lastModified: revisionProbe.lastModified,
+                  s3ObjectKey: revisionProbe.s3ObjectKey,
+                  org: revisedOrg,
+                });
+                continue;
+              }
+            }
+
             if (!needsDownload && existing) {
               const { ext } = splitFilenameExt(existing.finalFilename);
               if (ext.toLowerCase() === '.pdf') {
-                recordNativePdf(existing.relativePath, existing.finalFilename);
+                registerSectionPdf(item, existing.relativePath, existing.finalFilename, Boolean(existing.originalSynced && existing.relativePath));
               }
               if (existing.relativePath) {
                 courseUsedPaths.set(existing.relativePath.toLowerCase(), {
@@ -753,19 +1322,15 @@ export class SyncEngine {
                   key: existing.resourceKey,
                 });
               }
+              if (unifyItem && existing.pdfUnification && REPLACEABLE_BY_NATIVE_PDF.has(existing.pdfUnification)) {
+                replaceableExisting.push({ item, entry: existing });
+              }
 
-              // Queue Ally retry OR backfill if user enabled Ally / allyAlwaysKeepCopy after initial download
-              const eligibleForAllyRetryOrBackfill =
-                existing.allyPdfStatus === 'pending_retry' ||
-                existing.allyPdfStatus === 'not_applicable' ||
-                (config.allyAlwaysKeepCopy && existing.allyPdfStatus === 'skipped_native_pdf');
-              if (
-                config.allyEnabled &&
-                isAllyConvertibleExtension(ext) &&
-                eligibleForAllyRetryOrBackfill &&
-                existing.allyRetryCount < ALLY_MAX_RETRY_SYNCS &&
-                existing.relativePath
-              ) {
+              // Queue Ally retry OR backfill if user enabled Ally / allyAlwaysKeepCopy after initial download.
+              // Unify mode: temporary originals (pdf_pending) and legacy entries migrated with a pending Ally
+              // retry are retried; other legacy entries never get a new Ally PDF (that would be a duplicate).
+              const willQueueAlly = isAllyRetryQueued(existing, ext);
+              if (willQueueAlly) {
                 const allyPath = deriveAllyPdfPathFromOriginal(
                   existing.relativePath,
                   config.allyAlwaysKeepCopy,
@@ -781,6 +1346,21 @@ export class SyncEngine {
                 }
               }
 
+              // Interrupted Phase B swap (PDF journaled as synced, temporary original still recorded): finish it
+              if (
+                mode === 'sync' &&
+                existing.pdfUnification === 'pdf_pending' &&
+                existing.allyPdfStatus === 'synced' &&
+                existing.allyRelativePath &&
+                existing.allyRelativePath !== existing.relativePath
+              ) {
+                await finishPendingSwap(existing, existing.allyRelativePath, {
+                  sha256: existing.allySha256,
+                  remoteId: existing.allyRemoteId ?? undefined,
+                  bytesWritten: existing.allyBytesWritten ?? null,
+                });
+              }
+
               progress.skippedCount++;
               progress.completedItems++;
               progress.scanPreview?.push({
@@ -790,8 +1370,8 @@ export class SyncEngine {
                 filename: existing.finalFilename,
                 relativePath: existing.relativePath,
                 kind: item.kind,
-                status: existing.allyPdfStatus === 'pending_retry' ? 'ally_pending' : 'exists',
-                willGenerateAllyPdf: existing.allyPdfStatus === 'pending_retry',
+                status: willQueueAlly ? 'ally_pending' : 'exists',
+                willGenerateAllyPdf: willQueueAlly,
               });
               emit();
               continue;
@@ -816,21 +1396,26 @@ export class SyncEngine {
                   config.skipLargeMedia,
                   config.maxMediaSizeBytes
                 );
-                const org = organizeItemPath({
-                  course,
-                  courseRootFolder: rootFolder,
-                  item,
-                  resolvedFilename: probe.resolvedFilename,
-                  preset: config.namingPreset,
-                  candidateNumber: config.candidateNumber,
-                  allyAlwaysKeepCopy: config.allyAlwaysKeepCopy,
-                  maxRelativePathLength: adapter.maxRelativePathLength,
-                  maxSegmentLength: adapter.maxSegmentLength,
-                  effectiveCategory,
-                });
+                const org = organizeFor(item, probe.resolvedFilename);
                 const { ext } = splitFilenameExt(probe.resolvedFilename);
                 if (ext.toLowerCase() === '.pdf') {
-                  recordNativePdf(org.relativePath, probe.resolvedFilename);
+                  registerSectionPdf(item, org.relativePath, probe.resolvedFilename, !skipMedia);
+                }
+                if (unifyItem && !skipMedia && isPdfUnificationCandidate(probe.resolvedFilename, item.activityName, org)) {
+                  progress.completedItems--; // counted when the deferred decision is made
+                  deferredOffice.push({
+                    item,
+                    existing,
+                    isRevision,
+                    resolvedFilename: probe.resolvedFilename,
+                    httpContentLength: probe.httpContentLength,
+                    etag: probe.etag,
+                    lastModified: probe.lastModified,
+                    s3ObjectKey: probe.s3ObjectKey,
+                    org,
+                  });
+                  emit();
+                  continue;
                 }
                 progress.scanPreview?.push({
                   courseCode: course.primaryCode,
@@ -840,13 +1425,14 @@ export class SyncEngine {
                   relativePath: org.relativePath,
                   kind: item.kind,
                   status: skipMedia ? 'skipped_media' : isRevision ? 'modified' : 'new',
-                  willGenerateAllyPdf: !skipMedia && config.allyEnabled && isAllyConvertibleExtension(ext),
+                  willGenerateAllyPdf: !skipMedia && shouldQueueAllyForNewOriginal(ext, existing),
                 });
               } catch (err) {
                 if (isFatalBatchError(err, signal)) throw err;
                 if (err instanceof SyncNetworkError) this.lastRunHadNetworkError = true;
                 progress.errorCount++;
                 progress.completedItems++;
+                registerExistingPdfAfterError(item, existing);
               }
               emit();
               continue;
@@ -927,45 +1513,52 @@ export class SyncEngine {
                 continue;
               }
 
-              const org = organizeItemPath({
-                course,
-                courseRootFolder: rootFolder,
-                item,
-                resolvedFilename: opened.resolvedFilename,
-                preset: config.namingPreset,
-                candidateNumber: config.candidateNumber,
-                allyAlwaysKeepCopy: config.allyAlwaysKeepCopy,
-                maxRelativePathLength: adapter.maxRelativePathLength,
-                maxSegmentLength: adapter.maxSegmentLength,
-                effectiveCategory,
-              });
+              const org = organizeFor(item, opened.resolvedFilename);
 
-              let targetPath = org.relativePath;
-              let collision = courseUsedPaths.get(targetPath.toLowerCase());
-              if (collision && collision.key !== item.resourceKey) {
-                let disambigIdx = 2;
-                let candidateTag = item.rid ? `rid${item.rid}` : `v${disambigIdx}`;
-                targetPath = disambiguateCollisionPath(
+              // PDF unification: decide Office files only after every lecturer PDF of the section is known.
+              // The validated body is released now (only the <= 1 KiB magic-byte header was read).
+              if (unifyItem && isPdfUnificationCandidate(opened.resolvedFilename, item.activityName, org)) {
+                await cancelStreamSource(opened.source);
+                pendingSource = null;
+                deferredOffice.push({
+                  item,
+                  existing,
+                  isRevision,
+                  resolvedFilename: opened.resolvedFilename,
+                  httpContentLength: opened.httpContentLength,
+                  etag: opened.etag,
+                  lastModified: opened.lastModified,
+                  s3ObjectKey: opened.s3ObjectKey,
+                  org,
+                });
+                continue;
+              }
+
+              const resolvedIsPdf = extOf(opened.resolvedFilename) === '.pdf';
+              const keepsStoredPath =
+                isRevision && existing?.relativePath && extOf(existing.relativePath) === extOf(org.relativePath);
+              if (unify && resolvedIsPdf && !keepsStoredPath) {
+                const claim = await claimPathFromSameContentAllyPdf(
                   org.relativePath,
-                  candidateTag,
-                  adapter.maxRelativePathLength,
-                  adapter.maxSegmentLength
+                  item,
+                  opened.resolvedFilename,
+                  sectionItems,
+                  officeSide(item, opened.resolvedFilename),
+                  officeSide
                 );
-                while (
-                  courseUsedPaths.has(targetPath.toLowerCase()) &&
-                  courseUsedPaths.get(targetPath.toLowerCase())?.key !== item.resourceKey &&
-                  disambigIdx < 50
-                ) {
-                  disambigIdx++;
-                  candidateTag = `v${disambigIdx}`;
-                  targetPath = disambiguateCollisionPath(
-                    org.relativePath,
-                    candidateTag,
-                    adapter.maxRelativePathLength,
-                    adapter.maxSegmentLength
-                  );
+                if (claim.ownerKey) {
+                  // Handled here (freed or blocked): step 4 and Phase B must not touch that entry again
+                  const ownerKey = claim.ownerKey;
+                  for (let i = replaceableExisting.length - 1; i >= 0; i--) {
+                    if (replaceableExisting[i].entry.resourceKey === ownerKey) replaceableExisting.splice(i, 1);
+                  }
+                  for (let i = allyCandidates.length - 1; i >= 0; i--) {
+                    if (allyCandidates[i].entry.resourceKey === ownerKey) allyCandidates.splice(i, 1);
+                  }
                 }
               }
+
+              const targetPath = pickOriginalTargetPath(org.relativePath, item, existing, isRevision);
 
               const needCandidateCopy =
                 Boolean(org.candidateCopyRelativePath) &&
@@ -1019,12 +1612,14 @@ export class SyncEngine {
 
               const { ext } = splitFilenameExt(opened.resolvedFilename);
               if (ext.toLowerCase() === '.pdf') {
-                recordNativePdf(targetPath, opened.resolvedFilename);
+                registerSectionPdf(item, targetPath, opened.resolvedFilename, true);
               }
 
               // Persist the journal entry IMMEDIATELY after the original is written so a later
               // Candidate-copy failure can never orphan the original (and force a re-download).
-              const convertible = isAllyConvertibleExtension(ext);
+              // Unify mode: no Ally copy for kept-original files (templates), except refreshing a legacy
+              // entry that already had one.
+              const queueAlly = shouldQueueAllyForNewOriginal(ext, existing);
               const newEntry: SyncJournalEntry = {
                 resourceKey: item.resourceKey,
                 rid: item.rid,
@@ -1038,10 +1633,11 @@ export class SyncEngine {
                 sha256: writeRes.sha256,
                 bytesWritten: writeRes.bytesWritten,
                 originalSynced: true,
-                allyPdfStatus: convertible && config.allyEnabled ? 'pending_retry' : 'not_applicable',
+                allyPdfStatus: queueAlly ? 'pending_retry' : 'not_applicable',
                 allyRetryCount: 0,
                 allyRelativePath: null,
                 allySha256: null,
+                ...(unifyItem ? { pdfUnification: 'not_applicable' as const } : {}),
                 syncedAt: Date.now(),
                 lastCheckedAt: Date.now(),
                 remoteId: writeRes.remoteId,
@@ -1108,7 +1704,7 @@ export class SyncEngine {
                 });
               }
 
-              if (convertible && config.allyEnabled) {
+              if (queueAlly) {
                 const allyPath = deriveAllyPdfPathFromOriginal(
                   targetPath,
                   config.allyAlwaysKeepCopy,
@@ -1127,15 +1723,7 @@ export class SyncEngine {
               if (isRevision) progress.updatedFilesCount++;
               else progress.newFilesCount++;
               progress.bytesDownloaded += writeRes.bytesWritten;
-              progress.recentFiles = [
-                {
-                  path: targetPath,
-                  bytes: writeRes.bytesWritten,
-                  kind: 'original' as const,
-                  timestamp: Date.now(),
-                },
-                ...progress.recentFiles,
-              ].slice(0, 10);
+              pushRecent(targetPath, writeRes.bytesWritten, 'original');
               progress.completedItems++;
               emit();
             } catch (err) {
@@ -1143,6 +1731,7 @@ export class SyncEngine {
               if (err instanceof SyncNetworkError) this.lastRunHadNetworkError = true;
               progress.errorCount++;
               progress.completedItems++;
+              registerExistingPdfAfterError(item, existing);
               await appendSyncLog({
                 timestamp: Date.now(),
                 level: 'error',
@@ -1156,6 +1745,376 @@ export class SyncEngine {
             }
           }
 
+          // --- PHASE A2: PDF unification of deferred Office files (every lecturer PDF of the section is known) ---
+          /**
+           * Removes the stored copies of an Office item (temporary original and/or Ally PDF) once a lecturer
+           * PDF with the same content is journaled. Each delete is hash/ownership-checked by the adapter;
+           * anything that cannot be removed safely is kept and the entry is marked `replace_blocked`.
+           */
+          const replaceWithNativePdf = async (entry: SyncJournalEntry) => {
+            const targets: Array<{ path: string; remoteId?: string; sha: string | null; bytes?: number | null }> = [];
+            if (entry.originalSynced && entry.relativePath) {
+              const storedIsAllyPdf = entry.allyRelativePath === entry.relativePath;
+              targets.push({
+                path: entry.relativePath,
+                remoteId: storedIsAllyPdf ? (entry.remoteId ?? entry.allyRemoteId ?? undefined) : entry.remoteId,
+                sha: storedIsAllyPdf ? (entry.allySha256 ?? entry.sha256) : entry.sha256,
+                bytes: entry.bytesWritten,
+              });
+            }
+            if (entry.allyRelativePath && entry.allyRelativePath !== entry.relativePath) {
+              targets.push({
+                path: entry.allyRelativePath,
+                remoteId: entry.allyRemoteId ?? undefined,
+                sha: entry.allySha256,
+                bytes: entry.allyBytesWritten,
+              });
+            }
+            const removed = new Set<string>();
+            const failures: string[] = [];
+            for (const t of targets) {
+              const res = await tryDeleteOwned(t.path, t.remoteId, t.sha, t.bytes);
+              if (res.removed) {
+                removed.add(t.path);
+                courseUsedPaths.delete(t.path.toLowerCase());
+              } else {
+                failures.push(`${res.reason ?? 'not removed'} (${t.path})`);
+              }
+            }
+            if (failures.length === 0) {
+              await putJournalEntry({
+                ...entry,
+                relativePath: '',
+                sha256: null,
+                bytesWritten: 0,
+                remoteId: undefined,
+                originalSynced: false,
+                allyPdfStatus: 'skipped_native_pdf',
+                allyRelativePath: null,
+                allySha256: null,
+                allyRemoteId: null,
+                allyBytesWritten: null,
+                pdfUnification: 'unified_by_native_pdf',
+                lastCheckedAt: Date.now(),
+              });
+              await log('info', `Lecturer PDF replaces ${entry.finalFilename}`, Array.from(removed).join(', '));
+              return;
+            }
+            const next: SyncJournalEntry = { ...entry, pdfUnification: 'replace_blocked', lastCheckedAt: Date.now() };
+            if (entry.allyRelativePath && entry.allyRelativePath !== entry.relativePath) {
+              if (removed.has(entry.relativePath)) {
+                next.relativePath = entry.allyRelativePath;
+                next.sha256 = entry.allySha256;
+                next.remoteId = entry.allyRemoteId ?? undefined;
+                next.bytesWritten = entry.allyBytesWritten ?? entry.bytesWritten;
+              } else if (removed.has(entry.allyRelativePath)) {
+                next.allyRelativePath = null;
+                next.allySha256 = null;
+                next.allyRemoteId = null;
+                next.allyBytesWritten = null;
+              }
+            }
+            await putJournalEntry(next);
+            if (adapter.mode === 'downloads') {
+              await logReplaceBlocked(failures.join('; '), entry.relativePath);
+            } else {
+              await log('warn', `PDF saved but original kept: ${failures.join('; ')}`);
+            }
+          };
+
+          const unifyWithNativePdf = async (d: DeferredOffice) => {
+            const { item, existing } = d;
+            const refreshed = {
+              s3ObjectKey: d.s3ObjectKey,
+              etag: d.etag,
+              lastModified: d.lastModified,
+              httpContentLength: d.httpContentLength,
+              finalFilename: d.resolvedFilename,
+            };
+            progress.skippedCount++;
+            if (existing && existing.originalSynced && existing.relativePath) {
+              if (existing.pdfUnification && OWNED_REPLACEABLE_STATES.has(existing.pdfUnification)) {
+                // Revision of an item we stored earlier: the lecturer PDF now replaces our copy
+                await replaceWithNativePdf({ ...existing, ...refreshed });
+              } else {
+                await putJournalEntry({ ...existing, ...refreshed, pdfUnification: 'replace_blocked', lastCheckedAt: Date.now() });
+                await log('warn', `PDF saved but original kept: not a temporary copy (${existing.relativePath})`);
+              }
+              return;
+            }
+            const now = Date.now();
+            await putJournalEntry({
+              resourceKey: item.resourceKey,
+              rid: item.rid,
+              courseId: course.id,
+              ...refreshed,
+              relativePath: '',
+              sha256: null,
+              bytesWritten: 0,
+              originalSynced: false,
+              allyPdfStatus: 'skipped_native_pdf',
+              allyRetryCount: 0,
+              allyRelativePath: null,
+              allySha256: null,
+              pdfUnification: 'unified_by_native_pdf',
+              syncedAt: existing?.syncedAt ?? now,
+              lastCheckedAt: now,
+              source: 'live',
+            });
+            if (existing?.pdfUnification !== 'unified_by_native_pdf') {
+              await log('info', `Skipped ${d.resolvedFilename}: same content as the lecturer PDF in this section`);
+            }
+          };
+
+          const unifyViaAllyFirst = async (d: DeferredOffice) => {
+            const { item, existing, isRevision } = d;
+            const keepsPdfPath =
+              existing?.allyRelativePath &&
+              (existing.pdfUnification === 'unified_by_ally_pdf' || existing.pdfUnification === 'replace_blocked');
+            const pdfBase =
+              (keepsPdfPath ? existing!.allyRelativePath : null) ??
+              d.org.allyPdfRelativePath ??
+              deriveAllyPdfPathFromOriginal(
+                d.org.relativePath,
+                false,
+                adapter.maxRelativePathLength,
+                adapter.maxSegmentLength
+              ) ??
+              `${d.org.relativePath}.pdf`;
+            const pdfName = pdfBase.split('/').pop() || 'document.pdf';
+
+            progress.currentStep = `${course.primaryCode}: PDF for ${d.resolvedFilename}`;
+            emit();
+            // Ally first, BEFORE the original is downloaded: it needs only the content hash and the size.
+            // An unknown size (null) is checked again after the fallback download below.
+            const ally = await requestAllyPdfStream(item, d.httpContentLength, pdfName);
+
+            if (ally.kind === 'ok') {
+              let pending: StreamSource | null = ally.opened.source;
+              try {
+                const pdfPath = pickPdfTargetPath(pdfBase, item.resourceKey);
+                const w = await adapter.writeStream(pdfPath, ally.opened.source, signal);
+                pending = null;
+                courseUsedPaths.set(pdfPath.toLowerCase(), { sha256: w.sha256, key: item.resourceKey });
+                const now = Date.now();
+                const unified: SyncJournalEntry = {
+                  resourceKey: item.resourceKey,
+                  rid: item.rid,
+                  courseId: course.id,
+                  // Office resource metadata, so in-place revision probes keep working
+                  s3ObjectKey: d.s3ObjectKey,
+                  etag: d.etag,
+                  lastModified: d.lastModified,
+                  httpContentLength: d.httpContentLength,
+                  finalFilename: d.resolvedFilename,
+                  relativePath: pdfPath,
+                  sha256: w.sha256,
+                  bytesWritten: w.bytesWritten,
+                  originalSynced: true,
+                  allyPdfStatus: 'synced',
+                  allyRetryCount: 0,
+                  allyRelativePath: pdfPath,
+                  allySha256: w.sha256,
+                  allyRemoteId: w.remoteId ?? null,
+                  allyBytesWritten: w.bytesWritten,
+                  pdfUnification: 'unified_by_ally_pdf',
+                  syncedAt: now,
+                  lastCheckedAt: now,
+                  remoteId: w.remoteId,
+                  source: 'live',
+                };
+                // A previously stored original (revision of a temporary/kept original) is removed only
+                // after the PDF is written and journaled.
+                const oldOriginal =
+                  existing &&
+                  existing.originalSynced &&
+                  existing.relativePath &&
+                  existing.relativePath !== existing.allyRelativePath &&
+                  existing.relativePath.toLowerCase() !== pdfPath.toLowerCase()
+                    ? existing
+                    : null;
+                if (oldOriginal) {
+                  await putJournalEntry({
+                    ...unified,
+                    relativePath: oldOriginal.relativePath,
+                    sha256: oldOriginal.sha256,
+                    bytesWritten: oldOriginal.bytesWritten,
+                    remoteId: oldOriginal.remoteId,
+                    pdfUnification: 'replace_blocked',
+                  });
+                  const res =
+                    oldOriginal.pdfUnification && OWNED_REPLACEABLE_STATES.has(oldOriginal.pdfUnification)
+                      ? await tryDeleteOwned(oldOriginal.relativePath, oldOriginal.remoteId, oldOriginal.sha256, oldOriginal.bytesWritten)
+                      : { removed: false, reason: 'not a temporary copy' };
+                  if (res.removed) {
+                    courseUsedPaths.delete(oldOriginal.relativePath.toLowerCase());
+                    await putJournalEntry(unified);
+                  } else {
+                    await logReplaceBlocked(res.reason, oldOriginal.relativePath);
+                  }
+                } else {
+                  await putJournalEntry(unified);
+                }
+                if (isRevision) progress.updatedFilesCount++;
+                else progress.newFilesCount++;
+                progress.allyPdfsCount++;
+                progress.bytesDownloaded += w.bytesWritten;
+                pushRecent(pdfPath, w.bytesWritten, 'ally_pdf');
+                await log('info', `Saved ${d.resolvedFilename} as PDF only (Ally)`);
+              } finally {
+                if (pending) await cancelStreamSource(pending);
+              }
+              return;
+            }
+
+            // No PDF obtainable now: store the original (temporary when Ally may still succeed later)
+            let transient = ally.kind === 'transient';
+            let allyStatus: AllyPdfStatus = ally.kind === 'transient' ? 'pending_retry' : ally.status;
+            let allyReason = ally.reason;
+            const opened = await this.rateLimiter.schedule(
+              () =>
+                openValidatedDownloadStream({
+                  url: item.url,
+                  fallbackFilename: item.activityName,
+                  fetchImpl: this.fetchImpl,
+                  signal,
+                }),
+              signal
+            );
+            if ('skipped' in opened) {
+              progress.skippedCount++;
+              await log(opened.skipped === 'invalid_header' ? 'warn' : 'info', `Skipped ${item.activityName}: ${opened.reason}`);
+              return;
+            }
+            let pending: StreamSource | null = opened.source;
+            try {
+              const org =
+                opened.resolvedFilename === d.resolvedFilename ? d.org : organizeFor(item, opened.resolvedFilename);
+              const targetPath = pickOriginalTargetPath(org.relativePath, item, existing, isRevision);
+              const w = await adapter.writeStream(targetPath, opened.source, signal);
+              pending = null;
+              courseUsedPaths.set(targetPath.toLowerCase(), { sha256: w.sha256, key: item.resourceKey });
+              // Size was unknown up front (no Content-Length): a file over the Ally ceiling can never be
+              // converted, so it is a permanent original, not a temporary one retried every sync.
+              if (transient && d.httpContentLength === null && w.bytesWritten > ALLY_MAX_FILE_BYTES) {
+                transient = false;
+                allyStatus = 'unsupported_too_large';
+                allyReason = `Original file (${Math.round(w.bytesWritten / (1024 * 1024))} MiB) exceeds Ally 100 MiB ceiling`;
+              }
+              // An outdated Ally PDF from before this revision stays recorded until the new PDF replaces it
+              const staleAllyPath = keepsPdfPath ? existing!.allyRelativePath : null;
+              const now = Date.now();
+              let stored: SyncJournalEntry = {
+                resourceKey: item.resourceKey,
+                rid: item.rid,
+                courseId: course.id,
+                s3ObjectKey: opened.s3ObjectKey,
+                etag: opened.etag,
+                lastModified: opened.lastModified,
+                httpContentLength: opened.httpContentLength,
+                finalFilename: opened.resolvedFilename,
+                relativePath: targetPath,
+                sha256: w.sha256,
+                bytesWritten: w.bytesWritten,
+                originalSynced: true,
+                allyPdfStatus: allyStatus,
+                allyRetryCount: transient ? 1 : 0,
+                allyRelativePath: staleAllyPath,
+                allySha256: staleAllyPath ? existing!.allySha256 : null,
+                allyRemoteId: staleAllyPath
+                  ? (existing!.allyRemoteId ?? (existing!.relativePath === staleAllyPath ? existing!.remoteId : null) ?? null)
+                  : null,
+                allyBytesWritten: staleAllyPath
+                  ? (existing!.allyBytesWritten ?? (existing!.relativePath === staleAllyPath ? existing!.bytesWritten : null))
+                  : null,
+                pdfUnification: transient ? 'pdf_pending' : 'original_kept_permanent',
+                syncedAt: now,
+                lastCheckedAt: now,
+                remoteId: w.remoteId,
+                source: 'live',
+              };
+              await putJournalEntry(stored);
+              // No new PDF will ever replace the outdated one: remove it now (or keep both, replace_blocked)
+              if (!transient && staleAllyPath) {
+                stored = await cleanupStaleAllyPdf(stored);
+                await putJournalEntry(stored);
+              }
+              if (isRevision) progress.updatedFilesCount++;
+              else progress.newFilesCount++;
+              progress.bytesDownloaded += w.bytesWritten;
+              pushRecent(targetPath, w.bytesWritten, 'original');
+              await log(
+                'info',
+                transient
+                  ? `Saved original ${opened.resolvedFilename} for now; it will be replaced by its PDF`
+                  : `Kept original ${opened.resolvedFilename}: no PDF available`,
+                allyReason
+              );
+            } finally {
+              if (pending) await cancelStreamSource(pending);
+            }
+          };
+
+          for (const d of deferredOffice) {
+            if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+            const nativeMatch = hasSameContentPdf(d.item, d.resolvedFilename);
+
+            if (mode === 'scan') {
+              progress.completedItems++;
+              if (nativeMatch) progress.skippedCount++;
+              progress.scanPreview?.push({
+                courseCode: course.primaryCode,
+                courseTitle: course.cleanTitle,
+                sectionTitle: d.item.sectionTitle,
+                filename: d.resolvedFilename,
+                relativePath: nativeMatch ? '' : (d.org.allyPdfRelativePath ?? d.org.relativePath),
+                kind: d.item.kind,
+                status: nativeMatch ? 'unified_pdf' : d.isRevision ? 'modified' : 'new',
+                willGenerateAllyPdf: !nativeMatch,
+              });
+              emit();
+              continue;
+            }
+
+            progress.currentStep = `${course.primaryCode}: ${d.item.activityName.slice(0, 48)}`;
+            emit();
+            try {
+              if (nativeMatch) await unifyWithNativePdf(d);
+              else await unifyViaAllyFirst(d);
+            } catch (err) {
+              if (isFatalBatchError(err, signal)) throw err;
+              if (err instanceof SyncNetworkError) this.lastRunHadNetworkError = true;
+              progress.errorCount++;
+              await appendSyncLog({
+                timestamp: Date.now(),
+                level: 'error',
+                courseCode: course.primaryCode,
+                message: `Failed syncing ${d.item.activityName}`,
+                detail: redactUrlQueries(err instanceof Error ? err.message : String(err)),
+              });
+            } finally {
+              progress.completedItems++;
+              emit();
+            }
+          }
+
+          // Lecturer PDF uploaded after we stored the Office file (or its Ally PDF): keep only the lecturer PDF
+          if (mode === 'sync') {
+            for (const { item, entry } of replaceableExisting) {
+              if (!hasSameContentPdf(item, entry.finalFilename)) continue;
+              const queued = allyCandidates.findIndex((c) => c.entry.resourceKey === entry.resourceKey);
+              if (queued >= 0) allyCandidates.splice(queued, 1);
+              try {
+                await replaceWithNativePdf(entry);
+              } catch (err) {
+                if (isFatalBatchError(err, signal)) throw err;
+                if (err instanceof SyncNetworkError) this.lastRunHadNetworkError = true;
+                progress.errorCount++;
+                await log('warn', `Failed replacing ${entry.finalFilename} with the lecturer PDF`, err instanceof Error ? err.message : String(err));
+              }
+            }
+          }
+
           // --- PHASE B: Blackboard Ally Tagged PDFs (strictly after all directory native PDFs are known) ---
           if (mode === 'sync' && config.allyEnabled && allyCandidates.length > 0) {
             for (const cand of allyCandidates) {
@@ -1165,7 +2124,9 @@ export class SyncEngine {
               try {
                 const dirKey = directoryOfPath(cand.entry.relativePath).toLowerCase();
                 const dirNativePdfs = nativePdfsByDir.get(dirKey) ?? [];
+                // (Unify mode already handled lecturer PDFs with the stricter same-content check above)
                 if (
+                  !unify &&
                   !config.allyAlwaysKeepCopy &&
                   hasMatchingNativePdf(cand.entry.finalFilename, dirNativePdfs)
                 ) {
@@ -1173,6 +2134,16 @@ export class SyncEngine {
                     ...cand.entry,
                     allyPdfStatus: 'skipped_native_pdf',
                   });
+                  continue;
+                }
+                // Legacy entry retried in unify mode: a same-content lecturer PDF makes the Ally copy redundant
+                if (unify && cand.entry.pdfUnification === undefined && hasSameContentPdf(cand.item, cand.entry.finalFilename)) {
+                  await putJournalEntry({ ...cand.entry, allyPdfStatus: 'skipped_native_pdf' });
+                  continue;
+                }
+
+                if (cand.entry.bytesWritten > ALLY_MAX_FILE_BYTES) {
+                  await putAllyFailure(cand.entry, 'unsupported_too_large', cand.entry.allyRetryCount);
                   continue;
                 }
 
@@ -1184,11 +2155,11 @@ export class SyncEngine {
 
                 if (!contentHash) {
                   const nextRetry = cand.entry.allyRetryCount + 1;
-                  await putJournalEntry({
-                    ...cand.entry,
-                    allyPdfStatus: nextRetry >= ALLY_MAX_RETRY_SYNCS ? 'failed_permanent' : 'pending_retry',
-                    allyRetryCount: nextRetry,
-                  });
+                  await putAllyFailure(
+                    cand.entry,
+                    nextRetry >= ALLY_MAX_RETRY_SYNCS ? 'failed_permanent' : 'pending_retry',
+                    nextRetry
+                  );
                   continue;
                 }
 
@@ -1215,11 +2186,7 @@ export class SyncEngine {
                     allyRes.status === 'pending_retry' && nextRetry >= ALLY_MAX_RETRY_SYNCS
                       ? 'failed_permanent'
                       : allyRes.status;
-                  await putJournalEntry({
-                    ...cand.entry,
-                    allyPdfStatus: finalStatus,
-                    allyRetryCount: nextRetry,
-                  });
+                  await putAllyFailure(cand.entry, finalStatus, nextRetry);
                   await appendSyncLog({
                     timestamp: Date.now(),
                     level: 'warn',
@@ -1241,11 +2208,11 @@ export class SyncEngine {
 
                 if ('skipped' in pdfStream) {
                   const nextRetry = cand.entry.allyRetryCount + 1;
-                  await putJournalEntry({
-                    ...cand.entry,
-                    allyPdfStatus: nextRetry >= ALLY_MAX_RETRY_SYNCS ? 'failed_permanent' : 'pending_retry',
-                    allyRetryCount: nextRetry,
-                  });
+                  await putAllyFailure(
+                    cand.entry,
+                    nextRetry >= ALLY_MAX_RETRY_SYNCS ? 'failed_permanent' : 'pending_retry',
+                    nextRetry
+                  );
                   continue;
                 }
                 pendingAllySource = pdfStream.source;
@@ -1266,7 +2233,8 @@ export class SyncEngine {
                       cand.allyPdfRelativePath,
                       n === 1 ? 'Ally' : `Ally${n}`,
                       adapter.maxRelativePathLength,
-                      adapter.maxSegmentLength
+                      adapter.maxSegmentLength,
+                      rootSegmentCount
                     );
                     n++;
                   } while (isTakenByOther(allyTargetPath) && n < 50);
@@ -1281,12 +2249,25 @@ export class SyncEngine {
                   sha256: pdfWrite.sha256,
                   key: allyOwnerKey,
                 });
-                await putJournalEntry({
-                  ...cand.entry,
-                  allyPdfStatus: 'synced',
-                  allyRelativePath: allyTargetPath,
-                  allySha256: pdfWrite.sha256,
-                });
+                if (cand.entry.pdfUnification === 'pdf_pending') {
+                  // Unify mode: the PDF is written and validated (%PDF-); swap out the temporary original.
+                  // Journaled as replace_blocked before the delete, finalized to unified_by_ally_pdf after it.
+                  await finishPendingSwap(cand.entry, allyTargetPath, {
+                    sha256: pdfWrite.sha256,
+                    remoteId: pdfWrite.remoteId,
+                    bytesWritten: pdfWrite.bytesWritten,
+                  });
+                } else {
+                  await putJournalEntry({
+                    ...cand.entry,
+                    allyPdfStatus: 'synced',
+                    allyRetryCount: 0,
+                    allyRelativePath: allyTargetPath,
+                    allySha256: pdfWrite.sha256,
+                    allyRemoteId: pdfWrite.remoteId ?? null,
+                    allyBytesWritten: pdfWrite.bytesWritten,
+                  });
+                }
 
                 progress.allyPdfsCount++;
                 progress.bytesDownloaded += pdfWrite.bytesWritten;
@@ -1304,17 +2285,17 @@ export class SyncEngine {
                 if (isFatalBatchError(err, signal)) throw err;
                 if (err instanceof SyncNetworkError) this.lastRunHadNetworkError = true;
                 const nextRetry = cand.entry.allyRetryCount + 1;
-                await putJournalEntry({
-                  ...cand.entry,
-                  allyPdfStatus: nextRetry >= ALLY_MAX_RETRY_SYNCS ? 'failed_permanent' : 'pending_retry',
-                  allyRetryCount: nextRetry,
-                });
+                await putAllyFailure(
+                  cand.entry,
+                  nextRetry >= ALLY_MAX_RETRY_SYNCS ? 'failed_permanent' : 'pending_retry',
+                  nextRetry
+                );
                 await appendSyncLog({
                   timestamp: Date.now(),
                   level: 'warn',
                   courseCode: course.primaryCode,
                   message: `Ally PDF failed for ${cand.entry.finalFilename} (will retry on next sync)`,
-                  detail: err instanceof Error ? err.message : String(err),
+                  detail: redactUrlQueries(err instanceof Error ? err.message : String(err)),
                 });
               } finally {
                 if (pendingAllySource) await cancelStreamSource(pendingAllySource);
@@ -1322,12 +2303,18 @@ export class SyncEngine {
             }
           }
         }
+        sectionsCompleted = true;
+        } finally {
+          await flushPins(sectionsCompleted);
+        }
 
         // Dirty-hash-gated per-course INDEX.md (when enabled or UCL Strict preset active)
         if (mode === 'sync' && (config.generateIndexMd || config.namingPreset === 'ucl_strict')) {
           try {
             const courseEntries = await getJournalByCourse(course.id);
-            const idxDoc = buildCourseIndexMarkdown(course, rootFolder, courseEntries);
+            const idxDoc = buildCourseIndexMarkdown(course, rootFolder, courseEntries, {
+              academicYear: resolveKnownAcademicYear(course, updatedPrefs[course.id]),
+            });
             await writeIndexIfDirty(idxDoc.relativePath, idxDoc.content, idxDoc.inventoryHash);
           } catch (err) {
             await handleIndexWriteError(err, `INDEX.md for ${course.primaryCode}`, course.primaryCode);

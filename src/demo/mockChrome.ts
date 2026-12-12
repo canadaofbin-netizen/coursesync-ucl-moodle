@@ -16,11 +16,14 @@ import type {
   UiToSwMessage,
 } from '../shared/types';
 import { buildCourseRootFolder, organizeItemPath } from '../core/fileOrganizer';
+import { buildSmartCourseRoot } from '../core/smartHierarchy';
+import { mustKeepOriginalFilename } from '../core/filenameNormalizer';
+import { mergeCoursePreference, resolveFormatPatch } from '../shared/configMigration';
 
 export const DEMO_COURSES: DiscoveredCourse[] = [
   {
     id: 101,
-    fullname: 'BASC0047_26-27: Machine Reasoning and Decision Making',
+    fullname: 'BASC0047_26-27: Machine Reasoning and Decision Making (Term 1)',
     shortname: 'BASC0047_26-27',
     viewUrl: 'https://moodle.ucl.ac.uk/course/view.php?id=101',
     courseCategory: 'Arts and Sciences (BASc)',
@@ -31,6 +34,9 @@ export const DEMO_COURSES: DiscoveredCourse[] = [
     academicYear: '26/27',
     cleanTitle: 'Machine Reasoning and Decision Making',
     categoryType: 'credit',
+    term: 'term_1',
+    startDate: 1790553600, // 2026-09-28
+    endDate: 1797552000, // 2026-12-18
   },
   {
     id: 102,
@@ -45,6 +51,9 @@ export const DEMO_COURSES: DiscoveredCourse[] = [
     academicYear: '26/27',
     cleanTitle: 'Intermediate Statistical Methods',
     categoryType: 'credit',
+    term: null,
+    startDate: 1790553600, // 2026-09-28 (full year, inferred from dates)
+    endDate: 1812758400, // 2027-06-12
   },
   {
     id: 103,
@@ -59,6 +68,9 @@ export const DEMO_COURSES: DiscoveredCourse[] = [
     academicYear: '26/27',
     cleanTitle: 'Software Engineering',
     categoryType: 'credit',
+    term: null,
+    startDate: 1799625600, // 2027-01-11 (Term 2, inferred from dates)
+    endDate: 1806019200, // 2027-03-26
   },
   {
     id: 104,
@@ -73,6 +85,9 @@ export const DEMO_COURSES: DiscoveredCourse[] = [
     academicYear: null,
     cleanTitle: 'UCL Academic Writing & Assessment Support Hub',
     categoryType: 'support',
+    term: null,
+    startDate: null,
+    endDate: null,
   },
   {
     id: 105,
@@ -87,6 +102,9 @@ export const DEMO_COURSES: DiscoveredCourse[] = [
     academicYear: '25/26',
     cleanTitle: 'Quantitative Methods',
     categoryType: 'credit',
+    term: null,
+    startDate: 1759104000, // 2025-09-29
+    endDate: 1765497600, // 2025-12-12
   },
 ];
 
@@ -331,21 +349,31 @@ export function installDemoChromeMock(onOpenOptions: () => void): DemoController
       const cat = pref?.categoryOverride ?? c.categoryType;
       if (cat === 'credit') creditIdx++;
       else supportIdx++;
-      const root = buildCourseRootFolder(
-        c,
-        currentCfg.namingPreset,
-        creditIdx,
-        supportIdx,
-        cat,
-        pref?.customFolderName
-      );
+      const root =
+        currentCfg.namingPreset === 'smart_hierarchy'
+          ? buildSmartCourseRoot({
+              course: c,
+              effectiveCategory: cat,
+              yearGrouping: currentCfg.yearGrouping,
+              pref,
+              nowMs: Date.now(),
+            })
+          : buildCourseRootFolder(
+              c,
+              currentCfg.namingPreset,
+              creditIdx,
+              supportIdx,
+              cat,
+              pref?.customFolderName
+            );
       courseRoots.set(c.id, { course: c, root });
     }
 
     const planned: Array<{
       sample: SampleMoodleFile;
       course: DiscoveredCourse;
-      relPath: string;
+      /** null when the original is not stored (PDF unification). */
+      relPath: string | null;
       allyRelPath: string | null;
       candRelPath: string | null;
     }> = [];
@@ -360,19 +388,36 @@ export function installDemoChromeMock(onOpenOptions: () => void): DemoController
         resolvedFilename: s.resolvedFilename,
         preset: currentCfg.namingPreset,
         candidateNumber: currentCfg.candidateNumber,
-        allyAlwaysKeepCopy: currentCfg.allyAlwaysKeepCopy,
+        allyAlwaysKeepCopy: currentCfg.fileFormatMode === 'keep_both',
         maxRelativePathLength: MAX_LOCAL_RELATIVE_PATH_LENGTH,
         maxSegmentLength: MAX_LOCAL_SEGMENT_LENGTH,
+        effectiveCategory:
+          currentCfg.coursePreferences[cr.course.id]?.categoryOverride ?? cr.course.categoryType,
+        normalizeFilenames:
+          currentCfg.namingPreset !== 'ucl_strict' && currentCfg.normalizeFilenames,
+        readingsLayout: currentCfg.readingsLayout,
       });
-      const wantAlly =
-        currentCfg.allyEnabled &&
+      // Mirrors syncEngine.isPdfUnificationCandidate
+      const convertible =
         Boolean(plan.allyPdfRelativePath) &&
-        (!s.hasNativeSiblingPdf || currentCfg.allyAlwaysKeepCopy);
+        !plan.isHomeworkBlankTemplate &&
+        !plan.candidateCopyRelativePath &&
+        !mustKeepOriginalFilename(s.resolvedFilename, s.item.activityName);
+      const mode = currentCfg.fileFormatMode;
+      let relPath: string | null = plan.relativePath;
+      let allyRelPath: string | null = null;
+      if (convertible && mode === 'keep_both') {
+        allyRelPath = plan.allyPdfRelativePath;
+      } else if (convertible && mode === 'pdf_unified') {
+        // Lecturer PDF of the same content exists: skip the Office file entirely; otherwise keep only the Ally PDF
+        relPath = null;
+        allyRelPath = s.hasNativeSiblingPdf ? null : plan.allyPdfRelativePath;
+      }
       planned.push({
         sample: s,
         course: cr.course,
-        relPath: plan.relativePath,
-        allyRelPath: wantAlly ? plan.allyPdfRelativePath : null,
+        relPath,
+        allyRelPath,
         candRelPath: plan.candidateCopyRelativePath,
       });
     }
@@ -410,9 +455,13 @@ export function installDemoChromeMock(onOpenOptions: () => void): DemoController
           courseTitle: p.course.cleanTitle,
           sectionTitle: p.sample.item.sectionTitle,
           filename: p.sample.resolvedFilename,
-          relativePath: p.relPath,
+          relativePath: p.relPath ?? p.allyRelPath ?? '',
           kind: p.sample.item.kind,
-          status: syncedKeys.has(p.sample.item.resourceKey) ? 'exists' : 'new',
+          status: syncedKeys.has(p.sample.item.resourceKey)
+            ? 'exists'
+            : !p.relPath && !p.allyRelPath
+              ? 'unified_pdf'
+              : 'new',
           willGenerateAllyPdf: Boolean(p.allyRelPath),
         }));
         await appendSyncLog({
@@ -459,15 +508,17 @@ export function installDemoChromeMock(onOpenOptions: () => void): DemoController
           skippedCount++;
         } else {
           syncedKeys.add(p.sample.item.resourceKey);
-          newCount++;
-          bytes += p.sample.bytes;
-          upsertVirtual({ path: p.relPath, bytes: p.sample.bytes, kind: 'original' });
-          recent.unshift({
-            path: p.relPath,
-            bytes: p.sample.bytes,
-            kind: 'original',
-            timestamp: Date.now(),
-          });
+          if (p.relPath || p.allyRelPath) newCount++;
+          if (p.relPath) {
+            bytes += p.sample.bytes;
+            upsertVirtual({ path: p.relPath, bytes: p.sample.bytes, kind: 'original' });
+            recent.unshift({
+              path: p.relPath,
+              bytes: p.sample.bytes,
+              kind: 'original',
+              timestamp: Date.now(),
+            });
+          }
 
           if (p.allyRelPath) {
             allyCount++;
@@ -515,13 +566,12 @@ export function installDemoChromeMock(onOpenOptions: () => void): DemoController
           upsertVirtual({ path: `${cr.root}/INDEX.md`, bytes: 2048, kind: 'index' });
         }
         upsertVirtual({ path: 'INDEX.md', bytes: 3072, kind: 'index' });
-        if (config.namingPreset === 'ucl_strict') {
-          upsertVirtual({
-            path: '99_System_and_Reports/00_COURSE_MATERIALS_MASTER_MANIFEST.md',
-            bytes: 4096,
-            kind: 'index',
-          });
-        }
+        // syncEngine writes the master manifest together with the master INDEX.md
+        upsertVirtual({
+          path: '99_System_and_Reports/00_COURSE_MATERIALS_MASTER_MANIFEST.md',
+          bytes: 4096,
+          kind: 'index',
+        });
         virtualFiles = [...nextVirtual];
       }
 
@@ -531,7 +581,9 @@ export function installDemoChromeMock(onOpenOptions: () => void): DemoController
         level: 'success',
         message:
           newCount > 0
-            ? `Synced ${newCount} new file(s) and ${allyCount} Ally Tagged PDF(s) (${skippedCount} already up-to-date).`
+            ? config.fileFormatMode === 'pdf_unified'
+              ? `Synced ${newCount} new file(s) (${skippedCount} already up-to-date).`
+              : `Synced ${newCount} new file(s) and ${allyCount} Ally Tagged PDF(s) (${skippedCount} already up-to-date).`
             : `Append-Only check complete: 0 new files (${skippedCount} existing files untouched).`,
       });
 
@@ -586,40 +638,38 @@ export function installDemoChromeMock(onOpenOptions: () => void): DemoController
             }
             return { ok: true };
           case 'UI_SAVE_CONFIG': {
+            // Mirrors the service worker: a valid fileFormatMode wins, legacy Ally-only patches are
+            // translated, and the Ally flags are always re-derived so they never contradict the mode.
+            const next: SyncConfig = {
+              ...config,
+              ...msg.patch,
+              ...resolveFormatPatch(config, msg.patch),
+            };
             const destChanged =
-              (msg.patch.destinationMode !== undefined &&
-                msg.patch.destinationMode !== config.destinationMode) ||
-              (msg.patch.downloadsSubfolder !== undefined &&
-                msg.patch.downloadsSubfolder !== config.downloadsSubfolder);
+              next.destinationMode !== config.destinationMode ||
+              (next.destinationMode === 'downloads' && next.downloadsSubfolder !== config.downloadsSubfolder) ||
+              (next.destinationMode === 'local_fsaa' && next.fsaaFolderName !== config.fsaaFolderName) ||
+              (next.destinationMode === 'google_drive' && next.googleDriveFolderId !== config.googleDriveFolderId);
             if (destChanged) {
               syncedKeys.clear();
               virtualFiles = [];
             }
-            const next: SyncConfig = { ...config, ...msg.patch };
             emitConfigChange(config, next);
             return { ok: true, config: next };
           }
-          case 'UI_SET_COURSE_PREF': {
-            const existing = config.coursePreferences[msg.courseId] ?? {
-              courseId: msg.courseId,
-              enabled: true,
-            };
-            const next: SyncConfig = {
-              ...config,
-              coursePreferences: {
-                ...config.coursePreferences,
-                [msg.courseId]: { ...existing, ...msg.pref, courseId: msg.courseId },
-              },
-            };
-            emitConfigChange(config, next);
-            return { ok: true, config: next };
-          }
+          case 'UI_SET_COURSE_PREF':
           case 'UI_SET_COURSE_PREFS': {
+            const updates: Record<number, Partial<CoursePreference>> =
+              msg.type === 'UI_SET_COURSE_PREF' ? { [msg.courseId]: msg.pref } : msg.prefs;
             const merged = { ...config.coursePreferences };
-            for (const [rawId, patch] of Object.entries(msg.prefs)) {
+            for (const [rawId, patch] of Object.entries(updates)) {
               const cid = Number(rawId);
-              const existing = merged[cid] ?? { courseId: cid, enabled: true };
-              merged[cid] = { ...existing, ...patch, courseId: cid };
+              if (!Number.isFinite(cid) || !patch || typeof patch !== 'object') continue;
+              const existing: CoursePreference = merged[cid] ?? {
+                courseId: cid,
+                enabled: config.discoveredCourses.find((c) => c.id === cid)?.isInProgress ?? false,
+              };
+              merged[cid] = mergeCoursePreference({ ...existing, courseId: cid }, patch);
             }
             const next: SyncConfig = { ...config, coursePreferences: merged };
             emitConfigChange(config, next);
@@ -717,7 +767,7 @@ export function installDemoChromeMock(onOpenOptions: () => void): DemoController
             };
             emitConfigChange(config, next);
             emitProgressChange({ ...INITIAL_PROGRESS });
-            return { ok: true };
+            return { ok: true, config: next };
           }
           default:
             return { ok: true };

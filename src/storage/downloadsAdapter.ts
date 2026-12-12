@@ -8,7 +8,14 @@ import { hasCandidateCopy } from '../shared/db';
 import { callSwRpc } from '../shared/messaging';
 import { sanitizePathSegment } from '../core/filenameResolver';
 import { computeStringSha256, consumeStreamWithHash } from '../core/streamPipeline';
-import type { AdapterReadyCheck, StorageAdapter, StreamSource, WriteResult } from './adapter';
+import type {
+  AdapterReadyCheck,
+  DeleteOwnedFileOptions,
+  DeleteOwnedFileResult,
+  StorageAdapter,
+  StreamSource,
+  WriteResult,
+} from './adapter';
 
 export interface DownloadsRpcTransport {
   downloadBlob(
@@ -23,6 +30,11 @@ export interface DownloadsRpcTransport {
   ): Promise<{ downloadId: number; state: 'complete' | 'interrupted'; error?: string }>;
   setDownloadsUi(enabled: boolean): Promise<void>;
   searchDownloadExists(downloadId: number): Promise<boolean>;
+}
+
+/** Separator-, case- and Unicode-normalized (NFC; macOS reports NFD) path for comparisons. */
+export function normalizePathForCompare(path: string): string {
+  return path.normalize('NFC').replace(/\\/g, '/').replace(/\/{2,}/g, '/').toLowerCase();
 }
 
 /**
@@ -87,11 +99,19 @@ export function buildDownloadsFilename(rootSubfolder: string, relativePath: stri
   return [rootSubfolder, ...segments].join('/');
 }
 
-function safeRootSubfolder(rootSubfolder: string): string {
+export function safeRootSubfolder(rootSubfolder: string): string {
   const sanitized = sanitizePathSegment(rootSubfolder || 'UCL_Moodle_Sync', { maxLength: 35 });
   // Never let the root collapse to '', '.', '..' or a hidden dot-folder
   if (!sanitized || sanitized.startsWith('.')) return 'UCL_Moodle_Sync';
   return sanitized;
+}
+
+/**
+ * Relative-path budget for a Downloads subfolder: the MAX_LOCAL_RELATIVE_PATH_LENGTH Windows-safe budget minus
+ * `<rootSubfolder>/` (never below 75). Shared with the Options folder preview.
+ */
+export function downloadsMaxRelativePathLength(rootSubfolder: string): number {
+  return Math.max(75, MAX_LOCAL_RELATIVE_PATH_LENGTH - (safeRootSubfolder(rootSubfolder).length + 1));
 }
 
 export class DownloadsAdapter implements StorageAdapter {
@@ -105,10 +125,7 @@ export class DownloadsAdapter implements StorageAdapter {
   constructor(rootSubfolder: string, transport: DownloadsRpcTransport) {
     this.rootSubfolder = safeRootSubfolder(rootSubfolder);
     // Reserve rootSubfolder + '/' out of 130-char Windows MAX_PATH budget
-    this.maxRelativePathLength = Math.max(
-      75,
-      MAX_LOCAL_RELATIVE_PATH_LENGTH - (this.rootSubfolder.length + 1)
-    );
+    this.maxRelativePathLength = downloadsMaxRelativePathLength(this.rootSubfolder);
     this.transport = transport;
   }
 
@@ -144,6 +161,16 @@ export class DownloadsAdapter implements StorageAdapter {
     } catch {
       return true;
     }
+  }
+
+  /**
+   * Never deletes. Extensions cannot read files back from the Downloads folder, so there is no
+   * way to confirm the user didn't edit the original in place, and `chrome.downloads.removeFile`
+   * is irreversible (no Trash). PDF unification therefore keeps the original in this mode.
+   */
+  async deleteOwnedFile(opts: DeleteOwnedFileOptions): Promise<DeleteOwnedFileResult> {
+    opts.signal?.throwIfAborted();
+    return { removed: false, reason: "Downloads folder can't confirm the file wasn't edited" };
   }
 
   async writeStream(

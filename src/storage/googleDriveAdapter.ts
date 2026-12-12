@@ -20,7 +20,14 @@ import {
   computeStringSha256,
   consumeStreamWithHash,
 } from '../core/streamPipeline';
-import type { AdapterReadyCheck, StorageAdapter, StreamSource, WriteResult } from './adapter';
+import type {
+  AdapterReadyCheck,
+  DeleteOwnedFileOptions,
+  DeleteOwnedFileResult,
+  StorageAdapter,
+  StreamSource,
+  WriteResult,
+} from './adapter';
 
 const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD_BASE = 'https://www.googleapis.com/upload/drive/v3';
@@ -1165,6 +1172,124 @@ export class GoogleDriveAdapter implements StorageAdapter {
     }
     // Create-once: never PATCH an existing file (e.g. a user-edited candidate copy)
     return this.writeStreamInternal(relativePath, source, signal, true);
+  }
+
+  /**
+   * Moves a temporary original we uploaded (PDF unification) to Drive Trash (recoverable for
+   * 30 days; never a hard DELETE). Refuses unless:
+   * - `remoteId` (our journal's file id) and `expectedSha256` are present,
+   * - the file exists, is not trashed, is not a Google-native doc, still has the expected
+   *   name and still sits in the folder that `relativePath` resolves to (not moved/renamed),
+   * - Drive's `sha256Checksum`, when returned, equals `expectedSha256` (user edit => refuse).
+   * When Drive omits `sha256Checksum` (not guaranteed for every file) we fall back to the size:
+   * Drive's `size` must equal the caller's `expectedBytes`; with either missing we refuse.
+   * (md5 is not compared: the journal does not record one.)
+   */
+  async deleteOwnedFile(opts: DeleteOwnedFileOptions): Promise<DeleteOwnedFileResult> {
+    const { relativePath, remoteId, expectedSha256, expectedBytes, signal } = opts;
+    signal?.throwIfAborted();
+    if (!remoteId) return { removed: false, reason: 'no Drive file id recorded' };
+    if (!expectedSha256) return { removed: false, reason: 'no recorded sha256 to verify ownership' };
+
+    const parts = relativePath.split('/').filter(Boolean);
+    const filename = parts.pop();
+    if (!filename) return { removed: false, reason: 'invalid relative path' };
+
+    const evictCacheIfOurs = async (): Promise<void> => {
+      // Best effort: a cache/IndexedDB hiccup must never turn a completed trash into a failure
+      try {
+        const cached = await getDriveCacheEntry(`file:${relativePath}`);
+        if (cached?.driveId === remoteId) await deleteDriveCacheEntry(`file:${relativePath}`);
+      } catch {
+        /* ignore */
+      }
+    };
+
+    const metaResp = await this.driveFetch(
+      `${DRIVE_API_BASE}/files/${encodeURIComponent(remoteId)}?fields=id,name,mimeType,trashed,sha256Checksum,size,parents&supportsAllDrives=true`,
+      (token) => ({ method: 'GET', headers: { Authorization: `Bearer ${token}` } }),
+      signal
+    );
+    if (metaResp.status === 404) {
+      await evictCacheIfOurs();
+      return { removed: false, reason: 'file not found in Drive' };
+    }
+    if (metaResp.status === 403) {
+      // e.g. file now owned by someone else / no access; only rate limits should abort the run
+      const reason = await parseDriveErrorReason(metaResp);
+      if (reason === 'userRateLimitExceeded' || reason === 'rateLimitExceeded' || reason === 'quotaExceeded') {
+        throw new Error(`Google Drive rate limit while checking ${remoteId} (${reason})`);
+      }
+      return { removed: false, reason: `Drive refused metadata access (${reason ?? 'forbidden'})` };
+    }
+    if (!metaResp.ok) {
+      throw new Error(`Google Drive metadata lookup failed for ${remoteId} (HTTP ${metaResp.status})`);
+    }
+    const meta = (await metaResp.json()) as {
+      id?: string;
+      name?: string;
+      mimeType?: string;
+      trashed?: boolean;
+      sha256Checksum?: string;
+      size?: string;
+      parents?: string[];
+    };
+    if (!meta.id || meta.trashed) {
+      await evictCacheIfOurs();
+      return { removed: false, reason: 'file already trashed or missing' };
+    }
+    if (meta.mimeType?.startsWith('application/vnd.google-apps.')) {
+      return { removed: false, reason: 'file is a Google-native document (converted or edited)' };
+    }
+    if (meta.name !== filename) {
+      return { removed: false, reason: 'file was renamed in Drive' };
+    }
+    if (meta.sha256Checksum) {
+      if (meta.sha256Checksum.toLowerCase() !== expectedSha256.toLowerCase()) {
+        return { removed: false, reason: 'file content changed since upload (sha256 mismatch)' };
+      }
+    } else {
+      const driveSize = meta.size !== undefined ? Number(meta.size) : NaN;
+      if (typeof expectedBytes !== 'number' || !Number.isFinite(driveSize)) {
+        return { removed: false, reason: 'Drive returned no checksum and size cannot be verified' };
+      }
+      if (driveSize !== expectedBytes) {
+        return { removed: false, reason: 'file content changed since upload (size mismatch)' };
+      }
+    }
+
+    const parentId = await this.resolveDirectoryReadOnly(parts.join('/'), signal);
+    if (!parentId || !meta.parents?.includes(parentId)) {
+      return { removed: false, reason: 'file was moved to a different folder' };
+    }
+
+    signal?.throwIfAborted();
+    const trashResp = await this.driveFetch(
+      `${DRIVE_API_BASE}/files/${encodeURIComponent(remoteId)}?fields=id,trashed&supportsAllDrives=true`,
+      (token) => ({
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ trashed: true }),
+      }),
+      signal
+    );
+    if (trashResp.status === 404) {
+      await evictCacheIfOurs();
+      return { removed: false, reason: 'file not found in Drive' };
+    }
+    if (trashResp.status === 403) {
+      // e.g. shared-drive role without trash rights; not an auth failure for the whole run
+      const reason = await parseDriveErrorReason(trashResp);
+      if (reason === 'userRateLimitExceeded' || reason === 'rateLimitExceeded' || reason === 'quotaExceeded') {
+        throw new Error(`Google Drive rate limit while trashing ${remoteId} (${reason})`);
+      }
+      return { removed: false, reason: `Drive refused to trash file (${reason ?? 'forbidden'})` };
+    }
+    if (!trashResp.ok) {
+      throw new Error(`Google Drive trash failed for ${remoteId} (HTTP ${trashResp.status})`);
+    }
+    await evictCacheIfOurs().catch(() => {});
+    return { removed: true };
   }
 
   async writeText(

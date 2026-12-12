@@ -37,4 +37,30 @@ export interface StorageAdapter {
     signal?: AbortSignal
   ): Promise<WriteResult>;
   writeText(relativePath: string, content: string, mimeType?: string): Promise<WriteResult>;
+  /**
+   * Removes a file THIS extension wrote earlier (PDF unification replaces a temporary original).
+   * Must refuse (return `{ removed: false, reason }`, never throw for "not safe") when the file is
+   * missing, was moved, or its content no longer matches `expectedSha256` (user edited it).
+   * Optional: adapters without it simply never delete.
+   */
+  deleteOwnedFile?(opts: DeleteOwnedFileOptions): Promise<DeleteOwnedFileResult>;
+}
+
+export interface DeleteOwnedFileOptions {
+  relativePath: string;
+  remoteId?: string;
+  /** sha256 recorded in the journal when the file was written (null = unknown, adapter must refuse unless it can verify ownership another way). */
+  expectedSha256: string | null;
+  /**
+   * Byte count recorded when the file was written. Used by adapters whose backend may not
+   * return a sha256 (Google Drive): with no checksum they only delete when the size matches.
+   */
+  expectedBytes?: number;
+  signal?: AbortSignal;
+}
+
+export interface DeleteOwnedFileResult {
+  removed: boolean;
+  /** Human-readable reason when not removed (logged as "replace blocked"). */
+  reason?: string;
 }

@@ -16,10 +16,21 @@ import {
   saveFsaaRootHandle,
 } from '../../shared/db';
 import { sendUiMessage } from '../../shared/messaging';
+import { mergeCoursePreference } from '../../shared/configMigration';
+import {
+  resolveAcademicYearFolder,
+  resolveCourseTerm,
+  termFolderName,
+} from '../../core/smartHierarchy';
+import { FolderTreePreview } from './FolderTreePreview';
 import type {
   CourseCategoryType,
   CoursePreference,
+  CourseTerm,
   DiscoveredCourse,
+  FileFormatMode,
+  NamingPreset,
+  ReadingsLayout,
   SyncConfig,
   SyncLogEntry,
   SyncProgressState,
@@ -88,6 +99,96 @@ function radioKeyHandler(onActivate: () => void) {
   };
 }
 
+/** Selectable card in a `role="radiogroup"` (same look as the destination cards). */
+const RadioCard: React.FC<{
+  checked: boolean;
+  onSelect: () => void;
+  title: string;
+  badge?: string;
+  compact?: boolean;
+  children?: React.ReactNode;
+}> = ({ checked, onSelect, title, badge, compact, children }) => (
+  <div
+    role="radio"
+    aria-checked={checked}
+    tabIndex={0}
+    className={`radio-card ${checked ? 'selected' : ''} ${compact ? 'radio-card-compact' : ''}`}
+    onClick={onSelect}
+    onKeyDown={radioKeyHandler(onSelect)}
+  >
+    <div className="row-between">
+      <div className="row">
+        <span className="radio-dot" aria-hidden="true" />
+        <strong>{title}</strong>
+      </div>
+      {badge && <span className="muted">{badge}</span>}
+    </div>
+    {children && (
+      <div className="muted" style={{ marginTop: 4, marginLeft: 22 }}>
+        {children}
+      </div>
+    )}
+  </div>
+);
+
+const TERM_CHOICES: Array<{ value: CourseTerm; label: string }> = [
+  { value: 'term_1', label: 'Term 1' },
+  { value: 'term_2', label: 'Term 2' },
+  { value: 'term_3', label: 'Term 3' },
+  { value: 'full_year', label: 'Full Year' },
+];
+
+/** `2026-27` folder -> `26/27`; null when unparseable. */
+function folderYearToShort(folder: string): string | null {
+  const m = folder.match(/^20(\d{2})-(\d{2})$/);
+  return m ? `${m[1]}/${m[2]}` : null;
+}
+
+function safeDetectedYear(course: DiscoveredCourse, nowMs: number): string | null {
+  try {
+    return folderYearToShort(resolveAcademicYearFolder(course, undefined, nowMs)) ?? course.academicYear;
+  } catch {
+    return course.academicYear;
+  }
+}
+
+function safeDetectedTerm(course: DiscoveredCourse): CourseTerm | null {
+  try {
+    return resolveCourseTerm(course, undefined);
+  } catch {
+    return course.term ?? null;
+  }
+}
+
+function termLabel(term: CourseTerm): string {
+  try {
+    return termFolderName(term);
+  } catch {
+    return TERM_CHOICES.find((t) => t.value === term)?.label ?? term;
+  }
+}
+
+/** `YY/YY` choices spanning one year either side of every detected year (and the current one). */
+function academicYearChoices(courses: DiscoveredCourse[], nowMs: number): string[] {
+  const starts = new Set<number>();
+  const now = new Date(nowMs);
+  const currentStart = now.getUTCMonth() >= 8 ? now.getUTCFullYear() : now.getUTCFullYear() - 1;
+  starts.add(currentStart % 100);
+  for (const c of courses) {
+    const y = safeDetectedYear(c, nowMs);
+    const m = y?.match(/^(\d{2})\/\d{2}$/);
+    if (m) starts.add(Number(m[1]));
+  }
+  // Clamp to 00..99 so a 2000s/2090s edge never yields "-1/00" or a three-digit year
+  const min = Math.max(0, Math.min(...starts) - 1);
+  const max = Math.min(99, Math.max(...starts) + 1);
+  const out: string[] = [];
+  for (let y = min; y <= max; y++) {
+    out.push(`${String(y).padStart(2, '0')}/${String((y + 1) % 100).padStart(2, '0')}`);
+  }
+  return out;
+}
+
 export const OptionsApp: React.FC = () => {
   const [activeTab, setActiveTab] = useState<TabId>('destination');
   const [config, setConfig] = useState<SyncConfig>(DEFAULT_CONFIG);
@@ -103,6 +204,8 @@ export const OptionsApp: React.FC = () => {
   );
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [drafts, setDrafts] = useState<Partial<Record<DraftField, string>>>({});
+  /** Set once the user switches folder style in this session (shows the "existing files stay" notice). */
+  const [styleChanged, setStyleChanged] = useState(false);
   // Monotonic counters: a response is applied only if no newer request has been issued since.
   const stateRequestRef = useRef(0);
   const logsRequestRef = useRef(0);
@@ -239,6 +342,24 @@ export const OptionsApp: React.FC = () => {
     }
     showToast('danger', res?.error ?? 'Failed to save settings.');
     return false;
+  };
+
+  const selectFolderStyle = async (preset: NamingPreset) => {
+    if (preset === config.namingPreset) return;
+    const ok = await updateConfig(
+      preset === 'ucl_strict' ? { namingPreset: preset, generateIndexMd: true } : { namingPreset: preset }
+    );
+    // Only claim the style changed once it actually saved
+    if (ok) setStyleChanged(true);
+  };
+
+  const selectReadingsLayout = (layout: ReadingsLayout) => {
+    if (layout !== config.readingsLayout) void updateConfig({ readingsLayout: layout });
+  };
+
+  /** The service worker derives `allyEnabled` / `allyAlwaysKeepCopy` from `fileFormatMode`. */
+  const selectFileFormat = (mode: FileFormatMode) => {
+    if (mode !== config.fileFormatMode) void updateConfig({ fileFormatMode: mode });
   };
 
   const draftValue = (field: DraftField): string => drafts[field] ?? String(config[field] ?? '');
@@ -401,7 +522,7 @@ export const OptionsApp: React.FC = () => {
           courseId,
           enabled: c.discoveredCourses.find((d) => d.id === courseId)?.isInProgress ?? false,
         };
-        merged[courseId] = { ...base, ...pref, courseId };
+        merged[courseId] = mergeCoursePreference({ ...base, courseId }, pref);
       }
       return { ...c, coursePreferences: merged };
     });
@@ -544,13 +665,21 @@ export const OptionsApp: React.FC = () => {
       )
     : config.discoveredCourses;
 
-  // Group discovered courses by academic year
+  const isSmart = config.namingPreset === 'smart_hierarchy';
+  const isStrict = config.namingPreset === 'ucl_strict';
+  const showTerm = isSmart && config.yearGrouping === 'year_and_term';
+  const nowMs = Date.now();
+
+  // Group discovered courses by the academic year their folder uses (override > detected > Moodle)
   const groupedCourses = visibleCourses.reduce<Record<string, DiscoveredCourse[]>>((acc, c) => {
-    const key = c.academicYear ? `Academic Year ${c.academicYear}` : 'Ongoing / Support Modules';
+    const pref = config.coursePreferences[c.id];
+    const year = pref?.academicYearOverride ?? safeDetectedYear(c, nowMs) ?? c.academicYear;
+    const key = year ? `Academic Year ${year}` : 'Ongoing / Support Modules';
     acc[key] = acc[key] ?? [];
     acc[key].push(c);
     return acc;
   }, {});
+  const yearChoices = isSmart ? academicYearChoices(config.discoveredCourses, nowMs) : [];
 
   const filteredLogs = logs.filter((l) =>
     logFilter === 'all' ? true : logFilter === 'error' ? l.level === 'error' : l.level !== 'info'
@@ -1149,6 +1278,15 @@ export const OptionsApp: React.FC = () => {
             </div>
           </div>
 
+          {isSmart && config.discoveredCourses.length > 0 && (
+            <span className="muted">
+              {showTerm
+                ? 'Academic year and term decide where each course folder goes.'
+                : 'Academic year decides where each course folder goes.'}{' '}
+              Auto uses the course title and Moodle course dates.
+            </span>
+          )}
+
           {config.discoveredCourses.length === 0 ? (
             <div className="card muted">
               No courses loaded yet. Sign into <code>moodle.ucl.ac.uk</code> and click{' '}
@@ -1168,7 +1306,9 @@ export const OptionsApp: React.FC = () => {
                         <th style={{ width: 100 }}>Code</th>
                         <th>Title</th>
                         <th style={{ width: 110 }}>Group</th>
-                        <th style={{ width: 85 }}>Term</th>
+                        {isSmart && <th style={{ width: 120 }}>Academic year</th>}
+                        {showTerm && <th style={{ width: 120 }}>Term</th>}
+                        <th style={{ width: 70 }}>Status</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -1176,6 +1316,8 @@ export const OptionsApp: React.FC = () => {
                         const pref = config.coursePreferences[c.id];
                         const enabled = pref ? pref.enabled : c.isInProgress;
                         const cat = pref?.categoryOverride ?? c.categoryType;
+                        const detectedYear = isSmart ? safeDetectedYear(c, nowMs) : null;
+                        const detectedTerm = showTerm ? safeDetectedTerm(c) : null;
                         return (
                           <tr key={c.id}>
                             <td>
@@ -1202,6 +1344,70 @@ export const OptionsApp: React.FC = () => {
                                 <option value="support">Support</option>
                               </select>
                             </td>
+                            {isSmart && (
+                              <td>
+                                {cat === 'support' ? (
+                                  <span className="muted">Hubs folder</span>
+                                ) : (
+                                  <select
+                                    className="select"
+                                    aria-label={`Academic year for ${c.primaryCode}`}
+                                    style={{ padding: '3px 6px', width: 110, fontSize: 12 }}
+                                    value={pref?.academicYearOverride ?? ''}
+                                    onChange={(e) =>
+                                      void saveCoursePrefs({
+                                        [c.id]: { academicYearOverride: e.target.value || null },
+                                      })
+                                    }
+                                  >
+                                    <option value="">
+                                      {detectedYear ? `Auto (${detectedYear})` : 'Auto'}
+                                    </option>
+                                    {yearChoices.map((y) => (
+                                      <option key={y} value={y}>
+                                        {y}
+                                      </option>
+                                    ))}
+                                    {pref?.academicYearOverride &&
+                                      !yearChoices.includes(pref.academicYearOverride) && (
+                                        <option value={pref.academicYearOverride}>
+                                          {pref.academicYearOverride}
+                                        </option>
+                                      )}
+                                  </select>
+                                )}
+                              </td>
+                            )}
+                            {showTerm && (
+                              <td>
+                                {cat === 'support' ? (
+                                  <span className="muted">&mdash;</span>
+                                ) : (
+                                  <select
+                                    className="select"
+                                    aria-label={`Term for ${c.primaryCode}`}
+                                    style={{ padding: '3px 6px', width: 110, fontSize: 12 }}
+                                    value={pref?.termOverride ?? ''}
+                                    onChange={(e) =>
+                                      void saveCoursePrefs({
+                                        [c.id]: {
+                                          termOverride: (e.target.value || null) as CourseTerm | null,
+                                        },
+                                      })
+                                    }
+                                  >
+                                    <option value="">
+                                      {detectedTerm ? `Auto (${termLabel(detectedTerm)})` : 'Auto'}
+                                    </option>
+                                    {TERM_CHOICES.map((t) => (
+                                      <option key={t.value} value={t.value}>
+                                        {t.label}
+                                      </option>
+                                    ))}
+                                  </select>
+                                )}
+                              </td>
+                            )}
                             <td className="muted">{c.isInProgress ? 'Current' : 'Past'}</td>
                           </tr>
                         );
@@ -1225,60 +1431,105 @@ export const OptionsApp: React.FC = () => {
           style={{ gap: 12 }}
         >
           <div className="card col" style={{ gap: 10 }}>
-            <strong>Folder structure</strong>
+            <strong id="folder-style-label">Folder style</strong>
 
             <div
               role="radiogroup"
-              aria-label="Folder structure preset"
+              aria-labelledby="folder-style-label"
               className="col"
               style={{ gap: 8 }}
             >
-              <div
-                role="radio"
-                aria-checked={config.namingPreset === 'clean_mirror'}
-                tabIndex={0}
-                className={`radio-card ${config.namingPreset === 'clean_mirror' ? 'selected' : ''}`}
-                onClick={() => void updateConfig({ namingPreset: 'clean_mirror' })}
-                onKeyDown={radioKeyHandler(() =>
-                  void updateConfig({ namingPreset: 'clean_mirror' })
-                )}
+              <RadioCard
+                checked={config.namingPreset === 'smart_hierarchy'}
+                onSelect={() => void selectFolderStyle('smart_hierarchy')}
+                title="Smart hierarchy"
+                badge="Default"
               >
-                <div className="row-between">
-                  <div className="row">
-                    <span className="radio-dot" aria-hidden="true" />
-                    <strong>Original Moodle names</strong>
-                  </div>
-                  <span className="muted">Default</span>
-                </div>
-                <div className="muted" style={{ marginTop: 4, marginLeft: 22 }}>
-                  Keeps original filenames inside section folders:{' '}
-                  <code>BASC0047 - Machine Reasoning/01_Week 1/Lecture 1.pptx</code>
-                </div>
-              </div>
+                Year → Course → Lectures / Readings / Labs / Assessments / Exams → Week:{' '}
+                <code>2026-27/BASC0047 - Machine Reasoning/01 Lectures/Week 01 - Foundations/</code>
+              </RadioCard>
 
-              <div
-                role="radio"
-                aria-checked={config.namingPreset === 'ucl_strict'}
-                tabIndex={0}
-                className={`radio-card ${config.namingPreset === 'ucl_strict' ? 'selected' : ''}`}
-                onClick={() =>
-                  void updateConfig({ namingPreset: 'ucl_strict', generateIndexMd: true })
-                }
-                onKeyDown={radioKeyHandler(() =>
-                  void updateConfig({ namingPreset: 'ucl_strict', generateIndexMd: true })
-                )}
+              <RadioCard
+                checked={config.namingPreset === 'clean_mirror'}
+                onSelect={() => void selectFolderStyle('clean_mirror')}
+                title="Clean Moodle mirror"
               >
-                <div className="row">
-                  <span className="radio-dot" aria-hidden="true" />
-                  <strong>Structured academic folders</strong>
-                </div>
-                <div className="muted" style={{ marginTop: 4, marginLeft: 22 }}>
-                  Numbered folders with separate <code>Homework/</code> and <code>Readings/</code>{' '}
-                  subfolders plus an <code>INDEX.md</code> file list:{' '}
-                  <code>01_BASC0047_.../02_Lectures/Week_01_.../BASC0047_Week_01_...</code>
+                Original Moodle section names, one folder per section:{' '}
+                <code>BASC0047 - Machine Reasoning/01_Week 1/Lecture 1.pdf</code>
+              </RadioCard>
+
+              <RadioCard
+                checked={config.namingPreset === 'ucl_strict'}
+                onSelect={() => void selectFolderStyle('ucl_strict')}
+                title="UCL strict"
+              >
+                Numbered folders with separate <code>Homework/</code> and <code>Readings/</code>{' '}
+                subfolders plus an <code>INDEX.md</code> file list:{' '}
+                <code>01_BASC0047_.../02_Lectures/Week_01_.../BASC0047_Week_01_...</code>
+              </RadioCard>
+            </div>
+
+            {styleChanged && (
+              <div className="alert alert-info" role="status">
+                <span>
+                  Files already synced stay where they are. New files use the new folder
+                  structure.
+                </span>
+              </div>
+            )}
+
+            {isSmart && (
+              <div className="col sub-settings" style={{ gap: 10 }}>
+                <label className="row" style={{ cursor: 'pointer', alignItems: 'flex-start' }}>
+                  <input
+                    type="checkbox"
+                    checked={config.yearGrouping === 'year_and_term'}
+                    onChange={(e) =>
+                      void updateConfig({
+                        yearGrouping: e.target.checked ? 'year_and_term' : 'academic_year',
+                      })
+                    }
+                  />
+                  <span className="col" style={{ gap: 2 }}>
+                    <span>Group by term</span>
+                    <span className="muted">
+                      Adds a <code>Term 1</code> / <code>Term 2</code> / <code>Term 3</code> /{' '}
+                      <code>Full Year</code> folder inside each year. Courses with no detected
+                      term stay directly under the year.
+                    </span>
+                  </span>
+                </label>
+
+                <div className="col" style={{ gap: 6 }}>
+                  <span id="readings-layout-label" style={{ fontWeight: 500 }}>
+                    Readings layout
+                  </span>
+                  <div
+                    role="radiogroup"
+                    aria-labelledby="readings-layout-label"
+                    className="row radio-row"
+                    style={{ gap: 8, alignItems: 'stretch' }}
+                  >
+                    <RadioCard
+                      compact
+                      checked={config.readingsLayout === 'by_week'}
+                      onSelect={() => selectReadingsLayout('by_week')}
+                      title="By week"
+                    >
+                      <code>02 Readings/Week 01 - Foundations/Paper.pdf</code>
+                    </RadioCard>
+                    <RadioCard
+                      compact
+                      checked={config.readingsLayout === 'flat_tagged'}
+                      onSelect={() => selectReadingsLayout('flat_tagged')}
+                      title="One folder, week tag"
+                    >
+                      <code>02 Readings/W01 - Paper.pdf</code>
+                    </RadioCard>
+                  </div>
                 </div>
               </div>
-            </div>
+            )}
 
             <label className="row" style={{ cursor: 'pointer', marginTop: 4 }}>
               <input
@@ -1294,30 +1545,91 @@ export const OptionsApp: React.FC = () => {
           </div>
 
           <div className="card col" style={{ gap: 10 }}>
-            <strong>File options</strong>
-            <label className="row" style={{ cursor: 'pointer' }}>
-              <input
-                type="checkbox"
-                checked={config.allyEnabled}
-                onChange={(e) => void updateConfig({ allyEnabled: e.target.checked })}
-              />
-              <span>
-                Also download PDF versions of slides/docs via Blackboard Ally (skipped if a PDF
-                already exists)
-              </span>
-            </label>
-            <label className="row" style={{ cursor: 'pointer', paddingLeft: 22 }}>
-              <input
-                type="checkbox"
-                disabled={!config.allyEnabled}
-                checked={config.allyAlwaysKeepCopy}
-                onChange={(e) => void updateConfig({ allyAlwaysKeepCopy: e.target.checked })}
-              />
-              <span>
-                Keep Ally PDF (<code>*_Ally.pdf</code>) even when a lecturer PDF exists
-              </span>
-            </label>
+            <strong id="file-format-label">File format</strong>
+            <div
+              role="radiogroup"
+              aria-labelledby="file-format-label"
+              className="col"
+              style={{ gap: 8 }}
+            >
+              <RadioCard
+                checked={config.fileFormatMode === 'pdf_unified'}
+                onSelect={() => selectFileFormat('pdf_unified')}
+                title="One PDF per document"
+                badge="Default"
+              >
+                Keeps the lecturer&rsquo;s PDF if there is one, otherwise the Ally PDF. The
+                original <code>.pptx</code>/<code>.docx</code> is kept only when no PDF can be
+                produced. Editable templates, code and data always keep their original format.
+              </RadioCard>
+              <RadioCard
+                checked={config.fileFormatMode === 'keep_both'}
+                onSelect={() => selectFileFormat('keep_both')}
+                title="PDF + original"
+              >
+                Keeps the original slides/document and an Ally copy named{' '}
+                <code>*_Ally.pdf</code> next to it.
+              </RadioCard>
+              <RadioCard
+                checked={config.fileFormatMode === 'originals_only'}
+                onSelect={() => selectFileFormat('originals_only')}
+                title="Originals only"
+              >
+                No Ally conversion. Files are saved exactly as uploaded; if a lecturer posts both
+                a PPT and a PDF, you get both.
+              </RadioCard>
+            </div>
 
+            <hr className="divider" style={{ margin: '4px 0' }} />
+
+            <label
+              className="row"
+              style={{
+                cursor: isStrict ? 'not-allowed' : 'pointer',
+                alignItems: 'flex-start',
+              }}
+            >
+              <input
+                type="checkbox"
+                aria-describedby="tidy-names-help"
+                checked={!isStrict && config.normalizeFilenames}
+                disabled={isStrict}
+                onChange={(e) => void updateConfig({ normalizeFilenames: e.target.checked })}
+              />
+              <span className="col" style={{ gap: 2 }}>
+                <span>Tidy file names</span>
+                <span id="tidy-names-help" className="muted">
+                  {isStrict ? (
+                    <>
+                      Not available with UCL strict, which uses its own{' '}
+                      <code>CODE_Week_NN_...</code> file names.
+                    </>
+                  ) : (
+                    <>
+                      Cleans up inconsistent lecturer file names, e.g.{' '}
+                      <code>L3_prop_logic_v2_FINAL.pptx</code> →{' '}
+                      <code>Lecture 03 - Prop Logic.pdf</code>. Code and data files keep their
+                      names so scripts still work.
+                    </>
+                  )}
+                </span>
+              </span>
+            </label>
+          </div>
+
+          <div className="card col" style={{ gap: 8 }}>
+            <div className="row-between">
+              <strong>Folder preview</strong>
+              <span className="muted">Sample courses</span>
+            </div>
+            <span className="muted">
+              Where files would go with the settings above. Updates as you change them.
+            </span>
+            <FolderTreePreview config={config} />
+          </div>
+
+          <div className="card col" style={{ gap: 10 }}>
+            <strong>File options</strong>
             <label className="row" style={{ cursor: 'pointer' }}>
               <input
                 type="checkbox"

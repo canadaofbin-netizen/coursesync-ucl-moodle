@@ -193,13 +193,19 @@ describe('SyncEngine full 2-phase per-section pipeline integration', () => {
     // --- RUN 1: Initial Sync ---
     const run1 = await engine.run({ mode: 'sync' });
     expect(run1.status).toBe('up_to_date');
-    expect(run1.newFilesCount).toBe(4);
+    // Default `pdf_unified`: DeckA is stored ONLY as its Ally PDF, DeckB.pptx is not stored at all
+    // (its native PDF has the same content), DeckB.pdf + the template are stored as-is.
+    expect(run1.newFilesCount).toBe(3);
     expect(run1.allyPdfsCount).toBe(1); // ONLY DeckA got Ally PDF; DeckB skipped due to native PDF!
 
     const entry101 = await getJournalEntry('rid:101');
     const entry102 = await getJournalEntry('rid:102');
     expect(entry101?.allyPdfStatus).toBe('synced');
+    expect(entry101?.pdfUnification).toBe('unified_by_ally_pdf');
+    expect(entry101?.relativePath).toMatch(/DeckA\.pdf$/);
     expect(entry102?.allyPdfStatus).toBe('skipped_native_pdf');
+    expect(entry102?.pdfUnification).toBe('unified_by_native_pdf');
+    expect(Array.from(adapter.files.keys()).some((k) => /\.pptx$/.test(k))).toBe(false);
 
     // Verify Candidate Number copy ABCD1.Rmd was created once
     const candKey = Array.from(adapter.files.keys()).find((k) => /\/ABCD1(_[^/]*)?\.Rmd$/.test(k));

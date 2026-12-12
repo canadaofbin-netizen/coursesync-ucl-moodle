@@ -3,8 +3,19 @@ import {
   MAX_LOCAL_SEGMENT_LENGTH,
 } from '../shared/constants';
 import { getFsaaRootHandle, hasCandidateCopy } from '../shared/db';
-import { computeStringSha256, consumeStreamWithHash } from '../core/streamPipeline';
-import type { AdapterReadyCheck, StorageAdapter, StreamSource, WriteResult } from './adapter';
+import {
+  IncrementalSha256,
+  computeStringSha256,
+  consumeStreamWithHash,
+} from '../core/streamPipeline';
+import type {
+  AdapterReadyCheck,
+  DeleteOwnedFileOptions,
+  DeleteOwnedFileResult,
+  StorageAdapter,
+  StreamSource,
+  WriteResult,
+} from './adapter';
 
 interface PermissionCapableHandle extends FileSystemDirectoryHandle {
   queryPermission?: (descriptor?: { mode?: 'read' | 'readwrite' }) => Promise<PermissionState>;
@@ -88,9 +99,12 @@ export class FsaaAdapter implements StorageAdapter {
       if (!seg) continue;
       try {
         current = await current.getDirectoryHandle(seg, { create });
-      } catch {
-        if (!create) return null;
-        throw new Error(`Failed to create directory segment "${seg}"`);
+      } catch (err) {
+        const name = (err as { name?: string } | null)?.name ?? '';
+        // Only a genuinely missing (or file-not-folder) segment means "not there"; permission
+        // loss (NotAllowedError) and other failures must surface so the user can re-grant.
+        if (!create && (name === 'NotFoundError' || name === 'TypeMismatchError')) return null;
+        throw err;
       }
     }
     return current;
@@ -166,6 +180,69 @@ export class FsaaAdapter implements StorageAdapter {
       };
     }
     return this.writeStream(relativePath, source, signal);
+  }
+
+  /**
+   * Deletes a temporary original we wrote (PDF unification) only if it is still at
+   * `relativePath` and its bytes hash to the journal's `expectedSha256` (a user edit or a
+   * different file at that path => refuse). Never creates directories. Permission errors
+   * (`NotAllowedError`) propagate like they do for writes; the user re-grants via checkReady.
+   */
+  async deleteOwnedFile(opts: DeleteOwnedFileOptions): Promise<DeleteOwnedFileResult> {
+    const { relativePath, expectedSha256, signal } = opts;
+    signal?.throwIfAborted();
+    if (!expectedSha256) return { removed: false, reason: 'no recorded sha256 to verify ownership' };
+
+    const parts = relativePath.split('/').filter(Boolean);
+    const filename = parts.pop();
+    if (!filename || [...parts, filename].some((seg) => seg === '.' || seg === '..')) {
+      return { removed: false, reason: 'invalid relative path' };
+    }
+
+    const dir = await this.navigateDir(parts, false);
+    if (!dir) return { removed: false, reason: 'parent folder not found' };
+
+    let file: File;
+    try {
+      const fh = await dir.getFileHandle(filename, { create: false });
+      file = await fh.getFile();
+    } catch (err) {
+      const name = (err as { name?: string } | null)?.name ?? '';
+      if (name === 'NotFoundError' || name === 'TypeMismatchError') {
+        return { removed: false, reason: 'file not found' };
+      }
+      throw err;
+    }
+
+    const hasher = new IncrementalSha256();
+    const reader = file.stream().getReader();
+    try {
+      for (;;) {
+        signal?.throwIfAborted();
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) hasher.update(value);
+      }
+    } catch (err) {
+      // Abort/read error: cancel the underlying stream before releasing the lock.
+      await reader.cancel(err).catch(() => {});
+      throw err;
+    } finally {
+      reader.releaseLock();
+    }
+    if (hasher.digestHex() !== expectedSha256.toLowerCase()) {
+      return { removed: false, reason: 'file content changed since it was written (sha256 mismatch)' };
+    }
+
+    signal?.throwIfAborted();
+    try {
+      await dir.removeEntry(filename);
+    } catch (err) {
+      const name = (err as { name?: string } | null)?.name ?? '';
+      if (name === 'NotFoundError') return { removed: false, reason: 'file not found' };
+      throw err;
+    }
+    return { removed: true };
   }
 
   async writeText(relativePath: string, content: string): Promise<WriteResult> {

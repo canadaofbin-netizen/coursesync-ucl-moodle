@@ -20,7 +20,12 @@ export const OPFS_SPOOL_THRESHOLD_BYTES = 10 * 1024 * 1024; // 10 MiB
 export const OPFS_TEMP_PREFIX = 'opfs-spool-';
 
 export const MAX_LOCAL_SEGMENT_LENGTH = 65;
-export const MAX_LOCAL_RELATIVE_PATH_LENGTH = 130;
+/**
+ * Relative-path budget for local destinations (Downloads subfolder included). Windows MAX_PATH is 260 and a
+ * typical `C:\Users\<name>\Downloads\` prefix is 25-45 chars, so 200 stays safe while leaving room for the
+ * 5-level smart_hierarchy layout (year / course / bucket / week / Moodle folder + subfolders).
+ */
+export const MAX_LOCAL_RELATIVE_PATH_LENGTH = 200;
 export const MAX_DRIVE_SEGMENT_LENGTH = 90;
 export const MAX_DRIVE_RELATIVE_PATH_LENGTH = 170;
 
@@ -196,7 +201,7 @@ export const SUPPORT_COURSE_KEYWORDS = [
 ] as const;
 
 export const DEFAULT_CONFIG: SyncConfig = {
-  schemaVersion: 1,
+  schemaVersion: 2,
   destinationMode: 'downloads',
   downloadsSubfolder: 'UCL_Moodle_Sync',
   fsaaFolderName: null,
@@ -218,8 +223,12 @@ export const DEFAULT_CONFIG: SyncConfig = {
   notificationsEnabled: true,
   revisionCheckWindow: 'manual_only',
 
-  namingPreset: 'clean_mirror',
+  namingPreset: 'smart_hierarchy',
   generateIndexMd: false,
+  fileFormatMode: 'pdf_unified',
+  normalizeFilenames: true,
+  yearGrouping: 'academic_year',
+  readingsLayout: 'by_week',
   allyEnabled: true,
   allyAlwaysKeepCopy: false,
   candidateNumber: '',

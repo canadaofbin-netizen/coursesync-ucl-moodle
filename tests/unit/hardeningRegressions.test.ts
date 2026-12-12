@@ -570,7 +570,8 @@ describe('Hardening regressions — daily append-only reliability & P0/P1 fixes'
     });
 
     const engine = new SyncEngine({
-      config: { ...DEFAULT_CONFIG, allyEnabled: false },
+      // Pinned to the legacy layout: this test asserts exact clean_mirror paths
+      config: { ...DEFAULT_CONFIG, namingPreset: 'clean_mirror', normalizeFilenames: false, allyEnabled: false },
       adapter,
       fetchImpl: mockFetch as unknown as typeof fetch,
       rateLimiter: new RateLimiter(2, 0, 0),

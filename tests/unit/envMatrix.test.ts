@@ -137,7 +137,13 @@ describe('Multi-Environment Matrix — Storage Modes, Presets, Browsers, OS, and
     const mockFetch = buildStandardMoodleFetch();
     const adapter = new DownloadsAdapter('UCL_Moodle_Sync', transport);
     const engine = new SyncEngine({
-      config: { ...DEFAULT_CONFIG, destinationMode: 'downloads', namingPreset: 'clean_mirror', allyEnabled: false },
+      config: {
+        ...DEFAULT_CONFIG,
+        destinationMode: 'downloads',
+        namingPreset: 'clean_mirror',
+        normalizeFilenames: false,
+        allyEnabled: false,
+      },
       adapter,
       fetchImpl: mockFetch as unknown as typeof fetch,
       rateLimiter: new RateLimiter(2, 0, 0),

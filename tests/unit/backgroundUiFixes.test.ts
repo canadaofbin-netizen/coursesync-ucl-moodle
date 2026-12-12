@@ -219,6 +219,73 @@ describe('Service Worker background fixes', () => {
     expect(bulk.config.coursePreferences[3].enabled).toBe(true);
   });
 
+  it('deep-merges sectionFolderNames and ignores explicit undefined keys', async () => {
+    await h.local.set({
+      [STORAGE_KEYS.CONFIG]: {
+        coursePreferences: {
+          1: { courseId: 1, enabled: true, customFolderName: 'Keep Me', sectionFolderNames: { 1: 'Week 01 - Intro' } },
+        },
+        discoveredCourses: [],
+      },
+    });
+    await h.send({
+      type: 'RPC_SAVE_COURSE_PREFERENCES',
+      coursePreferences: { 1: { courseId: 1, sectionFolderNames: { 2: 'Week 02 - Logic' } } },
+    });
+    await h.send({
+      type: 'UI_SET_COURSE_PREF',
+      courseId: 1,
+      pref: { customFolderName: undefined, termOverride: null },
+    });
+    const prefs = (h.local.data.get(STORAGE_KEYS.CONFIG) as any).coursePreferences;
+    expect(prefs[1].sectionFolderNames).toEqual({ 1: 'Week 01 - Intro', 2: 'Week 02 - Logic' });
+    expect(prefs[1].customFolderName).toBe('Keep Me');
+    expect(prefs[1].termOverride).toBeNull();
+    expect(prefs[1].enabled).toBe(true);
+  });
+
+  it('UI_SAVE_CONFIG keeps fileFormatMode and the legacy Ally flags consistent', async () => {
+    let res = await h.send({ type: 'UI_SAVE_CONFIG', patch: { fileFormatMode: 'keep_both' } });
+    expect(res.config).toMatchObject({ fileFormatMode: 'keep_both', allyEnabled: true, allyAlwaysKeepCopy: true });
+
+    // A contradictory patch: the mode wins and the flags are re-derived from it
+    res = await h.send({
+      type: 'UI_SAVE_CONFIG',
+      patch: { fileFormatMode: 'originals_only', allyEnabled: true, allyAlwaysKeepCopy: true },
+    });
+    expect(res.config).toMatchObject({ fileFormatMode: 'originals_only', allyEnabled: false, allyAlwaysKeepCopy: false });
+
+    // Legacy-only patch is translated into a mode
+    res = await h.send({ type: 'UI_SAVE_CONFIG', patch: { allyEnabled: true } });
+    expect(res.config).toMatchObject({ fileFormatMode: 'pdf_unified', allyEnabled: true, allyAlwaysKeepCopy: false });
+    res = await h.send({ type: 'UI_SAVE_CONFIG', patch: { allyAlwaysKeepCopy: true } });
+    expect(res.config).toMatchObject({ fileFormatMode: 'keep_both', allyEnabled: true, allyAlwaysKeepCopy: true });
+
+    // Invalid mode is ignored (current mode kept), unrelated patches never desync the flags
+    res = await h.send({ type: 'UI_SAVE_CONFIG', patch: { fileFormatMode: 'bogus' } });
+    expect(res.config).toMatchObject({ fileFormatMode: 'keep_both', allyEnabled: true, allyAlwaysKeepCopy: true });
+    res = await h.send({ type: 'UI_SAVE_CONFIG', patch: { notificationsEnabled: false } });
+    expect(res.config).toMatchObject({ fileFormatMode: 'keep_both', allyEnabled: true, allyAlwaysKeepCopy: true });
+    const stored = h.local.data.get(STORAGE_KEYS.CONFIG) as any;
+    expect(stored.fileFormatMode).toBe('keep_both');
+  });
+
+  it('completion notification does not double-count Ally-first PDFs in pdf_unified mode', async () => {
+    const { buildCompletionMessage } = await import('../../src/background/serviceWorker');
+    expect(buildCompletionMessage({ newFilesCount: 3, updatedFilesCount: 0, allyPdfsCount: 1 }, 'pdf_unified')).toBe(
+      'Synced 3 new files.'
+    );
+    expect(buildCompletionMessage({ newFilesCount: 1, updatedFilesCount: 2, allyPdfsCount: 0 }, 'pdf_unified')).toBe(
+      'Synced 1 new and 2 updated files.'
+    );
+    expect(buildCompletionMessage({ newFilesCount: 1, updatedFilesCount: 0, allyPdfsCount: 0 }, 'originals_only')).toBe(
+      'Synced 1 new file.'
+    );
+    expect(buildCompletionMessage({ newFilesCount: 3, updatedFilesCount: 0, allyPdfsCount: 2 }, 'keep_both')).toBe(
+      'Synced 3 new files, plus 2 Ally PDFs.'
+    );
+  });
+
   it('rejects destination changes while a sync is genuinely running, and allows them when idle', async () => {
     h.state.offscreenOpen = true;
     await h.session.set({ [STORAGE_KEYS.PROGRESS]: runningProgress() });

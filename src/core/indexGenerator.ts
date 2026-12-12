@@ -24,8 +24,11 @@ function escapeMarkdownCodeCell(val: string): string {
 export function buildCourseIndexMarkdown(
   course: DiscoveredCourse,
   courseRootFolder: string,
-  entries: SyncJournalEntry[]
+  entries: SyncJournalEntry[],
+  /** Academic year resolved from the user's override / course start date (falls back to the title year). */
+  options: { academicYear?: string | null } = {}
 ): GeneratedMarkdownDoc {
+  const academicYear = options.academicYear || course.academicYear || 'unknown';
   const synced = entries
     .filter((e) => e.originalSynced && e.relativePath)
     .sort((a, b) => a.relativePath.localeCompare(b.relativePath));
@@ -35,7 +38,7 @@ export function buildCourseIndexMarkdown(
     'type: course_index',
     `course_code: ${course.primaryCode}`,
     `course_id: ${course.id}`,
-    `academic_year: ${course.academicYear ?? 'unknown'}`,
+    `academic_year: ${academicYear}`,
     'status: active',
     '---',
     '',
@@ -50,7 +53,7 @@ export function buildCourseIndexMarkdown(
   ];
 
   const fingerprintParts: string[] = [
-    `course:${course.id}:${course.fullname}:${course.primaryCode}:${course.academicYear ?? 'unknown'}`,
+    `course:${course.id}:${course.fullname}:${course.primaryCode}:${academicYear}`,
   ];
 
   for (const e of synced) {
@@ -58,8 +61,11 @@ export function buildCourseIndexMarkdown(
       ? e.relativePath.slice(courseRootFolder.length + 1)
       : e.relativePath;
     const shaPrefix = e.sha256 ? `\`${e.sha256.slice(0, 12)}\`` : '*(legacy)*';
-    const allyBadge =
-      e.allyPdfStatus === 'synced'
+    // PDF unification: the Ally PDF IS the stored file (relativePath === allyRelativePath)
+    const unifiedAlly = Boolean(e.allyRelativePath && e.allyRelativePath === e.relativePath);
+    const allyBadge = unifiedAlly
+      ? 'PDF (Ally)'
+      : e.allyPdfStatus === 'synced'
         ? 'Yes'
         : e.allyPdfStatus === 'skipped_native_pdf'
           ? 'Native PDF'
@@ -71,7 +77,7 @@ export function buildCourseIndexMarkdown(
       `${e.relativePath}|${e.bytesWritten}|${e.sha256 ?? ''}|${e.allyPdfStatus}|${e.allyRelativePath ?? ''}|${e.allySha256 ?? ''}`
     );
 
-    if (e.allyPdfStatus === 'synced' && e.allyRelativePath) {
+    if (e.allyPdfStatus === 'synced' && e.allyRelativePath && !unifiedAlly) {
       const allyRel = e.allyRelativePath.startsWith(`${courseRootFolder}/`)
         ? e.allyRelativePath.slice(courseRootFolder.length + 1)
         : e.allyRelativePath;
@@ -170,7 +176,7 @@ export function buildMasterIndexAndManifest(
     manifestLines.push(
       `| \`${escapeMarkdownCodeCell(e.relativePath)}\` | ${e.bytesWritten.toLocaleString('en-US')} B | \`${e.sha256 ?? 'legacy_import'}\` |`
     );
-    if (e.allyPdfStatus === 'synced' && e.allyRelativePath) {
+    if (e.allyPdfStatus === 'synced' && e.allyRelativePath && e.allyRelativePath !== e.relativePath) {
       manifestLines.push(
         `| \`${escapeMarkdownCodeCell(e.allyRelativePath)}\` | *(Ally PDF)* | \`${e.allySha256 ?? ''}\` |`
       );

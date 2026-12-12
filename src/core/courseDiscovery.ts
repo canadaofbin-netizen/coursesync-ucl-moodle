@@ -1,5 +1,5 @@
 import { MOODLE_ORIGIN, SUPPORT_COURSE_KEYWORDS, resolveFetch } from '../shared/constants';
-import type { CourseCategoryType, DiscoveredCourse } from '../shared/types';
+import type { CourseCategoryType, CourseTerm, DiscoveredCourse } from '../shared/types';
 import { MoodleAjaxClient } from './moodleAjax';
 import { SyncAuthError, createTimeoutController, inspectMoodleHtmlResponse } from './sessionDetector';
 
@@ -39,6 +39,8 @@ interface MoodleAjaxCourse {
   viewurl?: string;
   coursecategory?: string;
   hidden?: boolean;
+  startdate?: number;
+  enddate?: number;
 }
 
 interface MoodleTimelineResponse {
@@ -94,6 +96,27 @@ export function extractAcademicYear(text: string): string | null {
   return null;
 }
 
+/**
+ * Extracts an explicit UCL term marker (`(Term 1)`, `T2`, `Term 3`, `Full Year`) from course names.
+ * Must run BEFORE cleanCourseTitle(), which strips `(Term N)`.
+ */
+export function extractCourseTerm(text: string): CourseTerm | null {
+  // Several terms (`Terms 1-2`, `Terms 1-3`, `Terms 1 and 3`, `T1 & T2`) = a full-year module
+  if (
+    /\b(?:full[\s_-]?year|all[\s_-]?year)\b/i.test(text) ||
+    /\bterms?\s*[1-3]\s*(?:-|–|&|and|\+|,)\s*(?:terms?\s*)?[1-3]\b/i.test(text) ||
+    /(?:^|[^A-Za-z0-9])T[1-3]\s*(?:-|–|&|and|\+|,)\s*T[1-3](?=$|[^A-Za-z0-9])/.test(text)
+  ) {
+    return 'full_year';
+  }
+  // `T1-Weighted` / `T2-weighted` (MRI) is not a term marker
+  const m =
+    text.match(/\bTerm\s*0?([1-3])\b/i) ??
+    text.match(/(?:^|[^A-Za-z0-9])T([1-3])(?!\s*-\s*[Ww][Ee][Ii][Gg][Hh][Tt][Ee][Dd])(?=$|[^A-Za-z0-9])/);
+  if (!m) return null;
+  return `term_${m[1]}` as CourseTerm;
+}
+
 export function cleanCourseTitle(fullname: string, primaryCode: string): string {
   let title = fullname.trim();
   // Strip leading code + separator
@@ -138,6 +161,7 @@ export function normalizeCourseRecord(
   const codes = extractUclCourseCodes(combinedForCode);
   const primaryCode = codes[0] ?? `COURSE_${raw.id}`;
   const academicYear = extractAcademicYear(`${raw.fullname} ${raw.shortname}`);
+  const term = extractCourseTerm(`${raw.fullname} ${raw.shortname}`);
   const cleanTitle = cleanCourseTitle(raw.fullname, codes[0] ?? '');
   const categoryType = classifyCourseCategory(
     raw.fullname,
@@ -159,6 +183,9 @@ export function normalizeCourseRecord(
     academicYear,
     cleanTitle,
     categoryType,
+    term,
+    startDate: typeof raw.startdate === 'number' && raw.startdate > 0 ? raw.startdate : null,
+    endDate: typeof raw.enddate === 'number' && raw.enddate > 0 ? raw.enddate : null,
   };
 }
 

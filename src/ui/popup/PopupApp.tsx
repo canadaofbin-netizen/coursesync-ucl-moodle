@@ -253,8 +253,11 @@ export const PopupApp: React.FC = () => {
     config.destinationMode === 'downloads' ||
     (config.destinationMode === 'google_drive' && Boolean(config.googleDriveFolderId));
 
-  const newScanCount =
-    progress.scanPreview?.filter((i) => i.status === 'new' || i.status === 'modified').length ?? 0;
+  const scanNewItems = progress.scanPreview?.filter((i) => i.status === 'new' || i.status === 'modified') ?? [];
+  const scanMergedItems = progress.scanPreview?.filter((i) => i.status === 'unified_pdf') ?? [];
+  const newScanCount = scanNewItems.length;
+  const mergedScanCount = scanMergedItems.length;
+  const pdfUnified = config.fileFormatMode === 'pdf_unified';
 
   const hasSyncSummary =
     !isRunning &&
@@ -515,7 +518,8 @@ export const PopupApp: React.FC = () => {
         <div className="row-between muted tnum" style={{ fontSize: 11.5 }}>
           <span>
             {progress.newFilesCount + progress.updatedFilesCount} new
-            {progress.allyPdfsCount > 0 ? ` · ${progress.allyPdfsCount} Ally PDF` : ''}
+            {/* pdf_unified: Ally PDFs replace originals and are already counted as new */}
+            {!pdfUnified && progress.allyPdfsCount > 0 ? ` · ${progress.allyPdfsCount} Ally PDF` : ''}
           </span>
           <span>{formatBytes(progress.bytesDownloaded)}</span>
         </div>
@@ -526,22 +530,40 @@ export const PopupApp: React.FC = () => {
         <div className="col" style={{ gap: 5 }}>
           <div className="row-between">
             <span style={{ fontSize: 12, fontWeight: 500 }}>Preview</span>
-            <span className="muted tnum">{newScanCount} new</span>
+            <span className="muted tnum">
+              {newScanCount} new{mergedScanCount > 0 ? ` · ${mergedScanCount} merged into PDF` : ''}
+            </span>
           </div>
           <ul className="file-list">
-            {progress.scanPreview
-              .filter((i) => i.status === 'new' || i.status === 'modified')
-              .slice(0, 6)
-              .map((item, idx) => (
+            {scanNewItems.slice(0, 6).map((item, idx) => {
+              // pdf_unified: an Ally-first item is saved as the PDF only, so show the target .pdf name
+              const asPdf = pdfUnified && item.willGenerateAllyPdf;
+              const shown = asPdf ? (item.relativePath.split('/').pop() || item.filename) : item.filename;
+              return (
                 <li key={idx}>
                   <span className="truncate" title={item.relativePath}>
                     <span className="muted">{item.courseCode} · </span>
-                    {item.filename}
+                    {shown}
                   </span>
-                  {item.willGenerateAllyPdf && <span className="muted" style={{ flexShrink: 0 }}>+PDF</span>}
+                  {item.willGenerateAllyPdf && (
+                    <span className="muted" style={{ flexShrink: 0 }}>
+                      {asPdf ? 'PDF' : '+PDF'}
+                    </span>
+                  )}
                 </li>
-              ))}
-            {newScanCount === 0 && <li className="muted">Everything is up to date.</li>}
+              );
+            })}
+            {scanMergedItems.slice(0, 3).map((item, idx) => (
+              <li key={`m${idx}`}>
+                <span className="truncate muted" title={item.filename}>
+                  {item.courseCode} · {item.filename}
+                </span>
+                <span className="muted" style={{ flexShrink: 0 }}>
+                  merged
+                </span>
+              </li>
+            ))}
+            {newScanCount === 0 && mergedScanCount === 0 && <li className="muted">Everything is up to date.</li>}
           </ul>
         </div>
       )}

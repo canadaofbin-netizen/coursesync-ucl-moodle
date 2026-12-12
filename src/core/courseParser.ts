@@ -123,6 +123,18 @@ export function extractResourceIdFromUrl(url: string): string | null {
   }
 }
 
+/**
+ * Text of an element without Moodle's screen-reader `.accesshide` labels (` Folder`, ` File`), so a folder
+ * really named `Nested Lab Folder` keeps its name while the accesshide type label is dropped.
+ */
+function visibleText(el: Element | null): string | null {
+  if (!el) return null;
+  const clone = el.cloneNode(true) as Element;
+  clone.querySelectorAll('.accesshide').forEach((n) => n.remove());
+  const text = (clone.textContent ?? '').replace(/\s+/g, ' ').trim();
+  return text || null;
+}
+
 function stablePluginfileKey(url: string): string {
   try {
     const u = new URL(url, MOODLE_ORIGIN);
@@ -432,9 +444,7 @@ export function extractLinksFromCourseHtml(
         : { subfolderSegments: [], filename: '' };
 
       const folderEl = a.closest('.activity.folder, .modtype_folder');
-      const inlineFolderName =
-        folderEl?.querySelector('.instancename, .activityname')?.textContent?.replace(/\s+/g, ' ').trim() ??
-        null;
+      const inlineFolderName = visibleText(folderEl?.querySelector('.instancename, .activityname') ?? null);
 
       items.push({
         resourceKey,
