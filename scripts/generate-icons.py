@@ -8,9 +8,10 @@ STORE_DIR = os.path.join(ROOT, "docs", "store-assets")
 os.makedirs(ICONS_DIR, exist_ok=True)
 os.makedirs(STORE_DIR, exist_ok=True)
 
-INK = (17, 17, 20, 255)          # #111114 crisp jet black for entire mark
-UCL_PURPLE = (153, 59, 255, 255) # #993BFF official UCL signature bright purple
-UCL_RIM = (126, 34, 224, 255)    # #7E22E0 subtle crisp edge
+INK = (24, 24, 27, 255)          # #18181b for promo typography
+MARK_IVORY = (250, 249, 252, 255)# #FAF9FC crisp ivory for portico mark
+UCL_PLUM = (80, 7, 120, 255)     # #500778 UCL Royal Plum heritage purple
+UCL_RIM = (62, 5, 94, 255)       # #3E055E subtle crisp edge
 TILE_RIM = (228, 228, 231, 255)  # #e4e4e7
 PAGE_BG = (246, 247, 248, 255)   # #f6f7f8
 WHITE = (255, 255, 255, 255)
@@ -22,17 +23,17 @@ FONT_REG = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 FONT_MONO = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
 
 
-def draw_ucl_slim_mark(d: ImageDraw.ImageDraw, ox: float, oy: float, s: float):
-    """Draw the crisp all-black geometric portico + 3 pillars + slim extended U C L foundation plinth."""
+def draw_ucl_slim_mark(d: ImageDraw.ImageDraw, ox: float, oy: float, s: float, fg=MARK_IVORY):
+    """Draw the crisp ivory geometric portico + 3 pillars + slim extended U C L foundation plinth."""
     # Pediment roof (bold classical triangle)
     ped = [
         (ox + 0.14 * s, oy + 0.285 * s),
         (ox + 0.50 * s, oy + 0.125 * s),
         (ox + 0.86 * s, oy + 0.285 * s),
     ]
-    d.polygon(ped, fill=INK)
+    d.polygon(ped, fill=fg)
 
-    # 3 tall vertical pillars (all black)
+    # 3 tall vertical pillars
     py0 = oy + 0.325 * s
     py1 = oy + 0.690 * s
     pillars = [
@@ -41,52 +42,52 @@ def draw_ucl_slim_mark(d: ImageDraw.ImageDraw, ox: float, oy: float, s: float):
         (0.675, 0.815),
     ]
     for x0, x1 in pillars:
-        d.rectangle([ox + x0 * s, py0, ox + x1 * s, py1], fill=INK)
+        d.rectangle([ox + x0 * s, py0, ox + x1 * s, py1], fill=fg)
 
-    # Slim, ultra-wide geometric U C L foundation plinth directly beneath the 3 pillars (all black)
+    # Slim, ultra-wide geometric U C L foundation plinth directly beneath the 3 pillars
     ly0 = oy + 0.740 * s
     ly1 = oy + 0.865 * s
     st = 0.036 * s  # crisp stroke thickness
 
     # U: [0.14 .. 0.355]
     ux0, ux1 = ox + 0.140 * s, ox + 0.355 * s
-    d.rectangle([ux0, ly0, ux0 + st, ly1], fill=INK)
-    d.rectangle([ux1 - st, ly0, ux1, ly1], fill=INK)
-    d.rectangle([ux0, ly1 - st, ux1, ly1], fill=INK)
+    d.rectangle([ux0, ly0, ux0 + st, ly1], fill=fg)
+    d.rectangle([ux1 - st, ly0, ux1, ly1], fill=fg)
+    d.rectangle([ux0, ly1 - st, ux1, ly1], fill=fg)
 
     # C: [0.392 .. 0.608]
     cx0, cx1 = ox + 0.392 * s, ox + 0.608 * s
-    d.rectangle([cx0, ly0, cx0 + st, ly1], fill=INK)
-    d.rectangle([cx0, ly0, cx1, ly0 + st], fill=INK)
-    d.rectangle([cx0, ly1 - st, cx1, ly1], fill=INK)
+    d.rectangle([cx0, ly0, cx0 + st, ly1], fill=fg)
+    d.rectangle([cx0, ly0, cx1, ly0 + st], fill=fg)
+    d.rectangle([cx0, ly1 - st, cx1, ly1], fill=fg)
 
     # L: [0.645 .. 0.860]
     lx0, lx1 = ox + 0.645 * s, ox + 0.860 * s
-    d.rectangle([lx0, ly0, lx0 + st, ly1], fill=INK)
-    d.rectangle([lx0, ly1 - st, lx1, ly1], fill=INK)
+    d.rectangle([lx0, ly0, lx0 + st, ly1], fill=fg)
+    d.rectangle([lx0, ly1 - st, lx1, ly1], fill=fg)
 
 
 def render_tile_icon(size: int) -> Image.Image:
-    """Rounded-square UCL signature purple tile with all-black portico mark."""
+    """Rounded-square UCL Royal Plum (#500778) tile with crisp ivory (#FAF9FC) portico mark."""
     ss = max(512, size * 4)
     img = Image.new("RGBA", (ss, ss), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
     pad = ss * 0.03
     rad = ss * 0.21
     rim_w = max(2, int(ss * 0.014))
-    d.rounded_rectangle([pad, pad, ss - pad, ss - pad], radius=rad, fill=UCL_PURPLE, outline=UCL_RIM, width=rim_w)
+    d.rounded_rectangle([pad, pad, ss - pad, ss - pad], radius=rad, fill=UCL_PLUM, outline=UCL_RIM, width=rim_w)
     inset = ss * 0.09
-    draw_ucl_slim_mark(d, inset, inset, ss - 2 * inset)
+    draw_ucl_slim_mark(d, inset, inset, ss - 2 * inset, fg=MARK_IVORY)
     return img.resize((size, size), Image.LANCZOS)
 
 
 def render_profile_square(size: int) -> Image.Image:
-    """Full-bleed UCL signature purple square with all-black mark for GitHub avatar & Google OAuth 120x120."""
+    """Full-bleed UCL Royal Plum square with ivory mark for GitHub avatar & Google OAuth 120x120."""
     ss = max(1024, size * 2)
-    img = Image.new("RGBA", (ss, ss), UCL_PURPLE)
+    img = Image.new("RGBA", (ss, ss), UCL_PLUM)
     d = ImageDraw.Draw(img)
     inset = ss * 0.14  # generous padding so circular avatar crop never clips pediment or U/L corners
-    draw_ucl_slim_mark(d, inset, inset, ss - 2 * inset)
+    draw_ucl_slim_mark(d, inset, inset, ss - 2 * inset, fg=MARK_IVORY)
     return img.resize((size, size), Image.LANCZOS).convert("RGB")
 
 
