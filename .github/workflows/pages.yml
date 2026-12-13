@@ -6,10 +6,13 @@ on:
     paths:
       - 'hosted-pages/**'
       - 'demo/**'
+      - 'public/**'
       - 'src/demo/**'
       - 'src/ui/**'
       - 'src/core/fileOrganizer.ts'
       - 'src/core/filenameResolver.ts'
+      - 'src/core/filenameNormalizer.ts'
+      - 'src/core/smartHierarchy.ts'
       - 'src/shared/**'
       - 'scripts/build-demo.mjs'
       - '.github/workflows/pages.yml'
