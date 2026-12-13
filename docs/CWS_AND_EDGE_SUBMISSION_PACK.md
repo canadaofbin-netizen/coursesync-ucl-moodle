@@ -21,20 +21,14 @@ Release packages are built and verified in `release/`:
 > Unofficial. Saves your UCL Moodle files into tidy course and week folders on your computer or Google Drive, once a day.
 
 ### Detailed Description
-> **CourseSync for UCL Moodle (Unofficial)** checks your enrolled UCL Moodle modules once a day and saves new lecture slides, readings, labs, and coursework into one tidy folder on your computer or Google Drive.
+> CourseSync checks your enrolled UCL Moodle modules once a day and saves new lecture slides, readings, labs, and coursework into one tidy folder on your computer or Google Drive.
 >
-> **What it does**
-> - **Clean academic folder structure:** Groups courses by academic year (`2026-27/`, `2025-26/`), flattens lectures (`01 Lectures/W01 - ...`) and readings (`02 Readings/W01 - ...`) with week prefixes, and keeps labs, datasets, assessments, and past papers grouped cleanly.
-> - **One PDF per lecture (default):** Keeps the lecturer's PDF if one exists, or fetches a Blackboard Ally Tagged PDF for `.pptx`/`.docx` decks so you don't end up with duplicate files. Editable templates, code, and datasets always keep their original format (with an option to keep original slides alongside PDF).
-> - **Tidy file names:** Cleans up inconsistent lecturer filenames while preserving code and dataset filenames so scripts keep working.
-> - **Daily append-only sync:** Runs once a day at your chosen morning time (default `08:00`) with automatic wake-from-sleep catch-up, without overwriting your local annotations or notes.
-> - **Flexible destinations:** Browser `Downloads/` subfolder (default), any local folder (File System Access API), or optional Google Drive (`drive.file` scope).
+> - Sorts files by academic year, course, and content type (lectures, readings, labs, assessments)
+> - Saves one clean PDF per lecture by default, while keeping code, datasets, and templates in their original format
+> - Runs automatically on a daily schedule and unchecks finished courses once a term or academic year ends
+> - Runs entirely in your browser with no backend server, analytics, or tracking (Google Drive is optional and uses only the `drive.file` scope)
 >
-> **Privacy**
-> CourseSync runs entirely in your browser. There is no CourseSync server, no analytics, and no tracking. Your browser communicates directly with UCL Moodle (and Blackboard Ally or your own Google Drive when enabled).
->
-> **Disclaimer**
-> Independent, open-source student tool (MIT License). Not affiliated with, endorsed by, or supported by University College London (UCL), Moodle Pty Ltd, Anthology / Blackboard Ally, or Google LLC.
+> Unofficial open-source student project (MIT License). Not affiliated with or endorsed by University College London (UCL), Moodle Pty Ltd, or Google LLC.
 
 ---
 
