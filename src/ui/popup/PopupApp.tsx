@@ -49,7 +49,7 @@ function deriveCourseSummaries(progress: SyncProgressState): CourseSyncSummary[]
   if (!progress.recentFiles.length) return [];
   const grouped = new Map<string, string[]>();
   for (const f of progress.recentFiles) {
-    const codeMatch = f.path.match(/\b([A-Z]{3,5}\d{3,4}[A-Z]?|PALSTUT\d+)\b/);
+    const codeMatch = f.path.match(/\b([A-Z]{3,5}\d{3,4}[A-Z]?|[A-Z]{3,5}TUT\d+)\b/);
     const key = codeMatch ? codeMatch[1] : f.path.split('/').filter(Boolean)[0] ?? 'Synced';
     const list = grouped.get(key) ?? [];
     if (!list.includes(f.path)) list.push(f.path);

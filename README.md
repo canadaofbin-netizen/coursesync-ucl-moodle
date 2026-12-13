@@ -3,8 +3,7 @@
 CourseSync is a lightweight Chrome and Microsoft Edge extension that checks your enrolled UCL Moodle modules once a day and saves new lecture slides, readings, labs, and coursework into one tidy folder on your computer or Google Drive.
 
 - **Install (Microsoft Edge Add-ons):** [CourseSync for UCL Moodle (Unofficial)](https://microsoftedge.microsoft.com/addons/detail/coursesync-for-ucl-moodle/gnglnkmoiheahjhdnfiljgdplmpnlmla)
-- **Try the UI in your browser:** [coursesync.me/demo](https://coursesync.me/demo/)
-- **Homepage & Privacy Policy:** [coursesync.me](https://coursesync.me/) · [Privacy](https://coursesync.me/privacy.html) · [Terms](https://coursesync.me/terms.html)
+- **Homepage & Legal:** [coursesync.me](https://coursesync.me/) · [Privacy](https://coursesync.me/privacy.html) · [Terms](https://coursesync.me/terms.html)
 
 > **Disclaimer:** CourseSync is an independent student project and is not affiliated with, endorsed by, or supported by University College London (UCL), Moodle Pty Ltd, Blackboard Ally, or Google LLC.
 
@@ -17,18 +16,18 @@ By default, CourseSync groups courses by academic year and separates lectures, r
 ```text
 UCL_Moodle_Sync/
 ├── 2026-27/
-│   └── BASC0047 - Machine Reasoning/
+│   └── MODU0001 - Research Methods/
 │       ├── 00 Course Info/Module Syllabus.pdf
 │       ├── 01 Lectures/W01 - Lecture 01.pdf
-│       ├── 02 Readings/W01 - Chapter 01 - Russell Norvig.pdf
-│       ├── 03 Labs & Data/Week 01 - Foundations/experiment_data.csv
-│       └── 04 Assessments/Coursework 1/CW1 Brief.pdf
+│       ├── 02 Readings/W01 - Seminar Reading.pdf
+│       ├── 03 Labs & Data/Week 01 - Practical/dataset.csv
+│       └── 04 Assessments/Coursework 1/Coursework 1 Brief.pdf
 └── 99 Department & Hubs/
-    └── PALS Student Hub/Student Handbook.pdf
+    └── Department Student Hub/Student Handbook.pdf
 ```
 
 - **One PDF per lecture (default):** Keeps the lecturer's PDF if one is uploaded, or fetches a Blackboard Ally Tagged PDF for `.pptx`/`.docx` decks so you don't get duplicates. Editable templates, code, and datasets always keep their original format.
-- **Tidy file names (default):** Cleans up inconsistent lecturer filenames (e.g., `L3_prop_logic_v2_FINAL.pptx` → `W02 - Lecture 03 - Prop Logic.pdf`) while preserving script-referenced code and data names.
+- **Tidy file names (default):** Cleans up inconsistent lecturer filenames (e.g., `L2_core_concepts_v2_FINAL.pptx` → `W02 - Lecture 02 - Core Concepts.pdf`) while preserving script-referenced code and data names.
 - **Flexible destinations:** Save to your browser's `Downloads/UCL_Moodle_Sync/` folder (default), pick any local folder via the File System Access API, or optionally connect Google Drive (`drive.file` scope).
 - **Leaves your edits alone:** Runs once a day on your schedule (default `08:00`, with automatic catch-up when your computer wakes) and only adds new materials.
 

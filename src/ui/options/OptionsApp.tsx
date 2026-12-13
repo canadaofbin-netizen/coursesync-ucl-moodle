@@ -12,7 +12,6 @@ import {
   countJournalEntries,
   getFsaaRootHandle,
   getSyncLogs,
-  importLegacyRidCache,
   saveFsaaRootHandle,
 } from '../../shared/db';
 import { sendUiMessage } from '../../shared/messaging';
@@ -31,13 +30,7 @@ import type {
 } from '../../shared/types';
 
 /** Text inputs whose in-progress value lives in a draft that background refreshes never overwrite. */
-type DraftField =
-  | 'downloadsSubfolder'
-  | 'googlePickerBaseUrl'
-  | 'googleGcpProjectNumber'
-  | 'googlePickerApiKey'
-  | 'googleWebClientId'
-  | 'dailyTime';
+type DraftField = 'downloadsSubfolder' | 'dailyTime';
 
 type ConfigResponse = { ok?: boolean; config?: SyncConfig; error?: string };
 
@@ -114,7 +107,6 @@ export const OptionsApp: React.FC = () => {
   const [logFilter, setLogFilter] = useState<'all' | 'warn' | 'error'>('all');
   const [courseQuery, setCourseQuery] = useState('');
   const [discoveringCourses, setDiscoveringCourses] = useState(false);
-  const [ridJsonInput, setRidJsonInput] = useState('');
   const [toast, setToast] = useState<{ kind: 'success' | 'warn' | 'danger'; text: string } | null>(
     null
   );
@@ -276,19 +268,6 @@ export const OptionsApp: React.FC = () => {
       delete next[field];
       return next;
     });
-  };
-
-  /** Saves a text draft on blur. The draft is dropped on success, or kept on failure so input isn't lost. */
-  const commitDraft = async (field: DraftField, normalize: (v: string) => string) => {
-    const raw = drafts[field];
-    if (raw === undefined) return;
-    const value = normalize(raw);
-    if (value === config[field]) {
-      clearDraft(field, raw);
-      return;
-    }
-    const ok = await updateConfig({ [field]: value } as Partial<SyncConfig>);
-    if (ok) clearDraft(field, raw);
   };
 
   const commitDownloadsSubfolder = async () => {
@@ -543,23 +522,6 @@ export const OptionsApp: React.FC = () => {
         ? 'Reset to current active courses (auto).'
         : 'Unchecked all courses.'
     );
-  };
-
-  const handleImportRidJson = async () => {
-    try {
-      const parsed = JSON.parse(ridJsonInput) as Record<string, string>;
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        throw new Error('Expected JSON object mapping Moodle resource ID -> filename');
-      }
-      const res = await importLegacyRidCache(parsed);
-      setRidJsonInput('');
-      showToast(
-        'success',
-        `Imported ${res.imported} legacy resource IDs (${res.skippedExisting} already tracked).`
-      );
-    } catch (err) {
-      showToast('danger', `Invalid JSON: ${err instanceof Error ? err.message : String(err)}`);
-    }
   };
 
   const handleGoogleAction = async (
@@ -1102,59 +1064,6 @@ export const OptionsApp: React.FC = () => {
                       Selected folder: <strong style={{ color: 'var(--text)' }}>{config.googleDriveFolderName}</strong>
                     </div>
                   )}
-
-                  {config.destinationMode === 'google_drive' && (
-                    <details style={{ marginTop: 2 }}>
-                      <summary className="muted" style={{ cursor: 'pointer', fontSize: 12 }}>
-                        Advanced (custom OAuth / Picker settings)
-                      </summary>
-                      <div className="col" style={{ gap: 8, marginTop: 8, maxWidth: 460 }}>
-                        <label className="muted">
-                          Hosted Picker URL
-                          <input
-                            className="input"
-                            placeholder="https://coursesync.me/picker.html"
-                            value={draftValue('googlePickerBaseUrl')}
-                            onChange={(e) => setDraft('googlePickerBaseUrl', e.target.value)}
-                            onBlur={() => void commitDraft('googlePickerBaseUrl', (v) => v.trim())}
-                          />
-                        </label>
-                        <label className="muted">
-                          GCP Project Number (<code>appId</code>)
-                          <input
-                            className="input"
-                            placeholder="123456789012"
-                            value={draftValue('googleGcpProjectNumber')}
-                            onChange={(e) => setDraft('googleGcpProjectNumber', e.target.value)}
-                            onBlur={() =>
-                              void commitDraft('googleGcpProjectNumber', (v) => v.trim())
-                            }
-                          />
-                        </label>
-                        <label className="muted">
-                          Google Picker API Key
-                          <input
-                            type="password"
-                            className="input"
-                            placeholder="AIza..."
-                            value={draftValue('googlePickerApiKey')}
-                            onChange={(e) => setDraft('googlePickerApiKey', e.target.value)}
-                            onBlur={() => void commitDraft('googlePickerApiKey', (v) => v.trim())}
-                          />
-                        </label>
-                        <label className="muted">
-                          Web OAuth Client ID (Edge / Brave / Whale)
-                          <input
-                            className="input"
-                            placeholder="xxxx.apps.googleusercontent.com"
-                            value={draftValue('googleWebClientId')}
-                            onChange={(e) => setDraft('googleWebClientId', e.target.value)}
-                            onBlur={() => void commitDraft('googleWebClientId', (v) => v.trim())}
-                          />
-                        </label>
-                      </div>
-                    </details>
-                  )}
                 </div>
               </div>
             )}
@@ -1552,49 +1461,6 @@ export const OptionsApp: React.FC = () => {
                 Reset all data
               </button>
             </div>
-            <details style={{ marginTop: 2 }}>
-              <summary className="muted" style={{ cursor: 'pointer', fontSize: 12 }}>
-                Advanced tools (rebuild index, import history)
-              </summary>
-              <div className="col" style={{ gap: 10, marginTop: 10 }}>
-                <div className="row">
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() =>
-                      void triggerSync(
-                        { mode: 'sync', forceVerify: true, forceRebuildIndex: true },
-                        'Started verification and index rebuild.'
-                      )
-                    }
-                  >
-                    Verify &amp; rebuild index
-                  </button>
-                </div>
-                <div className="col" style={{ gap: 6 }}>
-                  <span className="muted">
-                    Paste a resource-ID JSON map to mark existing files as already synced.
-                  </span>
-                  <textarea
-                    className="textarea"
-                    aria-label="Resource ID JSON map"
-                    placeholder='{"8850997": "Lecture_05.pptx"}'
-                    value={ridJsonInput}
-                    onChange={(e) => setRidJsonInput(e.target.value)}
-                  />
-                  <div className="row">
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      disabled={!ridJsonInput.trim()}
-                      onClick={() => void handleImportRidJson()}
-                    >
-                      Import
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </details>
           </div>
         </div>
       )}

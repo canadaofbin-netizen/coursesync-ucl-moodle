@@ -128,7 +128,7 @@ const VALID_EXT_RE = /^\.[A-Za-z0-9]{1,10}$/;
 /**
  * Splits a filename strictly at `lastIndexOf('.')` when the trailing part is a genuine
  * short extension (1-10 alphanumeric chars), trimming trailing spaces before the extension
- * (e.g., `"BASC0047 Lecture 5 .pptx"` -> stem `"BASC0047 Lecture 5"`, ext `".pptx"`).
+ * (e.g., `"MODU0001 Lecture 5 .pptx"` -> stem `"MODU0001 Lecture 5"`, ext `".pptx"`).
  * Prevents titles like `"Dr. Smith Lecture Notes"` from turning 70 chars into a fake extension.
  */
 export function splitFilenameExt(filename: string): { stem: string; ext: string } {

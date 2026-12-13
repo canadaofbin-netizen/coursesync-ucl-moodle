@@ -39,10 +39,18 @@
         border-bottom: 1px solid #ececef;
       }
       .nav-brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
         font-weight: 600;
         font-size: 14.5px;
         text-decoration: none;
         color: #18181b;
+      }
+      .nav-brand img {
+        width: 22px;
+        height: 22px;
+        border-radius: 5px;
       }
       .nav-links {
         display: flex;
@@ -105,10 +113,12 @@
   <body>
     <main class="wrap">
       <nav class="nav" aria-label="Primary Navigation">
-        <a class="nav-brand" href="https://coursesync.me/">CourseSync</a>
+        <a class="nav-brand" href="https://coursesync.me/">
+          <img src="./demo/icons/icon48.png" alt="" aria-hidden="true" />
+          <span>CourseSync</span>
+        </a>
         <div class="nav-links">
           <a href="https://coursesync.me/">Home</a>
-          <a href="https://coursesync.me/demo/">Demo</a>
           <a href="https://coursesync.me/privacy.html">Privacy</a>
           <a href="https://github.com/canadaofbin-netizen/coursesync-ucl-moodle" target="_blank" rel="noopener noreferrer">GitHub</a>
         </div>
@@ -162,8 +172,7 @@
         <span>CourseSync for UCL Moodle (Unofficial)</span>
         <span>
           <a href="https://coursesync.me/">Home</a> &middot;
-          <a href="https://coursesync.me/privacy.html">Privacy</a> &middot;
-          <a href="https://github.com/canadaofbin-netizen/coursesync-ucl-moodle/issues" target="_blank" rel="noopener noreferrer">Issues</a>
+          <a href="https://coursesync.me/privacy.html">Privacy</a>
         </span>
       </footer>
     </main>

@@ -280,7 +280,7 @@ export function buildSectionFolderName(
 
 /**
  * Deduplicates redundant course code & week tokens in UCL Strict filenames
- * (prevents `PALS0045_Week_05_Week_5.pdf` -> `PALS0045_Week_05.pdf`).
+ * (prevents `MODU0001_Week_05_Week_5.pdf` -> `MODU0001_Week_05.pdf`).
  */
 export function buildStrictFilename(
   originalFilename: string,

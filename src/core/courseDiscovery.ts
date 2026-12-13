@@ -60,15 +60,15 @@ interface MoodleTimelineResponse {
 
 /**
  * Extracts UCL module codes using non-underscore boundaries so shortnames like
- * `BASC0047_26-27`, cross-listed `COMP0010 / COMP0101`, and `PALSTUT2` all match cleanly.
+ * `MODU0001_26-27`, cross-listed `MODU0001 / MODU0002`, and `DEPTTUT2` all match cleanly.
  */
 const NON_MODULE_CODE_RE =
   /^(?:(?:UCL|MSC|BSC|PHD|YEAR|TERM|WEEK|COVID)20\d{2}|(?:ROOM|LAB|HALL|BLDG|FLAT)\d{3,4}|ISO\d{3,5})$/i;
 
 export function extractUclCourseCodes(text: string): string[] {
-  // Case-sensitive on purpose: UCL module codes are uppercase (COMP0010), so prose tokens like
+  // Case-sensitive on purpose: UCL module codes are uppercase (MODU0001), so prose tokens like
   // `covid2019` or `iso9001` are not codes.
-  const re = /(?:^|[^A-Za-z0-9])([A-Z]{3,5}\d{3,4}[A-Z]?|PALSTUT\d+)(?=$|[^A-Za-z0-9])/g;
+  const re = /(?:^|[^A-Za-z0-9])([A-Z]{3,5}\d{3,4}[A-Z]?|[A-Z]{3,5}TUT\d+)(?=$|[^A-Za-z0-9])/g;
   const codes: string[] = [];
   const seen = new Set<string>();
   let match: RegExpExecArray | null;
@@ -113,7 +113,7 @@ function isValidAcademicYearToken(
   if (NON_YEAR_SUFFIX_RE.test(after)) return false;
   const before = text.slice(0, tokenStart);
   // Reject chained dates/ratios like "12/24/25", "01/25/26", or "2024-25-26" while still allowing
-  // module-code separators like "COMP0010-26/27" or "BASC0047/26-27".
+  // module-code separators like "MODU0001-26/27" or "MODU0002/26-27".
   if (/(?:^|[^A-Za-z0-9])\d{1,4}[-/]$/.test(before)) return false;
   if (!isFourDigit && NON_YEAR_PREFIX_RE.test(before.replace(/[\s(\[]+$/, ''))) return false;
   return true;
@@ -124,7 +124,7 @@ function isValidAcademicYearToken(
  * rejecting prose ranges like `"Ages 18-19"`, `"19/20th Century"`, `"Chapters 24-25"`, and ISO dates.
  */
 export function extractAcademicYear(text: string): string | null {
-  // Use lookahead matching so a failed numeric pair (e.g. `10-26` inside `COMP0010-26/27` or
+  // Use lookahead matching so a failed numeric pair (e.g. `01-26` inside `MODU0001-26/27` or
   // `12 - 26` inside `Week 12 - 26/27`) never consumes the start of a real academic year token.
   // Pass 1: explicit 4-digit academic years (`2026/27`, `2026-2027`)
   for (const m of text.matchAll(/(?=((20\d{2})\s*[-/]\s*(?:20)?(\d{2})))/g)) {
@@ -235,7 +235,7 @@ export function classifyCourseCategory(
   if (codes.length === 0) {
     return 'support';
   }
-  if (codes.every((c) => /^PALSTUT\d+$/i.test(c))) {
+  if (codes.every((c) => /^[A-Z]{3,5}TUT\d+$/i.test(c))) {
     return 'support';
   }
   const combined = `${fullname} ${shortname} ${courseCategory}`;
@@ -334,7 +334,7 @@ export function normalizeCourseRecord(
   const combinedForCode = `${raw.shortname} ${raw.fullname}`;
   const codes = extractUclCourseCodes(combinedForCode);
   const primaryCode = codes[0] ?? `COURSE_${raw.id}`;
-  // Prefer Portico-maintained `shortname` (e.g. `COMP0010_26-27`) over `fullname`, which often
+  // Prefer Portico-maintained `shortname` (e.g. `MODU0001_26-27`) over `fullname`, which often
   // keeps last year's year suffix right after annual rollover.
   const academicYear = extractAcademicYear(raw.shortname) ?? extractAcademicYear(raw.fullname);
   const term = extractCourseTerm(`${raw.fullname} ${raw.shortname}`);

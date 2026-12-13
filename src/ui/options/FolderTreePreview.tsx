@@ -79,23 +79,23 @@ function sampleCourse(
 export const PREVIEW_SAMPLE_COURSES: DiscoveredCourse[] = [
   sampleCourse({
     id: 9001,
-    primaryCode: 'BASC0047',
-    cleanTitle: 'Machine Reasoning',
+    primaryCode: 'MODU0001',
+    cleanTitle: 'Research Methods',
     academicYear: '26/27',
     categoryType: 'credit',
     term: 'term_1',
   }),
   sampleCourse({
     id: 9002,
-    primaryCode: 'COMP0002',
-    cleanTitle: 'Principles of Programming',
+    primaryCode: 'MODU0002',
+    cleanTitle: 'Academic Foundations',
     academicYear: '25/26',
     categoryType: 'credit',
   }),
   sampleCourse({
     id: 9003,
-    primaryCode: 'PALSHUB',
-    cleanTitle: 'PALS Student Hub',
+    primaryCode: 'DEPTHUB',
+    cleanTitle: 'Department Student Hub',
     academicYear: null,
     categoryType: 'support',
   }),
@@ -136,19 +136,19 @@ function sampleItem(
 }
 
 const WEEK1 = 'Week 1: Foundations';
-const WEEK2 = 'Week 2 - Propositional Logic';
+const WEEK2 = 'Week 2 - Core Concepts';
 
 export const PREVIEW_SAMPLE_ITEMS: SampleItem[] = [
   sampleItem(9001, 1, WEEK1, 'resource', 'Lecture 1 Slides', 'L1_intro_FINAL.pdf'),
-  sampleItem(9001, 2, WEEK2, 'resource', 'L3_prop_logic_v2_FINAL', 'L3_prop_logic_v2_FINAL.pptx'),
-  sampleItem(9001, 1, WEEK1, 'folder_file', 'Essential Readings', 'Russell_Norvig_Ch1.pdf', 'Essential Readings'),
+  sampleItem(9001, 2, WEEK2, 'resource', 'L2_core_concepts_v2_FINAL', 'L2_core_concepts_v2_FINAL.pptx'),
+  sampleItem(9001, 1, WEEK1, 'folder_file', 'Essential Readings', 'Seminar_Reading_Ch1.pdf', 'Essential Readings'),
   sampleItem(9001, 1, WEEK1, 'folder_file', 'Lab 01', 'Lab1_Guide.pdf', 'Lab 01'),
-  sampleItem(9001, 1, WEEK1, 'folder_file', 'Lab 01', 'lab1_analysis.R', 'Lab 01'),
+  sampleItem(9001, 1, WEEK1, 'folder_file', 'Lab 01', 'lab1_script.py', 'Lab 01'),
   sampleItem(9001, 1, WEEK1, 'folder_file', 'Lab 01', 'dataset.csv', 'Lab 01'),
   sampleItem(9001, 3, 'Assessment', 'assign_intro', 'Coursework 1', 'CW1_Brief.pdf', 'Coursework 1'),
   sampleItem(9001, 3, 'Assessment', 'assign_intro', 'Coursework 1', 'cw1_dataset.csv', 'Coursework 1'),
   sampleItem(9001, 3, 'Assessment', 'assign_feedback', 'Coursework 1', 'Marked_CW1.pdf', 'Coursework 1'),
-  sampleItem(9002, 1, 'Week 1: Recursion', 'resource', 'Lecture 1', 'Recursion_Lecture1.pdf'),
+  sampleItem(9002, 1, 'Week 1: Overview', 'resource', 'Lecture 1', 'Overview_Lecture1.pdf'),
   sampleItem(9003, 0, 'General', 'resource', 'Student Handbook', 'Student_Handbook.pdf'),
 ];
 

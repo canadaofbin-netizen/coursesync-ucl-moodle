@@ -26,7 +26,7 @@
         -webkit-font-smoothing: antialiased;
       }
       .wrap {
-        max-width: 720px;
+        max-width: 700px;
         margin: 0 auto;
         padding: 36px 20px 72px;
       }
@@ -69,7 +69,7 @@
       }
       h1 {
         margin: 0 0 10px;
-        font-size: 28px;
+        font-size: 27px;
         font-weight: 600;
         line-height: 1.25;
         letter-spacing: -0.02em;
@@ -85,30 +85,19 @@
         margin: 0 0 22px;
       }
       .actions {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 10px;
         margin-bottom: 34px;
       }
-      .btn {
+      .btn-primary {
         display: inline-flex;
         align-items: center;
-        padding: 9px 15px;
+        padding: 9px 16px;
         border-radius: 6px;
         font-size: 14px;
         font-weight: 500;
         text-decoration: none;
-        border: 1px solid #e4e4e7;
-        background: #ffffff;
-        color: #18181b;
-      }
-      .btn:hover {
-        background: #f4f4f5;
-      }
-      .btn-primary {
         background: #18181b;
         color: #ffffff;
-        border-color: #18181b;
+        border: 1px solid #18181b;
       }
       .btn-primary:hover {
         background: #27272a;
@@ -117,7 +106,7 @@
         margin: 0 0 14px;
         color: #27272a;
       }
-      ol, ul {
+      ol {
         padding-left: 20px;
         margin: 8px 0 16px;
         color: #27272a;
@@ -239,7 +228,6 @@
           <span>CourseSync</span>
         </a>
         <div class="nav-links">
-          <a href="https://coursesync.me/demo/">Demo</a>
           <a href="https://coursesync.me/privacy.html">Privacy</a>
           <a href="https://coursesync.me/terms.html">Terms</a>
           <a href="https://github.com/canadaofbin-netizen/coursesync-ucl-moodle" target="_blank" rel="noopener noreferrer">GitHub</a>
@@ -255,18 +243,11 @@
 
       <div class="actions">
         <a
-          class="btn btn-primary"
+          class="btn-primary"
           href="https://microsoftedge.microsoft.com/addons/detail/coursesync-for-ucl-moodle/gnglnkmoiheahjhdnfiljgdplmpnlmla"
           target="_blank"
           rel="noopener noreferrer"
         >Install for Microsoft Edge</a>
-        <a class="btn" href="https://coursesync.me/demo/">Try Interactive Demo</a>
-        <a
-          class="btn"
-          href="https://github.com/canadaofbin-netizen/coursesync-ucl-moodle"
-          target="_blank"
-          rel="noopener noreferrer"
-        >Source Code</a>
       </div>
 
       <h2>How your folder looks</h2>
@@ -293,7 +274,7 @@
                   <li>
                     <div class="row folder">
                       <svg class="ico-folder" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" /></svg>
-                      <span>BASC0047 - Machine Reasoning</span>
+                      <span>MODU0001 - Research Methods</span>
                     </div>
                     <ul class="group">
                       <li>
@@ -311,7 +292,7 @@
                           <li>
                             <div class="row file">
                               <svg class="ico-file" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" /><path d="M14 2v4a2 2 0 0 0 2 2h4" /></svg>
-                              <span>W02 - Lecture 03 - Prop Logic.pdf</span>
+                              <span>W02 - Lecture 02 - Core Concepts.pdf</span>
                               <span class="pdf-tag">PDF</span>
                             </div>
                           </li>
@@ -326,7 +307,7 @@
                           <li>
                             <div class="row file">
                               <svg class="ico-file" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" /><path d="M14 2v4a2 2 0 0 0 2 2h4" /></svg>
-                              <span>W01 - Russell Norvig Ch1.pdf</span>
+                              <span>W01 - Seminar Reading.pdf</span>
                             </div>
                           </li>
                         </ul>
@@ -340,7 +321,7 @@
                           <li>
                             <div class="row folder">
                               <svg class="ico-folder" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" /></svg>
-                              <span>Week 01 - Foundations</span>
+                              <span>Week 01 - Practical</span>
                             </div>
                             <ul class="group">
                               <li>
@@ -368,7 +349,7 @@
                               <li>
                                 <div class="row file">
                                   <svg class="ico-file" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" /><path d="M14 2v4a2 2 0 0 0 2 2h4" /></svg>
-                                  <span>CW1 Brief.pdf</span>
+                                  <span>Coursework 1 Brief.pdf</span>
                                 </div>
                               </li>
                             </ul>
@@ -388,7 +369,7 @@
                   <li>
                     <div class="row folder">
                       <svg class="ico-folder" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" /></svg>
-                      <span>PALS Student Hub</span>
+                      <span>Department Student Hub</span>
                     </div>
                     <ul class="group">
                       <li>
@@ -442,10 +423,8 @@
       <footer>
         <span>CourseSync for UCL Moodle (Unofficial)</span>
         <span>
-          <a href="https://coursesync.me/demo/">Demo</a> &middot;
           <a href="https://coursesync.me/privacy.html">Privacy</a> &middot;
-          <a href="https://coursesync.me/terms.html">Terms</a> &middot;
-          <a href="https://github.com/canadaofbin-netizen/coursesync-ucl-moodle/issues" target="_blank" rel="noopener noreferrer">Issues</a>
+          <a href="https://coursesync.me/terms.html">Terms</a>
         </span>
       </footer>
     </main>

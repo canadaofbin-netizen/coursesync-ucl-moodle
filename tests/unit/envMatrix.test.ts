@@ -478,8 +478,8 @@ describe('Multi-Environment Matrix — Storage Modes, Presets, Browsers, OS, and
       expect(container.textContent).toMatch(/Use .*UCL_Moodle_Sync/);
       expect(container.textContent).toContain('Disconnect');
       expect(container.textContent).toMatch(/Privacy Policy/i);
-      const pwInput = container.querySelector('input[type="password"]');
-      expect(pwInput).not.toBeNull();
+      expect(container.textContent).not.toContain('Google Picker API Key');
+      expect(container.querySelector('input[type="password"]')).toBeNull();
       await act(async () => {
         root3.unmount();
       });

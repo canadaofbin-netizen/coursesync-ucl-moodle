@@ -1,6 +1,6 @@
 /**
  * Normalizes inconsistent lecturer file names into one consistent style:
- * `<Canonical token(s)> - <Title>.<ext>`, e.g. `L3_prop_logic_v2_FINAL.pptx` -> `Lecture 03 - Prop Logic.pptx`.
+ * `<Canonical token(s)> - <Title>.<ext>`, e.g. `L2_core_concepts_v2_FINAL.pptx` -> `Lecture 02 - Core Concepts.pptx`.
  * Pure and deterministic.
  */
 import { PRESERVED_DATASET_EXTENSIONS } from '../shared/constants';

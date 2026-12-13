@@ -187,8 +187,8 @@ function courseSegment(course: DiscoveredCourse, pref: CoursePreference | undefi
 }
 
 /**
- * Course root relative to the sync root, e.g. `2026-27/BASC0047 - Machine Reasoning`,
- * `2026-27/Term 1/BASC0047 - Machine Reasoning`, or `99 Department & Hubs/PALS Student Hub`.
+ * Course root relative to the sync root, e.g. `2026-27/MODU0001 - Research Methods`,
+ * `2026-27/Term 1/MODU0001 - Research Methods`, or `99 Department & Hubs/Department Student Hub`.
  * A non-empty `pref.customFolderName` replaces only the course segment (L2).
  */
 export function buildSmartCourseRoot(opts: {
