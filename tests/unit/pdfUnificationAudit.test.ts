@@ -339,7 +339,8 @@ describe('smart_hierarchy pins survive a mid-course abort (P1)', () => {
     });
     await expect(eng.run({ mode: 'sync', signal: ctrl.signal })).rejects.toBeTruthy();
     expect(patches).toHaveLength(1);
-    expect(patches[0][COURSE.id]?.sectionFolderNames?.[1]).toBeTruthy();
+    expect(patches[0][COURSE.id]?.sectionFolderNames?.['id:1001']).toBeTruthy();
+    expect(patches[0][COURSE.id]?.pinnedSmartRoot).toBeTruthy();
     expect(patches[0][COURSE.id]).not.toHaveProperty('enabled');
   });
 });

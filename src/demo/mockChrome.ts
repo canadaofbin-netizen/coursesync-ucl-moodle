@@ -8,6 +8,7 @@ import {
 import { appendSyncLog, clearAllDbStores } from '../shared/db';
 import type {
   CoursePreference,
+  CoursePreferencePatch,
   DiscoveredCourse,
   DiscoveredItem,
   ScanPreviewItem,
@@ -18,7 +19,7 @@ import type {
 import { buildCourseRootFolder, organizeItemPath } from '../core/fileOrganizer';
 import { buildSmartCourseRoot } from '../core/smartHierarchy';
 import { mustKeepOriginalFilename } from '../core/filenameNormalizer';
-import { mergeCoursePreference, resolveFormatPatch } from '../shared/configMigration';
+import { applyGoogleConfigPatch, mergeCoursePreference, resolveFormatPatch } from '../shared/configMigration';
 
 export const DEMO_COURSES: DiscoveredCourse[] = [
   {
@@ -286,13 +287,19 @@ function computeNextEightAm(dailyTime: string): number {
   return next.getTime();
 }
 
-function buildDefaultPrefs(courses: DiscoveredCourse[]): Record<number, CoursePreference> {
+function buildDefaultPrefs(_courses: DiscoveredCourse[]): Record<number, CoursePreference> {
+  // Mirror Service Worker: leave `enabled` omitted (Auto) so courses follow `course.isInProgress`.
+  return {};
+}
+
+function stripFolderPins(
+  prefs: Record<number, CoursePreference>
+): Record<number, CoursePreference> {
   const out: Record<number, CoursePreference> = {};
-  for (const c of courses) {
-    out[c.id] = {
-      courseId: c.id,
-      enabled: c.isInProgress,
-    };
+  for (const [k, pref] of Object.entries(prefs)) {
+    if (!pref) continue;
+    const { sectionFolderNames: _dropSec, pinnedSmartRoot: _dropRoot, ...rest } = pref;
+    out[Number(k)] = rest;
   }
   return out;
 }
@@ -338,7 +345,7 @@ export function installDemoChromeMock(onOpenOptions: () => void): DemoController
   function planEnabledFiles(currentCfg: SyncConfig) {
     const enabledCourses = currentCfg.discoveredCourses.filter((c) => {
       const pref = currentCfg.coursePreferences[c.id];
-      return pref ? pref.enabled : c.isInProgress;
+      return typeof pref?.enabled === 'boolean' ? pref.enabled : c.isInProgress;
     });
 
     let creditIdx = 0;
@@ -654,6 +661,16 @@ export function installDemoChromeMock(onOpenOptions: () => void): DemoController
           case 'UI_OPEN_DESTINATION':
             onOpenOptions();
             return { ok: true };
+          case 'UI_CLEAR_CACHE': {
+            syncedKeys.clear();
+            virtualFiles = [];
+            const next: SyncConfig = {
+              ...config,
+              coursePreferences: stripFolderPins(config.coursePreferences ?? {}),
+            };
+            emitConfigChange(config, next);
+            return { ok: true, config: next };
+          }
           case 'UI_OPEN_RECOVERY_TAB':
             if (msg.action === 'moodle-login') {
               emitProgressChange({ ...progress, status: 'idle', errorMessage: undefined });
@@ -667,32 +684,33 @@ export function installDemoChromeMock(onOpenOptions: () => void): DemoController
             const next: SyncConfig = {
               ...config,
               ...msg.patch,
+              ...applyGoogleConfigPatch(config, msg.patch),
               ...resolveFormatPatch(config, msg.patch),
             };
             const destChanged =
               next.destinationMode !== config.destinationMode ||
               (next.destinationMode === 'downloads' && next.downloadsSubfolder !== config.downloadsSubfolder) ||
-              (next.destinationMode === 'local_fsaa' && next.fsaaFolderName !== config.fsaaFolderName) ||
+              (next.destinationMode === 'local_fsaa' &&
+                (next.fsaaFolderName !== config.fsaaFolderName ||
+                  (next.fsaaFolderToken ?? null) !== (config.fsaaFolderToken ?? null))) ||
               (next.destinationMode === 'google_drive' && next.googleDriveFolderId !== config.googleDriveFolderId);
             if (destChanged) {
               syncedKeys.clear();
               virtualFiles = [];
+              next.coursePreferences = stripFolderPins(next.coursePreferences ?? {});
             }
             emitConfigChange(config, next);
             return { ok: true, config: next };
           }
           case 'UI_SET_COURSE_PREF':
           case 'UI_SET_COURSE_PREFS': {
-            const updates: Record<number, Partial<CoursePreference>> =
+            const updates: Record<number, CoursePreferencePatch> =
               msg.type === 'UI_SET_COURSE_PREF' ? { [msg.courseId]: msg.pref } : msg.prefs;
             const merged = { ...config.coursePreferences };
             for (const [rawId, patch] of Object.entries(updates)) {
               const cid = Number(rawId);
               if (!Number.isFinite(cid) || !patch || typeof patch !== 'object') continue;
-              const existing: CoursePreference = merged[cid] ?? {
-                courseId: cid,
-                enabled: config.discoveredCourses.find((c) => c.id === cid)?.isInProgress ?? false,
-              };
+              const existing: CoursePreference = merged[cid] ?? { courseId: cid };
               merged[cid] = mergeCoursePreference({ ...existing, courseId: cid }, patch);
             }
             const next: SyncConfig = { ...config, coursePreferences: merged };

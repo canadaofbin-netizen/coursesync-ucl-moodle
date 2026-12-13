@@ -8,13 +8,15 @@ import { hasCandidateCopy } from '../shared/db';
 import { callSwRpc } from '../shared/messaging';
 import { sanitizePathSegment } from '../core/filenameResolver';
 import { computeStringSha256, consumeStreamWithHash } from '../core/streamPipeline';
-import type {
-  AdapterReadyCheck,
-  DeleteOwnedFileOptions,
-  DeleteOwnedFileResult,
-  StorageAdapter,
-  StreamSource,
-  WriteResult,
+import {
+  type AdapterReadyCheck,
+  type DeleteOwnedFileOptions,
+  type DeleteOwnedFileResult,
+  LocalDiskFullError,
+  type StorageAdapter,
+  type StreamSource,
+  type WriteResult,
+  isLocalDiskFullError,
 } from './adapter';
 
 export interface DownloadsRpcTransport {
@@ -224,6 +226,9 @@ export class DownloadsAdapter implements StorageAdapter {
         opfsTempName: null,
       });
       if (res.state !== 'complete') {
+        if (res.error === 'FILE_NO_SPACE') {
+          throw new LocalDiskFullError(`Disk full (FILE_NO_SPACE) saving ${relativePath}`);
+        }
         throw new Error(`Download interrupted for ${relativePath}: ${res.error ?? 'unknown'}`);
       }
       return {
@@ -264,7 +269,14 @@ export class DownloadsAdapter implements StorageAdapter {
       if (opfsHandle) {
         try {
           opfsWritable = await opfsHandle.createWritable();
-        } catch {
+        } catch (err) {
+          await deleteOpfsFile(opfsTempName);
+          if (isLocalDiskFullError(err)) {
+            await source.restStream?.cancel().catch(() => {});
+            throw err instanceof LocalDiskFullError
+              ? err
+              : new LocalDiskFullError(`Disk full while spooling ${relativePath}`);
+          }
           opfsHandle = null;
           opfsTempName = null;
         }
@@ -303,6 +315,9 @@ export class DownloadsAdapter implements StorageAdapter {
       if (opfsTempName) {
         await deleteOpfsFile(opfsTempName);
       }
+      if (isLocalDiskFullError(err) && !(err instanceof LocalDiskFullError)) {
+        throw new LocalDiskFullError(`Disk full while spooling ${relativePath}`);
+      }
       throw err;
     }
 
@@ -335,7 +350,7 @@ export class DownloadsAdapter implements StorageAdapter {
       if (res.state !== 'complete') {
         const errCode = res.error ?? 'unknown';
         if (errCode === 'FILE_NO_SPACE') {
-          throw new Error(`Disk full (FILE_NO_SPACE) saving ${relativePath}`);
+          throw new LocalDiskFullError(`Disk full (FILE_NO_SPACE) saving ${relativePath}`);
         }
         if (errCode === 'USER_CANCELED') {
           throw new DOMException(

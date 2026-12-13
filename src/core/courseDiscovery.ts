@@ -1,7 +1,17 @@
 import { MOODLE_ORIGIN, SUPPORT_COURSE_KEYWORDS, resolveFetch } from '../shared/constants';
 import type { CourseCategoryType, CourseTerm, DiscoveredCourse } from '../shared/types';
-import { MoodleAjaxClient } from './moodleAjax';
-import { SyncAuthError, createTimeoutController, inspectMoodleHtmlResponse } from './sessionDetector';
+import { MoodleAjaxBlockedError, MoodleAjaxClient } from './moodleAjax';
+import {
+  SyncAuthError,
+  SyncNetworkError,
+  createTimeoutController,
+  inspectMoodleHtmlResponse,
+} from './sessionDetector';
+import {
+  academicStartYearOfCourseStart,
+  activeAcademicStartYearWithGrace,
+  parseAcademicYearStart,
+} from './smartHierarchy';
 
 const NAMED_HTML_ENTITIES: Record<string, string> = {
   amp: '&',
@@ -74,23 +84,62 @@ export function extractUclCourseCodes(text: string): string[] {
   return codes;
 }
 
+/** Preceding nouns that introduce a numeric range (e.g. "Ages 18-19", "Chapters 24-25"), never an academic year. */
+const NON_YEAR_PREFIX_RE =
+  /\b(?:ages?|aged|chapters?|ch\.?|pages?|pp?\.?|weeks?|wks?|units?|parts?|sections?|rooms?|levels?|grades?|scores?|items?|questions?|exercises?|lines?|verses?|figures?|figs?\.?|tables?|years?\s+old|nos?\.?|numbers?|#)\s*$/i;
+
+/** Following nouns/units that disqualify a numeric pair from being an academic year (e.g. "19/20th Century"). */
+const NON_YEAR_SUFFIX_RE =
+  /^\s*(?:century|centuries|years?\s+old|y\/?o\b|percent|%|mm\b|cm\b|km\b|mg\b|kg\b|ms\b|hz\b|khz\b|mhz\b|gb\b|mb\b|kb\b|min(?:s|utes?)?\b|hours?\b|hrs?\b|days?\b|months?\b|weeks?\b|credits?\b|ects\b|cats\b|points?\b|marks?\b)/i;
+
+function isValidAcademicYearToken(
+  text: string,
+  tokenStart: number,
+  tokenEnd: number,
+  y1Raw: string,
+  y2Raw: string
+): boolean {
+  const isFourDigit = y1Raw.length === 4;
+  if (isFourDigit && !y1Raw.startsWith('20')) return false;
+  const y1 = Number(isFourDigit ? y1Raw.slice(2) : y1Raw);
+  const y2 = Number(y2Raw);
+  if (y2 !== (y1 + 1) % 100) return false;
+  if (!isFourDigit && (y1 < 18 || y1 > 40)) return false;
+
+  if (tokenStart > 0 && /[A-Za-z0-9]/.test(text[tokenStart - 1])) return false;
+  if (tokenEnd < text.length && /[A-Za-z0-9%°]/.test(text[tokenEnd])) return false;
+  const after = text.slice(tokenEnd);
+  if (/^[-/]\d/.test(after)) return false;
+  if (NON_YEAR_SUFFIX_RE.test(after)) return false;
+  const before = text.slice(0, tokenStart);
+  // Reject chained dates/ratios like "12/24/25", "01/25/26", or "2024-25-26" while still allowing
+  // module-code separators like "COMP0010-26/27" or "BASC0047/26-27".
+  if (/(?:^|[^A-Za-z0-9])\d{1,4}[-/]$/.test(before)) return false;
+  if (!isFourDigit && NON_YEAR_PREFIX_RE.test(before.replace(/[\s(\[]+$/, ''))) return false;
+  return true;
+}
+
 /**
- * Extracts academic year metadata (e.g. `26/27`, `2026/27`, `2026-2027`) into canonical `YY/YY`.
+ * Extracts academic year metadata (e.g. `26/27`, `2026/27`, `2026-2027`) into canonical `YY/YY`,
+ * rejecting prose ranges like `"Ages 18-19"`, `"19/20th Century"`, `"Chapters 24-25"`, and ISO dates.
  */
 export function extractAcademicYear(text: string): string | null {
-  // Every branch requires consecutive years (y2 === y1 + 1 mod 100) so dates like `2024-10-01` are ignored.
-  for (const full of text.matchAll(/(?:^|[^0-9])(20\d{2})\s*[-/]\s*(?:20)?(\d{2})(?=$|[^0-9])/g)) {
-    const y1 = Number(full[1].slice(2));
-    const y2 = Number(full[2]);
-    if (y2 === (y1 + 1) % 100) {
-      return `${full[1].slice(2)}/${full[2]}`;
+  // Use lookahead matching so a failed numeric pair (e.g. `10-26` inside `COMP0010-26/27` or
+  // `12 - 26` inside `Week 12 - 26/27`) never consumes the start of a real academic year token.
+  // Pass 1: explicit 4-digit academic years (`2026/27`, `2026-2027`)
+  for (const m of text.matchAll(/(?=((20\d{2})\s*[-/]\s*(?:20)?(\d{2})))/g)) {
+    const start = m.index ?? 0;
+    const end = start + m[1].length;
+    if (isValidAcademicYearToken(text, start, end, m[2], m[3])) {
+      return `${m[2].slice(2)}/${m[3]}`;
     }
   }
-  for (const short of text.matchAll(/(?:^|[^0-9])(\d{2})\s*[-/]\s*(\d{2})(?=$|[^0-9])/g)) {
-    const y1 = Number(short[1]);
-    const y2 = Number(short[2]);
-    if (y1 >= 18 && y1 <= 40 && y2 === (y1 + 1) % 100) {
-      return `${short[1]}/${short[2]}`;
+  // Pass 2: short 2-digit academic years (`26/27`, `25-26`)
+  for (const m of text.matchAll(/(?=((\d{2})\s*[-/]\s*(\d{2})))/g)) {
+    const start = m.index ?? 0;
+    const end = start + m[1].length;
+    if (isValidAcademicYearToken(text, start, end, m[2], m[3])) {
+      return `${m[2]}/${m[3]}`;
     }
   }
   return null;
@@ -124,15 +173,58 @@ export function cleanCourseTitle(fullname: string, primaryCode: string): string 
     const escaped = primaryCode.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     title = title.replace(new RegExp(`^${escaped}\\s*[:\\-–_/]?\\s*`, 'i'), '');
   }
-  // Strip trailing or bracketed academic year suffixes
+  // Strip ONLY validated academic year tokens (preserving prose like "World War 1914-18",
+  // "19/20th Century", "Ages 18-19", and balanced parentheticals like "(Core 26/27)" -> "(Core)").
+  // Lookahead scan prevents a failed pair (e.g. "12 - 26" in "Week 12 - 26/27") from eating "26/27".
+  const removals: Array<{ start: number; end: number; replacement: string }> = [];
+  let lastAcceptedEnd = 0;
+  for (const m of title.matchAll(
+    /(?=((\(\s*|\[\s*)?(20\d{2}|\d{2})\s*[-/]\s*(?:20)?(\d{2})(\s*\)|\s*\])?))/g
+  )) {
+    const offset = m.index ?? 0;
+    if (offset < lastAcceptedEnd) continue;
+    const whole = m[1];
+    const openWrap = m[2];
+    const y1Raw = m[3];
+    const y2Raw = m[4];
+    const closeWrap = m[5];
+    const tokenStart = offset + (openWrap ? openWrap.length : 0);
+    const tokenEnd = offset + whole.length - (closeWrap ? closeWrap.length : 0);
+    if (!isValidAcademicYearToken(title, tokenStart, tokenEnd, y1Raw, y2Raw)) continue;
+    const isBalancedWrap =
+      (openWrap?.startsWith('(') && closeWrap?.endsWith(')')) ||
+      (openWrap?.startsWith('[') && closeWrap?.endsWith(']'));
+    removals.push({
+      start: offset,
+      end: offset + whole.length,
+      replacement: isBalancedWrap ? ' ' : `${openWrap ?? ''} ${closeWrap ?? ''}`,
+    });
+    lastAcceptedEnd = offset + whole.length;
+  }
+  for (let i = removals.length - 1; i >= 0; i--) {
+    const r = removals[i];
+    title = `${title.slice(0, r.start)}${r.replacement}${title.slice(r.end)}`;
+  }
   title = title
-    .replace(/\s*\(?\s*(?:20)?\d{2}\s*[-/]\s*(?:20)?\d{2}\s*\)?\s*/g, ' ')
     .replace(/\s*\(\s*Term\s*\d+\s*\)\s*/gi, ' ')
+    .replace(/\(\s+/g, '(')
+    .replace(/\s+\)/g, ')')
+    .replace(/\[\s+/g, '[')
+    .replace(/\s+\]/g, ']')
+    .replace(/\(\s*\)|\[\s*\]/g, ' ')
     .replace(/\s+/g, ' ')
     .replace(/^[:\-–\s]+|[:\-–\s]+$/g, '')
     .trim();
   return title || fullname.trim();
 }
+
+/**
+ * Unambiguous hub/admin markers that override a coded module (prevents real UCL modules like
+ * "Decision Support Systems", "Mental Health and Wellbeing", or "Electromagnetic Induction"
+ * from being misclassified as support hubs).
+ */
+const CODED_SUPPORT_HUB_RE =
+  /\b(?:student|information|programme|department(?:al)?)\s+hub\b|\bstudent\s+support\b|\bpersonal\s+tutor(?:ial|ing)?\b|\bhandbook\b|\bacademic\s+(?:integrity|skills|writing\s+centre)\b|\blibrary\s+skills\b|\bcareers\s+(?:service|hub)\b/i;
 
 export function classifyCourseCategory(
   fullname: string,
@@ -140,27 +232,81 @@ export function classifyCourseCategory(
   courseCategory: string,
   codes: string[]
 ): CourseCategoryType {
-  const combined = `${fullname} ${shortname} ${courseCategory}`.toLowerCase();
-  if (SUPPORT_COURSE_KEYWORDS.some((kw) => combined.includes(kw))) {
-    return 'support';
-  }
   if (codes.length === 0) {
     return 'support';
   }
   if (codes.every((c) => /^PALSTUT\d+$/i.test(c))) {
     return 'support';
   }
+  const combined = `${fullname} ${shortname} ${courseCategory}`;
+  if (CODED_SUPPORT_HUB_RE.test(combined)) {
+    return 'support';
+  }
+  if (SUPPORT_COURSE_KEYWORDS.some((kw) => courseCategory.toLowerCase().includes(kw) && kw.includes('hub'))) {
+    return 'support';
+  }
   return 'credit';
+}
+
+/**
+ * True when a course with no explicit Moodle `endDate` belongs to a strictly prior academic year
+ * past the October 1 (`Europe/London`) grace cutoff (protecting MSc dissertations & LSA through Sep).
+ */
+function isPastAcademicYearWithoutEndDate(
+  academicYear: string | null,
+  startDate: number | null,
+  endDate: number | null,
+  nowMs = Date.now()
+): boolean {
+  if (endDate !== null) return false;
+  const courseStartYear =
+    parseAcademicYearStart(academicYear) ??
+    (startDate !== null ? academicStartYearOfCourseStart(startDate * 1000) : null);
+  if (courseStartYear === null) return false;
+  return courseStartYear < activeAcademicStartYearWithGrace(nowMs);
+}
+
+function mergeFallbackWithCached(
+  fallback: DiscoveredCourse[],
+  previousCatalog: DiscoveredCourse[] | undefined,
+  nowMs = Date.now()
+): DiscoveredCourse[] {
+  const cachedById = new Map((previousCatalog ?? []).map((c) => [c.id, c]));
+  return fallback.map((c) => {
+    const prev = cachedById.get(c.id);
+    if (prev) {
+      const merged = {
+        ...prev,
+        fullname: c.fullname || prev.fullname,
+        viewUrl: c.viewUrl || prev.viewUrl,
+      };
+      if (
+        merged.isInProgress &&
+        ((typeof merged.endDate === 'number' && merged.endDate > 0 && merged.endDate * 1000 < nowMs) ||
+          isPastAcademicYearWithoutEndDate(merged.academicYear, merged.startDate ?? null, merged.endDate ?? null, nowMs))
+      ) {
+        return { ...merged, isInProgress: false };
+      }
+      return merged;
+    }
+    return isPastAcademicYearWithoutEndDate(c.academicYear, c.startDate ?? null, c.endDate ?? null, nowMs)
+      ? { ...c, isInProgress: false }
+      : c;
+  });
 }
 
 export function normalizeCourseRecord(
   raw: MoodleAjaxCourse,
-  isInProgress: boolean
+  isInProgress: boolean,
+  nowMs = Date.now(),
+  fromHtmlFallback = false
 ): DiscoveredCourse {
   const combinedForCode = `${raw.shortname} ${raw.fullname}`;
   const codes = extractUclCourseCodes(combinedForCode);
   const primaryCode = codes[0] ?? `COURSE_${raw.id}`;
-  const academicYear = extractAcademicYear(`${raw.fullname} ${raw.shortname}`);
+  // Prefer Portico-maintained `shortname` (e.g. `COMP0010_26-27`) over `fullname`, which often
+  // keeps last year's year suffix right after annual rollover.
+  const academicYear = extractAcademicYear(raw.shortname) ?? extractAcademicYear(raw.fullname);
   const term = extractCourseTerm(`${raw.fullname} ${raw.shortname}`);
   const cleanTitle = cleanCourseTitle(raw.fullname, codes[0] ?? '');
   const categoryType = classifyCourseCategory(
@@ -169,6 +315,10 @@ export function normalizeCourseRecord(
     raw.coursecategory ?? '',
     codes
   );
+  const startDate = typeof raw.startdate === 'number' && raw.startdate > 0 ? raw.startdate : null;
+  const endDate = typeof raw.enddate === 'number' && raw.enddate > 0 ? raw.enddate : null;
+  const effectiveInProgress =
+    isInProgress && !isPastAcademicYearWithoutEndDate(academicYear, startDate, endDate, nowMs);
 
   return {
     id: raw.id,
@@ -177,15 +327,16 @@ export function normalizeCourseRecord(
     viewUrl: raw.viewurl || `${MOODLE_ORIGIN}/course/view.php?id=${raw.id}`,
     courseCategory: (raw.coursecategory ?? '').trim(),
     hidden: Boolean(raw.hidden),
-    isInProgress,
+    isInProgress: effectiveInProgress,
     codes,
     primaryCode,
     academicYear,
     cleanTitle,
     categoryType,
     term,
-    startDate: typeof raw.startdate === 'number' && raw.startdate > 0 ? raw.startdate : null,
-    endDate: typeof raw.enddate === 'number' && raw.enddate > 0 ? raw.enddate : null,
+    startDate,
+    endDate,
+    ...(fromHtmlFallback ? { fromHtmlFallback: true } : {}),
   };
 }
 
@@ -234,7 +385,7 @@ async function fetchPaginatedClassification(
 /**
  * Fallback GET-only HTML course extraction if Moodle AJAX POST is blocked by WAF.
  */
-export function parseCoursesFromHtml(html: string): DiscoveredCourse[] {
+export function parseCoursesFromHtml(html: string, nowMs = Date.now()): DiscoveredCourse[] {
   const parser = new DOMParser();
   const doc = parser.parseFromString(html, 'text/html');
   const map = new Map<number, DiscoveredCourse>();
@@ -256,6 +407,8 @@ export function parseCoursesFromHtml(html: string): DiscoveredCourse[] {
           shortname: title,
           viewurl: `${MOODLE_ORIGIN}/course/view.php?id=${id}`,
         },
+        true,
+        nowMs,
         true
       )
     );
@@ -282,7 +435,7 @@ export const MOODLE_PROFILE_COURSES_URL = `${MOODLE_ORIGIN}/user/profile.php?sho
  * linked as `/user/view.php?id={userid}&course={courseid}` (Moodle 3.x/4.x). Falls back to
  * `/course/view.php?id=` links if no course-profile links exist. Site course (id 1) is skipped.
  */
-export function parseCoursesFromProfileHtml(html: string): DiscoveredCourse[] {
+export function parseCoursesFromProfileHtml(html: string, nowMs = Date.now()): DiscoveredCourse[] {
   const doc = new DOMParser().parseFromString(html, 'text/html');
   const root = doc.querySelector('#region-main') ?? doc.body ?? doc;
   const fromProfiles = new Map<number, string>();
@@ -318,6 +471,8 @@ export function parseCoursesFromProfileHtml(html: string): DiscoveredCourse[] {
     .map(([id, title]) =>
       normalizeCourseRecord(
         { id, fullname: title, shortname: title, viewurl: `${MOODLE_ORIGIN}/course/view.php?id=${id}` },
+        true,
+        nowMs,
         true
       )
     )
@@ -331,7 +486,8 @@ export function parseCoursesFromProfileHtml(html: string): DiscoveredCourse[] {
  */
 export async function fetchCoursesFromProfilePage(
   fetchImpl?: typeof fetch,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  nowMs = Date.now()
 ): Promise<DiscoveredCourse[]> {
   const safeFetch = resolveFetch(fetchImpl);
   const timeout = createTimeoutController(signal);
@@ -354,7 +510,7 @@ export async function fetchCoursesFromProfilePage(
       throw new SyncAuthError('needs_verification', check.url, check.detail ?? 'Verification required');
     }
     if (check.status !== 'OK') return [];
-    return parseCoursesFromProfileHtml(html);
+    return parseCoursesFromProfileHtml(html, nowMs);
   } catch (err) {
     if (err instanceof SyncAuthError || signal?.aborted) throw err;
     return [];
@@ -374,8 +530,9 @@ export async function discoverEnrolledCourses(
   ajax: MoodleAjaxClient,
   coursesPageHtml: string,
   signal?: AbortSignal,
-  options: { fetchImpl?: typeof fetch } = {}
+  options: { fetchImpl?: typeof fetch; previousCatalog?: DiscoveredCourse[]; nowMs?: number } = {}
 ): Promise<DiscoveredCourse[]> {
+  const nowMs = options.nowMs ?? Date.now();
   try {
     const [inProgressList, allList] = await Promise.all([
       fetchPaginatedClassification(ajax, 'inprogress', signal),
@@ -388,7 +545,9 @@ export async function discoverEnrolledCourses(
     for (const c of inProgressList) merged.set(c.id, c);
 
     return Array.from(merged.values())
-      .map((raw) => normalizeCourseRecord(decodeAjaxCourse(raw), inProgressIds.has(raw.id) && !raw.hidden))
+      .map((raw) =>
+        normalizeCourseRecord(decodeAjaxCourse(raw), inProgressIds.has(raw.id) && !raw.hidden, nowMs, false)
+      )
       .sort((a, b) => {
         if (a.isInProgress !== b.isInProgress) return a.isInProgress ? -1 : 1;
         if (a.categoryType !== b.categoryType) return a.categoryType === 'credit' ? -1 : 1;
@@ -396,16 +555,27 @@ export async function discoverEnrolledCourses(
       });
   } catch (err) {
     if (err instanceof SyncAuthError || signal?.aborted) throw err;
-    const htmlCourses = parseCoursesFromHtml(coursesPageHtml);
+    // On transient network/5xx errors when we already have a cached catalog, keep the cached catalog
+    // intact instead of degrading to profile HTML (which lacks startDate/endDate/inprogress metadata).
+    if (
+      !(err instanceof MoodleAjaxBlockedError) &&
+      err instanceof SyncNetworkError &&
+      options.previousCatalog &&
+      options.previousCatalog.length > 0
+    ) {
+      throw err;
+    }
+    const htmlCourses = parseCoursesFromHtml(coursesPageHtml, nowMs);
     if (htmlCourses.length > 0) {
-      return htmlCourses;
+      return mergeFallbackWithCached(htmlCourses, options.previousCatalog, nowMs);
     }
     const profileCourses = await fetchCoursesFromProfilePage(
       options.fetchImpl ?? ajax.getFetchImpl(),
-      signal
+      signal,
+      nowMs
     );
     if (profileCourses.length > 0) {
-      return profileCourses;
+      return mergeFallbackWithCached(profileCourses, options.previousCatalog, nowMs);
     }
     throw err;
   }

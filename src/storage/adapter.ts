@@ -64,3 +64,19 @@ export interface DeleteOwnedFileResult {
   /** Human-readable reason when not removed (logged as "replace blocked"). */
   reason?: string;
 }
+
+/** Terminal batch-halting error when the local disk/filesystem runs out of space. */
+export class LocalDiskFullError extends Error {
+  constructor(message = 'Disk full — free up storage space and retry CourseSync.') {
+    super(message);
+    this.name = 'LocalDiskFullError';
+  }
+}
+
+export function isLocalDiskFullError(err: unknown): boolean {
+  if (err instanceof LocalDiskFullError) return true;
+  const name = (err as { name?: string } | null)?.name ?? '';
+  if (name === 'QuotaExceededError') return true;
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /FILE_NO_SPACE|\bENOSPC\b|no space left on device|\bdisk full\b/i.test(msg);
+}

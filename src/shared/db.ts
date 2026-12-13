@@ -115,6 +115,28 @@ export async function putJournalEntry(entry: SyncJournalEntry): Promise<void> {
   await txComplete(tx);
 }
 
+export async function deleteJournalEntry(resourceKey: string): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction(STORES.SYNC_JOURNAL, 'readwrite');
+  tx.objectStore(STORES.SYNC_JOURNAL).delete(resourceKey);
+  await txComplete(tx);
+}
+
+/**
+ * Atomically migrates a legacy journal key (e.g. `.../content/5/...`) to its canonical normalized
+ * key (`.../content/0/...`) inside a single readwrite transaction so no duplicate entry remains.
+ */
+export async function migrateJournalKey(oldKey: string, nextEntry: SyncJournalEntry): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction(STORES.SYNC_JOURNAL, 'readwrite');
+  const store = tx.objectStore(STORES.SYNC_JOURNAL);
+  if (oldKey !== nextEntry.resourceKey) {
+    store.delete(oldKey);
+  }
+  store.put(nextEntry);
+  await txComplete(tx);
+}
+
 export async function getAllJournalEntries(): Promise<SyncJournalEntry[]> {
   const db = await openDb();
   const tx = db.transaction(STORES.SYNC_JOURNAL, 'readonly');
@@ -304,6 +326,12 @@ export async function clearSyncCachesOnly(): Promise<void> {
   tx.objectStore(STORES.INDEX_HASHES).clear();
   tx.objectStore(STORES.DRIVE_CACHE).clear();
   await txComplete(tx);
+}
+
+export async function countJournalEntries(): Promise<number> {
+  const db = await openDb();
+  const tx = db.transaction(STORES.SYNC_JOURNAL, 'readonly');
+  return txRequest<number>(tx.objectStore(STORES.SYNC_JOURNAL).count());
 }
 
 export async function clearAllDbStores(): Promise<void> {

@@ -476,6 +476,57 @@ export function clampCourseRootFolder(
 }
 
 /**
+ * Appends a disambiguation suffix (` (${suffix})`) to the leaf segment of a course root folder,
+ * trimming ONLY the leaf's prefix when needed so the suffix is NEVER chopped off by
+ * `clampCourseRootFolder` (even when the original course root is already at its 60-char cap).
+ */
+export function appendCourseRootSuffix(
+  rootFolder: string,
+  suffix: string,
+  maxTotalLength = MAX_LOCAL_RELATIVE_PATH_LENGTH,
+  maxSegmentLength = MAX_LOCAL_SEGMENT_LENGTH,
+  reservedFilenameLength = RESERVED_FILENAME_LENGTH
+): string {
+  const clampedBase = clampCourseRootFolder(
+    rootFolder,
+    maxTotalLength,
+    maxSegmentLength,
+    reservedFilenameLength
+  );
+  const segs = clampedBase.split('/').filter(Boolean);
+  if (segs.length === 0) return clampedBase;
+
+  const dirBudget = directoryBudgetOf(maxTotalLength, maxSegmentLength, reservedFilenameLength);
+  const rootBudget = rootBudgetOf(dirBudget);
+  const parentSegs = segs.slice(0, -1);
+  const leaf = segs[segs.length - 1];
+  const parentLen = parentSegs.length > 0 ? parentSegs.join('/').length + 1 : 0;
+  const leafBudget = Math.min(maxSegmentLength, Math.max(1, rootBudget - parentLen));
+
+  const cleanSuffix = sanitizePathSegment(suffix, { maxLength: Math.max(4, Math.min(24, leafBudget - 4)) });
+  const tag = ` (${cleanSuffix})`;
+  if (tag.length >= leafBudget) {
+    const fallbackLeaf = sanitizePathSegment(cleanSuffix, { maxLength: leafBudget });
+    return clampCourseRootFolder(
+      [...parentSegs, fallbackLeaf].join('/'),
+      maxTotalLength,
+      maxSegmentLength,
+      reservedFilenameLength
+    );
+  }
+
+  const coreBudget = Math.max(1, leafBudget - tag.length);
+  const core = leaf.length <= coreBudget ? leaf : trimDirSegment(leaf, coreBudget);
+  const nextLeaf = sanitizePathSegment(`${core}${tag}`, { maxLength: leafBudget });
+  return clampCourseRootFolder(
+    [...parentSegs, nextLeaf].join('/'),
+    maxTotalLength,
+    maxSegmentLength,
+    reservedFilenameLength
+  );
+}
+
+/**
  * Clamps an entire relative path (`dir1/dir2/filename.ext`) to stay strictly within
  * `maxTotalLength` (Windows `MAX_PATH` protection: `<= 130` for local adapters minus rootSubfolder)
  * while ALWAYS preserving the file extension and any trailing collision suffix (`_rid123` / `_v2`).

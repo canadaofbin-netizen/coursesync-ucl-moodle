@@ -257,7 +257,7 @@ export const PopupApp: React.FC = () => {
     }
   };
 
-  const openRecoveryTab = async (action: 'regrant-fsaa' | 'moodle-login') => {
+  const openRecoveryTab = async (action: 'regrant-fsaa' | 'pick-fsaa' | 'moodle-login') => {
     await sendUiMessage({ type: 'UI_OPEN_RECOVERY_TAB', action });
     window.close();
   };
@@ -416,7 +416,7 @@ export const PopupApp: React.FC = () => {
               if (config.destinationMode === 'google_drive') {
                 void chrome.runtime.openOptionsPage();
               } else {
-                void openRecoveryTab('regrant-fsaa');
+                void openRecoveryTab('pick-fsaa');
               }
             }}
           >

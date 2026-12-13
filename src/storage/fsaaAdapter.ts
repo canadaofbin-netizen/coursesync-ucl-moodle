@@ -8,13 +8,15 @@ import {
   computeStringSha256,
   consumeStreamWithHash,
 } from '../core/streamPipeline';
-import type {
-  AdapterReadyCheck,
-  DeleteOwnedFileOptions,
-  DeleteOwnedFileResult,
-  StorageAdapter,
-  StreamSource,
-  WriteResult,
+import {
+  type AdapterReadyCheck,
+  type DeleteOwnedFileOptions,
+  type DeleteOwnedFileResult,
+  LocalDiskFullError,
+  type StorageAdapter,
+  type StreamSource,
+  type WriteResult,
+  isLocalDiskFullError,
 } from './adapter';
 
 interface PermissionCapableHandle extends FileSystemDirectoryHandle {
@@ -134,17 +136,18 @@ export class FsaaAdapter implements StorageAdapter {
     const filename = parts.pop();
     if (!filename) throw new Error(`Invalid relativePath: ${relativePath}`);
 
-    const dir = await this.navigateDir(parts, true);
-    if (!dir) throw new Error(`Failed to resolve directory for ${relativePath}`);
-
-    const fileHandle = await dir.getFileHandle(filename, { create: true });
-    const writable = await fileHandle.createWritable();
-
+    let writable: FileSystemWritableFileStream | null = null;
     try {
+      const dir = await this.navigateDir(parts, true);
+      if (!dir) throw new Error(`Failed to resolve directory for ${relativePath}`);
+
+      const fileHandle = await dir.getFileHandle(filename, { create: true });
+      writable = await fileHandle.createWritable();
+
       const { sha256, bytesWritten } = await consumeStreamWithHash(
         source,
         async (chunk) => {
-          await writable.write(chunk as Uint8Array<ArrayBuffer>);
+          await writable!.write(chunk as Uint8Array<ArrayBuffer>);
         },
         signal
       );
@@ -155,8 +158,15 @@ export class FsaaAdapter implements StorageAdapter {
         sha256,
       };
     } catch (err) {
-      // Ensure Chrome deletes `.crswap` temporary files cleanly on error/cancellation
-      await writable.abort().catch(() => {});
+      if (writable) {
+        // Ensure Chrome deletes `.crswap` temporary files cleanly on error/cancellation
+        await writable.abort().catch(() => {});
+      } else {
+        await source.restStream?.cancel().catch(() => {});
+      }
+      if (isLocalDiskFullError(err) && !(err instanceof LocalDiskFullError)) {
+        throw new LocalDiskFullError(`Disk full while saving ${relativePath}`);
+      }
       throw err;
     }
   }

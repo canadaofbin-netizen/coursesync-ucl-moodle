@@ -95,7 +95,7 @@ def get_progress(page) -> dict:
 # Course 101 ("BASC0047: Machine Reasoning 26/27") lands in 2026-27/BASC0047 - Machine Reasoning/.
 DEFAULT_SUBFOLDER = "UCL_Moodle_Sync"
 COURSE_ROOT = f"{DEFAULT_SUBFOLDER}/2026-27/BASC0047 - Machine Reasoning"
-LECTURES_WEEK1 = f"{COURSE_ROOT}/01 Lectures/Week 01 - Foundations"
+LECTURES_DIR = f"{COURSE_ROOT}/01 Lectures"
 LABS_DIR = f"{COURSE_ROOT}/03 Labs & Data"
 ASSESSMENTS_DIR = f"{COURSE_ROOT}/04 Assessments"
 
@@ -317,27 +317,27 @@ def main():
                     """() => new Promise(r => chrome.downloads.search({}, items => r(items.map(i => ({id: i.id, filename: i.filename, state: i.state, error: i.error})))))"""
                 )
                 raise AssertionError(f"DL_DIR empty! chrome.downloads.search={dl_items}")
-            # Verify the default smart_hierarchy + pdf_unified layout on real disk
-            deck_a_pdf = f"{LECTURES_WEEK1}/Deck A.pdf"
+            # Verify the default smart_hierarchy (Option 3 flat W01 lectures) + pdf_unified layout on real disk
+            deck_a_pdf = f"{LECTURES_DIR}/W01 - Deck A.pdf"
             assert deck_a_pdf in disk1, f"Missing Ally PDF {deck_a_pdf} in {sorted(disk1)}"
             with open(os.path.join(DL_DIR, deck_a_pdf), "rb") as f:
-                assert f.read(5) == b"%PDF-", "Deck A.pdf is not a PDF"
+                assert f.read(5) == b"%PDF-", "W01 - Deck A.pdf is not a PDF"
             # pdf_unified: no Office originals anywhere (DeckA/12 MiB deck -> Ally PDF, DeckB -> lecturer PDF)
             found_pptx = [k for k in disk1 if k.lower().endswith(".pptx")]
             assert not found_pptx, f"pdf_unified must not keep .pptx originals: {found_pptx}"
             # DeckB: only the lecturer's native PDF (its .pptx is merged into it, never downloaded)
             found_deck_b_pdf = [
                 k for k in disk1
-                if k.startswith(f"{LECTURES_WEEK1}/") and os.path.basename(k).lower().startswith("deck b") and k.endswith(".pdf")
+                if k.startswith(f"{LECTURES_DIR}/") and os.path.basename(k).lower().startswith("w01 - deck b") and k.endswith(".pdf")
             ]
-            assert len(found_deck_b_pdf) == 1, f"Expected exactly one native Deck B PDF in {LECTURES_WEEK1}: {sorted(disk1)}"
+            assert len(found_deck_b_pdf) == 1, f"Expected exactly one native W01 - Deck B PDF in {LECTURES_DIR}: {sorted(disk1)}"
             # 12 MiB deck: Ally succeeds for hash_big12, so it is saved as a PDF only (the 12 MiB PPTX is
             # never written here; the OPFS >10 MiB spooling SHA check runs in E2E-7 with originals kept)
             found_big_pdf = [
                 k for k in disk1
-                if k.startswith(f"{LECTURES_WEEK1}/") and "12mib" in os.path.basename(k).lower() and k.endswith(".pdf")
+                if k.startswith(f"{LECTURES_DIR}/") and "12mib" in os.path.basename(k).lower() and k.endswith(".pdf")
             ]
-            assert found_big_pdf, f"Missing 12 MiB deck Ally PDF in {LECTURES_WEEK1}: {sorted(disk1)}"
+            assert found_big_pdf, f"Missing 12 MiB deck Ally PDF in {LECTURES_DIR}: {sorted(disk1)}"
             found_nested = [
                 k for k in disk1 if k.startswith(f"{LABS_DIR}/") and k.lower().endswith("/lab1/suba/notes.pdf")
             ]

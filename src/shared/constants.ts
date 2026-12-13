@@ -1,4 +1,4 @@
-import type { SyncConfig, SyncProgressState } from './types';
+import type { GoogleManagedConfigKey, SyncConfig, SyncProgressState } from './types';
 
 export const MOODLE_ORIGIN = 'https://moodle.ucl.ac.uk';
 export const MOODLE_COURSES_URL = `${MOODLE_ORIGIN}/my/courses.php`;
@@ -15,7 +15,8 @@ export const HTML_STREAM_HEADER_BYTES = 16 * 1024; // 16 KiB to scan past Moodle
 export const FETCH_TIMEOUT_MS = 30_000;
 export const STREAM_STALL_TIMEOUT_MS = 60_000;
 export const DOWNLOAD_COMPLETION_TIMEOUT_MS = 5 * 60 * 1000;
-export const COURSE_CATALOG_TTL_MS = 24 * 60 * 60 * 1000;
+/** 20h TTL so daily alarms (including 23h spring-DST days) refresh the catalog every day without skipping. */
+export const COURSE_CATALOG_TTL_MS = 20 * 60 * 60 * 1000;
 export const OPFS_SPOOL_THRESHOLD_BYTES = 10 * 1024 * 1024; // 10 MiB
 export const OPFS_TEMP_PREFIX = 'opfs-spool-';
 
@@ -56,10 +57,27 @@ export const STORAGE_KEYS = {
   PENDING_DOWNLOADS: 'coursesync_pending_downloads_v1',
   RETRY_ATTEMPT: 'coursesync_retry_attempt_v1',
   LAST_SUCCESS_AT: 'coursesync_last_success_at_v1',
+  LAST_SCHEDULED_ATTEMPT_AT: 'coursesync_last_scheduled_attempt_at_v1',
   LAST_AUTH_NOTIF_AT: 'coursesync_last_auth_notif_at_v1',
+  NOTIF_EPISODE_STATE: 'coursesync_notif_episode_v1',
   WEB_AUTH_TOKEN: 'coursesync_web_auth_token_v1',
   PICKER_NONCES: 'coursesync_picker_nonces_v1',
 } as const;
+
+export const GOOGLE_MANAGED_CONFIG_KEYS: readonly GoogleManagedConfigKey[] = [
+  'googleWebClientId',
+  'googlePickerBaseUrl',
+  'googleGcpProjectNumber',
+  'googlePickerApiKey',
+] as const;
+
+/** Known built-in defaults shipped across versions so legacy stored configs never block updates or key rotation. */
+export const BUILTIN_GOOGLE_CONFIG_DEFAULTS: Record<GoogleManagedConfigKey, readonly string[]> = {
+  googleWebClientId: ['293867263851-hohbfqmbjavlqit59otllqka40tskhsf.apps.googleusercontent.com'],
+  googlePickerBaseUrl: ['https://coursesync.me/picker.html'],
+  googleGcpProjectNumber: ['293867263851'],
+  googlePickerApiKey: [],
+};
 
 export const PLUGINFILE_ALLOWLIST = [
   '/mod_folder/content/',
@@ -205,6 +223,7 @@ export const DEFAULT_CONFIG: SyncConfig = {
   destinationMode: 'downloads',
   downloadsSubfolder: 'UCL_Moodle_Sync',
   fsaaFolderName: null,
+  fsaaFolderToken: null,
   googleDriveFolderId: null,
   googleDriveFolderName: null,
   googleDriveSharedDriveId: null,
@@ -216,6 +235,7 @@ export const DEFAULT_CONFIG: SyncConfig = {
   googleGcpProjectNumber: '293867263851',
   googlePickerApiKey:
     typeof __DEFAULT_PICKER_API_KEY__ !== 'undefined' ? __DEFAULT_PICKER_API_KEY__ : '',
+  googleConfigOverrides: {},
 
   scheduleEnabled: true,
   dailyTime: '08:00',
@@ -228,7 +248,7 @@ export const DEFAULT_CONFIG: SyncConfig = {
   fileFormatMode: 'pdf_unified',
   normalizeFilenames: true,
   yearGrouping: 'academic_year',
-  readingsLayout: 'by_week',
+  readingsLayout: 'flat_tagged',
   allyEnabled: true,
   allyAlwaysKeepCopy: false,
   candidateNumber: '',

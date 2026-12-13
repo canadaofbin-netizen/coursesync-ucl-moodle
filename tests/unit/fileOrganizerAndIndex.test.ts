@@ -236,27 +236,45 @@ describe('organizeItemPath: smart_hierarchy', () => {
       ...extra,
     });
 
-  it('lectures go to 01 Lectures/<Week NN - Topic> and report the section folder', () => {
+  it('numbered-week lectures stay flat in 01 Lectures/ with WNN prefix and still report the section folder for pinning', () => {
     const p = plan(mk({}), 'L3_prop_logic_v2_FINAL.pptx', { normalizeFilenames: true });
-    expect(p.relativePath).toBe(`${ROOT}/01 Lectures/Week 03 - Propositional Logic/Lecture 03.pptx`);
+    expect(p.relativePath).toBe(`${ROOT}/01 Lectures/W03 - Lecture 03.pptx`);
     expect(p.sectionFolderName).toBe('Week 03 - Propositional Logic');
-    expect(p.allyPdfRelativePath).toBe(`${ROOT}/01 Lectures/Week 03 - Propositional Logic/Lecture 03.pdf`);
+    expect(p.allyPdfRelativePath).toBe(`${ROOT}/01 Lectures/W03 - Lecture 03.pdf`);
+
+    // Unnumbered topical lecture sections keep their section folder cleanly
+    const topical = plan(mk({ sectionTitle: 'Formal Logic Foundations' }), 'slides.pdf');
+    expect(topical.relativePath).toBe(`${ROOT}/01 Lectures/Formal Logic Foundations/slides.pdf`);
+    expect(topical.sectionFolderName).toBe('Formal Logic Foundations');
   });
 
   it('uses the activity title when normalizing a resource and the raw name otherwise', () => {
     const item = mk({ activityName: 'L3 Propositional logic File' });
     expect(plan(item, 'L3_prop_logic_v2_FINAL.pptx', { normalizeFilenames: true }).filename).toBe(
-      'Lecture 03 - Propositional logic.pptx'
+      'W03 - Lecture 03 - Propositional logic.pptx'
     );
-    expect(plan(item, 'L3_prop_logic_v2_FINAL.pptx').filename).toBe('L3_prop_logic_v2_FINAL.pptx');
+    expect(plan(item, 'L3_prop_logic_v2_FINAL.pptx').filename).toBe('W03 - L3_prop_logic_v2_FINAL.pptx');
   });
 
-  it('a pinned section folder wins over a renamed Moodle section title', () => {
-    const p = plan(mk({ sectionTitle: 'Week 3 - UPDATED PLEASE READ!!!' }), 'slides.pdf', {
+  it('a pinned section folder wins over a renamed Moodle section title (grouped labs & flat lectures)', () => {
+    // Grouped week folder (03 Labs & Data) stays in the pinned week subfolder
+    const lab = mk({
+      kind: 'folder_file',
+      folderName: 'Lab 03',
+      sectionTitle: 'Week 3 - UPDATED PLEASE READ!!!',
+    });
+    const pLab = plan(lab, 'guide.pdf', {
       pinnedSectionFolderName: 'Week 03 - Propositional Logic',
     });
-    expect(p.directoryPath).toBe(`${ROOT}/01 Lectures/Week 03 - Propositional Logic`);
-    expect(p.sectionFolderName).toBe('Week 03 - Propositional Logic');
+    expect(pLab.directoryPath).toBe(`${ROOT}/03 Labs & Data/Week 03 - Propositional Logic/Lab 03`);
+    expect(pLab.sectionFolderName).toBe('Week 03 - Propositional Logic');
+
+    // Flat week-prefixed lecture keeps W03 even when the lecturer drops "Week 3" from the section title
+    const pLec = plan(mk({ sectionTitle: 'Propositional Logic (UPDATED PLEASE READ!!!)' }), 'slides.pdf', {
+      pinnedSectionFolderName: 'Week 03 - Propositional Logic',
+    });
+    expect(pLec.relativePath).toBe(`${ROOT}/01 Lectures/W03 - slides.pdf`);
+    expect(pLec.sectionFolderName).toBe('Week 03 - Propositional Logic');
   });
 
   it('keeps a Moodle lab folder together under 03 Labs & Data with its subfolders', () => {
@@ -275,7 +293,7 @@ describe('organizeItemPath: smart_hierarchy', () => {
     expect(plan(r, 'pearl.pdf').relativePath).toBe(`${ROOT}/02 Readings/Week 03 - Propositional Logic/pearl.pdf`);
     const flat = plan(r, 'pearl.pdf', { readingsLayout: 'flat_tagged' });
     expect(flat.relativePath).toBe(`${ROOT}/02 Readings/W03 - pearl.pdf`);
-    expect(flat.sectionFolderName).toBeNull();
+    expect(flat.sectionFolderName).toBe('Week 03 - Propositional Logic');
     const general = mk({ kind: 'folder_file', sectionNumber: 0, sectionTitle: 'General', folderName: 'Reading List', activityName: 'a.pdf' });
     expect(plan(general, 'a.pdf').relativePath).toBe(`${ROOT}/02 Readings/Reading List/a.pdf`);
     expect(plan(general, 'a.pdf', { readingsLayout: 'flat_tagged' }).relativePath).toBe(`${ROOT}/02 Readings/a.pdf`);

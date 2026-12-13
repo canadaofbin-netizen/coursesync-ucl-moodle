@@ -2,17 +2,24 @@ import {
   ALARM_DAILY_SYNC,
   ALARM_OFFLINE_RETRY,
   ALARM_WAKE_STABILIZE,
-  AUTH_NOTIF_COOLDOWN_MS,
+  GOOGLE_MANAGED_CONFIG_KEYS,
   INITIAL_PROGRESS,
   MOODLE_COURSES_URL,
   OFFSCREEN_IDLE_CLOSE_MS,
   STORAGE_KEYS,
 } from '../shared/constants';
-import { mergeCoursePreference, migrateConfig, resolveFormatPatch } from '../shared/configMigration';
+import {
+  applyGoogleConfigPatch,
+  mergeCoursePreference,
+  migrateConfig,
+  resolveFormatPatch,
+  stripManagedGoogleDefaultsForStorage,
+} from '../shared/configMigration';
 import { clearAllDbStores, clearDriveCacheStore, clearSyncCachesOnly } from '../shared/db';
 import { KEEPALIVE_PORT_NAME } from '../shared/messaging';
 import type {
   CoursePreference,
+  CoursePreferencePatch,
   FileFormatMode,
   OffscreenCommand,
   OffscreenStartResponse,
@@ -50,9 +57,19 @@ import {
 const OFFSCREEN_DOCUMENT_PATH = 'offscreen/offscreen.html';
 const NOTIF_AUTH_ID = 'coursesync-auth-required';
 const NOTIF_FSAA_ID = 'coursesync-fsaa-permission';
+const NOTIF_FOLDER_SELECT_ID = 'coursesync-folder-selection';
 const NOTIF_QUOTA_ID = 'coursesync-drive-quota';
 const NOTIF_DRIVE_AUTH_ID = 'coursesync-drive-auth';
+const NOTIF_DISK_FULL_ID = 'coursesync-disk-full';
 const NOTIF_COMPLETE_ID = 'coursesync-sync-complete';
+
+type BlockingNotifCategory =
+  | 'auth'
+  | 'fsaa_permission'
+  | 'folder_selection'
+  | 'drive_auth'
+  | 'drive_quota'
+  | 'disk_full';
 
 /** Session key holding recently finished offscreen run ids (late progress from these is dropped). */
 const FINISHED_RUN_IDS_KEY = 'coursesync_finished_run_ids_v1';
@@ -97,23 +114,35 @@ function isActiveStatus(status: SyncStatusCode): boolean {
  * Merges per-course preference updates into the stored map. Courses not listed in `updates` are
  * untouched, so a partial map (or a stale engine snapshot) can't drop other edits. Within a course,
  * `undefined` keys are ignored and `sectionFolderNames` is merged per section.
+ *
+ * IMPORTANT: Never injects `enabled` when `update.enabled === undefined`, so engine-side pin writes
+ * (`sectionFolderNames` / `assignedFolderName`) keep following `course.isInProgress` across academic years.
  */
 export function mergeCoursePreferences(
   current: Record<number, CoursePreference>,
-  updates: Record<number, Partial<CoursePreference>>,
-  defaultEnabled: (courseId: number) => boolean = () => false
+  updates: Record<number, CoursePreferencePatch>,
+  _defaultEnabled?: (courseId: number) => boolean
 ): Record<number, CoursePreference> {
   const next: Record<number, CoursePreference> = { ...current };
   for (const [key, update] of Object.entries(updates)) {
     const courseId = Number(key);
     if (!Number.isFinite(courseId) || !update || typeof update !== 'object') continue;
-    const base: CoursePreference = next[courseId] ?? {
-      courseId,
-      enabled: defaultEnabled(courseId),
-    };
+    const base: CoursePreference = next[courseId] ?? { courseId };
     next[courseId] = mergeCoursePreference({ ...base, courseId }, update);
   }
   return next;
+}
+
+function stripFolderPins(
+  prefs: Record<number, CoursePreference>
+): Record<number, CoursePreference> {
+  const out: Record<number, CoursePreference> = {};
+  for (const [k, pref] of Object.entries(prefs)) {
+    if (!pref) continue;
+    const { sectionFolderNames: _dropSec, pinnedSmartRoot: _dropRoot, ...rest } = pref;
+    out[Number(k)] = rest;
+  }
+  return out;
 }
 
 /**
@@ -158,6 +187,12 @@ async function loadConfig(): Promise<SyncConfig> {
   return migrateConfig(saved);
 }
 
+async function persistConfig(next: SyncConfig): Promise<void> {
+  await chrome.storage.local.set({
+    [STORAGE_KEYS.CONFIG]: stripManagedGoogleDefaultsForStorage(next),
+  });
+}
+
 async function saveConfig(patch: Partial<SyncConfig>): Promise<SyncConfig> {
   return enqueue('config', async () => {
     const current = await loadConfig();
@@ -168,9 +203,12 @@ async function saveConfig(patch: Partial<SyncConfig>): Promise<SyncConfig> {
     // `fileFormatMode` is the source of truth (invalid values ignored); a legacy patch that only flips
     // the Ally flags is translated. The flags are always re-derived so they never contradict the mode.
     const formatPatch = resolveFormatPatch(current, patch);
+    // Build-managed Google keys/URLs only persist explicit non-default user overrides.
+    const googlePatch = applyGoogleConfigPatch(current, patch);
     const next: SyncConfig = {
       ...current,
       ...patch,
+      ...googlePatch,
       ...formatPatch,
       scheduleJitterMinutes: jitter,
       schemaVersion: 2,
@@ -180,19 +218,29 @@ async function saveConfig(patch: Partial<SyncConfig>): Promise<SyncConfig> {
     const destChanged =
       modeChanged ||
       (next.destinationMode === 'downloads' && next.downloadsSubfolder !== current.downloadsSubfolder) ||
-      (next.destinationMode === 'local_fsaa' && next.fsaaFolderName !== current.fsaaFolderName) ||
+      (next.destinationMode === 'local_fsaa' &&
+        (next.fsaaFolderName !== current.fsaaFolderName ||
+          (next.fsaaFolderToken ?? null) !== (current.fsaaFolderToken ?? null))) ||
       (next.destinationMode === 'google_drive' && next.googleDriveFolderId !== current.googleDriveFolderId);
 
     if (destChanged) {
       // Clearing sync caches under a running engine corrupts its journal: reject instead.
       await assertNoActiveSync(DEST_CHANGE_WHILE_SYNCING_ERROR);
+      next.coursePreferences = stripFolderPins(next.coursePreferences ?? {});
     }
 
-    await chrome.storage.local.set({ [STORAGE_KEYS.CONFIG]: next });
+    await persistConfig(next);
 
     if (destChanged) {
       // Clear journal & index caches on destination switch (preserving Candidate Number locks)
       await clearSyncCachesOnly().catch(() => {});
+      await clearBlockingNotifEpisodes([
+        'fsaa_permission',
+        'folder_selection',
+        'drive_auth',
+        'drive_quota',
+        'disk_full',
+      ]);
     }
 
     const scheduleChanged =
@@ -208,7 +256,7 @@ async function saveConfig(patch: Partial<SyncConfig>): Promise<SyncConfig> {
 
 /** Applies per-course preference updates inside the config write queue. */
 async function saveCoursePreferences(
-  updates: Record<number, Partial<CoursePreference>>
+  updates: Record<number, CoursePreferencePatch>
 ): Promise<SyncConfig> {
   return enqueue('config', async () => {
     const current = await loadConfig();
@@ -222,7 +270,7 @@ async function saveCoursePreferences(
       ),
       schemaVersion: 2,
     };
-    await chrome.storage.local.set({ [STORAGE_KEYS.CONFIG]: next });
+    await persistConfig(next);
     return next;
   });
 }
@@ -338,18 +386,55 @@ async function saveProgressGuarded(
   });
 }
 
-async function shouldShowThrottledAuthNotification(): Promise<boolean> {
-  const res = await chrome.storage.local.get(STORAGE_KEYS.LAST_AUTH_NOTIF_AT);
-  const lastAt = Number(res[STORAGE_KEYS.LAST_AUTH_NOTIF_AT] ?? 0);
-  if (Date.now() - lastAt < AUTH_NOTIF_COOLDOWN_MS) {
+async function recordScheduledAttempt(nowMs = Date.now()): Promise<void> {
+  await chrome.storage.local.set({ [STORAGE_KEYS.LAST_SCHEDULED_ATTEMPT_AT]: nowMs }).catch(() => {});
+}
+
+async function loadLastScheduledAttemptAt(): Promise<number | null> {
+  const res = await chrome.storage.local.get(STORAGE_KEYS.LAST_SCHEDULED_ATTEMPT_AT);
+  const ts = res[STORAGE_KEYS.LAST_SCHEDULED_ATTEMPT_AT];
+  return typeof ts === 'number' && Number.isFinite(ts) && ts > 0 ? ts : null;
+}
+
+/**
+ * Once-per-episode notification gate for blocking errors (auth, folder, Drive, disk full).
+ * Fires once when a new incident begins, then stays silent across holidays/graduation until
+ * a successful sync or recovery action clears the episode.
+ */
+async function shouldNotifyBlockingEpisode(category: BlockingNotifCategory): Promise<boolean> {
+  const res = await chrome.storage.local.get(STORAGE_KEYS.NOTIF_EPISODE_STATE);
+  const state = (res[STORAGE_KEYS.NOTIF_EPISODE_STATE] as Record<string, number> | undefined) ?? {};
+  if (typeof state[category] === 'number' && state[category] > 0) {
     return false;
   }
-  await chrome.storage.local.set({ [STORAGE_KEYS.LAST_AUTH_NOTIF_AT]: Date.now() });
+  await chrome.storage.local.set({
+    [STORAGE_KEYS.NOTIF_EPISODE_STATE]: { ...state, [category]: Date.now() },
+  });
   return true;
 }
 
-async function clearAuthNotificationThrottle(): Promise<void> {
-  await chrome.storage.local.remove(STORAGE_KEYS.LAST_AUTH_NOTIF_AT).catch(() => {});
+async function clearBlockingNotifEpisodes(categories?: readonly BlockingNotifCategory[]): Promise<void> {
+  if (!categories) {
+    await chrome.storage.local.remove(STORAGE_KEYS.NOTIF_EPISODE_STATE).catch(() => {});
+    await chrome.storage.local.remove(STORAGE_KEYS.LAST_AUTH_NOTIF_AT).catch(() => {});
+    return;
+  }
+  const res = await chrome.storage.local.get(STORAGE_KEYS.NOTIF_EPISODE_STATE);
+  const prev = (res[STORAGE_KEYS.NOTIF_EPISODE_STATE] as Record<string, number> | undefined) ?? {};
+  const next = { ...prev };
+  let changed = false;
+  for (const cat of categories) {
+    if (cat in next) {
+      delete next[cat];
+      changed = true;
+    }
+  }
+  if (changed) {
+    await chrome.storage.local.set({ [STORAGE_KEYS.NOTIF_EPISODE_STATE]: next }).catch(() => {});
+  }
+  if (categories.includes('auth')) {
+    await chrome.storage.local.remove(STORAGE_KEYS.LAST_AUTH_NOTIF_AT).catch(() => {});
+  }
 }
 
 async function getPendingDownloads(): Promise<Record<string, PendingDownloadRecord>> {
@@ -622,10 +707,20 @@ async function healStuckProgressIfOffscreenGone(): Promise<SyncProgressState> {
 }
 
 chrome.runtime.onInstalled.addListener(async () => {
-  let config = await loadConfig();
+  const rawRes = await chrome.storage.local.get(STORAGE_KEYS.CONFIG);
+  const rawSaved = rawRes[STORAGE_KEYS.CONFIG] as Record<string, unknown> | undefined;
+  let config = migrateConfig(rawSaved as Partial<SyncConfig> | undefined);
+  const hasLegacyRawGoogleKeys = Boolean(
+    rawSaved && GOOGLE_MANAGED_CONFIG_KEYS.some((k) => k in rawSaved)
+  );
   if (config.scheduleJitterMinutes === undefined) {
     // DEFAULT_CONFIG has no jitter; persist one now so the very first daily alarm is jittered.
     config = await saveConfig({ scheduleJitterMinutes: generateScheduleJitterMinutes() });
+  } else if (hasLegacyRawGoogleKeys) {
+    await enqueue('config', async () => {
+      const latest = await loadConfig();
+      await persistConfig(latest);
+    });
   }
   await ensureDailyAlarm(config);
   await restoreDownloadsUiIfIdle();
@@ -637,11 +732,17 @@ chrome.runtime.onStartup.addListener(async () => {
   await restoreDownloadsUiIfIdle();
 
   if (config.scheduleEnabled && config.catchUpOnWakeOrStartup) {
-    const progress = await loadProgress();
+    const [progress, lastAttemptedAt] = await Promise.all([
+      loadProgress(),
+      loadLastScheduledAttemptAt(),
+    ]);
+    // Track last scheduled attempt separately from `lastSuccessAt` so a single permanent item
+    // failure (`partial_error`) or expired session never triggers infinite catch-up loops on reboot.
+    const lastCheckAt = Math.max(progress.lastSuccessAt ?? 0, lastAttemptedAt ?? 0) || null;
     if (
       isMissedTodaysSchedule(
         config.dailyTime,
-        progress.lastSuccessAt,
+        lastCheckAt,
         new Date(),
         config.scheduleJitterMinutes ?? 0
       )
@@ -687,6 +788,9 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
       if (delayMin !== null) {
         await chrome.storage.session.set({ [STORAGE_KEYS.RETRY_ATTEMPT]: attempt + 1 });
         await chrome.alarms.create(ALARM_OFFLINE_RETRY, { delayInMinutes: delayMin });
+      } else {
+        // Bounded offline retries exhausted for today's slot: stop reboot catch-up loops.
+        await recordScheduledAttempt();
       }
       return;
     }
@@ -747,10 +851,20 @@ chrome.notifications.onClicked.addListener(async (notificationId) => {
     await chrome.tabs.create({
       url: chrome.runtime.getURL('options/index.html?action=regrant-fsaa'),
     });
+  } else if (notificationId === NOTIF_FOLDER_SELECT_ID) {
+    const config = await loadConfig();
+    if (config.destinationMode === 'local_fsaa') {
+      await chrome.tabs.create({
+        url: chrome.runtime.getURL('options/index.html?action=pick-fsaa'),
+      });
+    } else {
+      await chrome.runtime.openOptionsPage();
+    }
   } else if (
     notificationId === NOTIF_COMPLETE_ID ||
     notificationId === NOTIF_QUOTA_ID ||
-    notificationId === NOTIF_DRIVE_AUTH_ID
+    notificationId === NOTIF_DRIVE_AUTH_ID ||
+    notificationId === NOTIF_DISK_FULL_ID
   ) {
     await chrome.runtime.openOptionsPage();
   }
@@ -817,6 +931,9 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
       }
       case 'RPC_DISCOVERY_FINISHED': {
         await saveProgress(rawMsg.progress, true, rawMsg.runId);
+        if (rawMsg.progress.status === 'idle') {
+          await clearBlockingNotifEpisodes(['auth']);
+        }
         scheduleIdleOffscreenClose();
         return { ok: true };
       }
@@ -919,8 +1036,9 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
           scheduleIdleOffscreenClose();
           return { ok: true, ignored: true };
         }
+        await recordScheduledAttempt();
         const config = await loadConfig();
-        if (config.notificationsEnabled) {
+        if (config.notificationsEnabled && (await shouldNotifyBlockingEpisode('drive_quota'))) {
           await chrome.notifications.create(NOTIF_QUOTA_ID, {
             type: 'basic',
             iconUrl: chrome.runtime.getURL('icons/icon128.png'),
@@ -946,8 +1064,9 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
           scheduleIdleOffscreenClose();
           return { ok: true, ignored: true };
         }
+        await recordScheduledAttempt();
         const config = await loadConfig();
-        if (config.notificationsEnabled) {
+        if (config.notificationsEnabled && (await shouldNotifyBlockingEpisode('drive_auth'))) {
           await chrome.notifications.create(NOTIF_DRIVE_AUTH_ID, {
             type: 'basic',
             iconUrl: chrome.runtime.getURL('icons/icon128.png'),
@@ -973,8 +1092,9 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
           scheduleIdleOffscreenClose();
           return { ok: true, ignored: true };
         }
+        await recordScheduledAttempt();
         const config = await loadConfig();
-        if (config.notificationsEnabled && (await shouldShowThrottledAuthNotification())) {
+        if (config.notificationsEnabled && (await shouldNotifyBlockingEpisode('auth'))) {
           const text =
             rawMsg.reason === 'needs_verification'
               ? {
@@ -1015,13 +1135,74 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
           scheduleIdleOffscreenClose();
           return { ok: true, ignored: true };
         }
+        await recordScheduledAttempt();
         const config = await loadConfig();
-        if (config.notificationsEnabled) {
+        if (config.notificationsEnabled && (await shouldNotifyBlockingEpisode('fsaa_permission'))) {
           await chrome.notifications.create(NOTIF_FSAA_ID, {
             type: 'basic',
             iconUrl: chrome.runtime.getURL('icons/icon128.png'),
             title: 'Local folder access needed',
             message: 'Click to re-authorize your selected local folder and resume CourseSync.',
+            priority: 2,
+          });
+        }
+        scheduleIdleOffscreenClose();
+        return { ok: true };
+      }
+      case 'RPC_NOTIFY_FOLDER_SELECTION_REQUIRED': {
+        const detail =
+          rawMsg.detail || 'Your selected sync folder could not be found. Choose a folder in Settings.';
+        const { accepted } = await saveProgressGuarded(
+          {
+            status: 'needs_folder_selection',
+            errorMessage: detail,
+            finishedAt: Date.now(),
+          },
+          true,
+          rawMsg.runId
+        );
+        if (!accepted) {
+          scheduleIdleOffscreenClose();
+          return { ok: true, ignored: true };
+        }
+        await recordScheduledAttempt();
+        const config = await loadConfig();
+        if (config.notificationsEnabled && (await shouldNotifyBlockingEpisode('folder_selection'))) {
+          await chrome.notifications.create(NOTIF_FOLDER_SELECT_ID, {
+            type: 'basic',
+            iconUrl: chrome.runtime.getURL('icons/icon128.png'),
+            title: 'Destination folder unavailable',
+            message: detail,
+            priority: 2,
+          });
+        }
+        scheduleIdleOffscreenClose();
+        return { ok: true };
+      }
+      case 'RPC_NOTIFY_DISK_FULL': {
+        const detail =
+          rawMsg.detail || 'Local disk is full. Free up storage space and retry CourseSync.';
+        const { accepted } = await saveProgressGuarded(
+          {
+            status: 'error',
+            errorMessage: detail,
+            finishedAt: Date.now(),
+          },
+          true,
+          rawMsg.runId
+        );
+        if (!accepted) {
+          scheduleIdleOffscreenClose();
+          return { ok: true, ignored: true };
+        }
+        await recordScheduledAttempt();
+        const config = await loadConfig();
+        if (config.notificationsEnabled && (await shouldNotifyBlockingEpisode('disk_full'))) {
+          await chrome.notifications.create(NOTIF_DISK_FULL_ID, {
+            type: 'basic',
+            iconUrl: chrome.runtime.getURL('icons/icon128.png'),
+            title: 'Disk space is full',
+            message: 'CourseSync paused because your device ran out of storage space.',
             priority: 2,
           });
         }
@@ -1043,12 +1224,25 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
           if (delayMin !== null) {
             await chrome.storage.session.set({ [STORAGE_KEYS.RETRY_ATTEMPT]: attempt + 1 });
             await chrome.alarms.create(ALARM_OFFLINE_RETRY, { delayInMinutes: delayMin });
+          } else {
+            // Bounded retries exhausted for today's slot: record attempt so startup doesn't loop forever.
+            await recordScheduledAttempt();
           }
         } else {
           await chrome.storage.session.set({ [STORAGE_KEYS.RETRY_ATTEMPT]: 0 });
           await chrome.alarms.clear(ALARM_OFFLINE_RETRY);
+          if (rawMsg.result.mode === 'sync' && rawMsg.result.status !== 'idle') {
+            await recordScheduledAttempt();
+          }
           if (rawMsg.result.status === 'up_to_date') {
-            await clearAuthNotificationThrottle();
+            await clearBlockingNotifEpisodes();
+          } else if (rawMsg.result.status === 'partial_error') {
+            await clearBlockingNotifEpisodes([
+              'auth',
+              'fsaa_permission',
+              'folder_selection',
+              'drive_auth',
+            ]);
           }
           if (
             config.notificationsEnabled &&
@@ -1117,9 +1311,26 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
         const url =
           rawMsg.action === 'moodle-login'
             ? MOODLE_COURSES_URL
-            : chrome.runtime.getURL('options/index.html?action=regrant-fsaa');
+            : rawMsg.action === 'pick-fsaa'
+              ? chrome.runtime.getURL('options/index.html?action=pick-fsaa')
+              : chrome.runtime.getURL('options/index.html?action=regrant-fsaa');
         await chrome.tabs.create({ url });
         return { ok: true };
+      }
+      case 'UI_CLEAR_CACHE': {
+        const updated = await enqueue('config', async () => {
+          await assertNoActiveSync('Cannot clear sync cache while a sync is running. Cancel it first.');
+          const current = await loadConfig();
+          const next: SyncConfig = {
+            ...current,
+            coursePreferences: stripFolderPins(current.coursePreferences ?? {}),
+            schemaVersion: 2,
+          };
+          await persistConfig(next);
+          await clearSyncCachesOnly();
+          return next;
+        });
+        return { ok: true, config: updated };
       }
       case 'UI_ACK_BADGE': {
         const progress = await loadProgress();
@@ -1160,6 +1371,7 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
           googleConnectedEmail: user.emailAddress,
           googleConnectedName: user.displayName,
         });
+        await clearBlockingNotifEpisodes(['drive_auth']);
         return { ok: true, config: updated };
       }
       case 'UI_GOOGLE_DISCONNECT': {

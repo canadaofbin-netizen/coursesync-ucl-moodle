@@ -100,6 +100,18 @@ function buildSmartLayout(opts: {
 
   switch (bucket) {
     case '01 Lectures':
+      // Flat week-prefixed lectures (`W01 - Lecture 01.pdf`) avoid 1-file week subfolders;
+      // still report `sectionFolderName` so the engine pins the section week/label across renames.
+      if (sectionWeek !== null) {
+        flatWeekTag = sectionWeek;
+        if (sectionL4) sectionFolderName = sectionL4;
+        pushSubfolders();
+      } else {
+        pushSection();
+        pushFolderUnlessSame();
+        pushSubfolders();
+      }
+      break;
     case '03 Labs & Data':
       pushSection();
       pushFolderUnlessSame();
@@ -108,6 +120,7 @@ function buildSmartLayout(opts: {
     case '02 Readings':
       if (readingsLayout === 'flat_tagged') {
         flatWeekTag = sectionWeek;
+        if (sectionL4) sectionFolderName = sectionL4;
         break;
       }
       if (sectionL4) {
@@ -463,7 +476,10 @@ function organizeSmartItemPath(
     ? sanitizePathSegment(pinnedSectionFolderName.trim(), { maxLength: 55 })
     : null;
   const sectionL4 = pinned ?? buildSmartSectionFolderName(item.sectionNumber, item.sectionTitle);
-  const sectionWeek = extractSmartWeekNumber(pinned ?? '') ?? extractSmartWeekNumber(item.sectionTitle);
+  // When a section is already pinned, derive the week tag strictly from the pinned label so renaming
+  // an unnumbered section ("Introduction") to "Week 1: Introduction" never splits it into flat files.
+  const sectionWeek =
+    pinned !== null ? extractSmartWeekNumber(pinned) : extractSmartWeekNumber(item.sectionTitle);
   const isSupportCourse = (options.effectiveCategory ?? course.categoryType) === 'support';
   const bucket = classifySmartBucket(item, resolvedFilename, { isSupportCourse });
   const layout = buildSmartLayout({
@@ -487,7 +503,10 @@ function organizeSmartItemPath(
     : resolvedFilename;
   if (layout.flatWeekTag !== null && !mustKeepOriginalFilename(resolvedFilename, item.activityName)) {
     const tag = `W${String(layout.flatWeekTag).padStart(2, '0')}`;
-    const alreadyTagged = new RegExp(`^(?:${tag}|Week\\s*0*${layout.flatWeekTag})\\b`, 'i').test(name);
+    const alreadyTagged = new RegExp(
+      `^(?:W0*${layout.flatWeekTag}|Week\\s*0*${layout.flatWeekTag})(?:\\b|_)`,
+      'i'
+    ).test(name);
     if (!alreadyTagged) name = `${tag} - ${name}`;
   }
   const filename = sanitizePathSegment(name, { isFile: true, maxLength: maxSegmentLength });

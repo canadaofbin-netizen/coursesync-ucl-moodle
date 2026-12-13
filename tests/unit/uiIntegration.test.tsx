@@ -2,6 +2,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_CONFIG, INITIAL_PROGRESS } from '../../src/shared/constants';
+import { mergeCoursePreference } from '../../src/shared/configMigration';
 import { clearAllDbStores } from '../../src/shared/db';
 import { resolveAcademicYearFolder } from '../../src/core/smartHierarchy';
 import type { DiscoveredCourse, SyncConfig, UiToSwMessage } from '../../src/shared/types';
@@ -284,13 +285,12 @@ describe('OptionsApp Files & Courses tabs (smart hierarchy, file format, preview
           if (msg.type === 'UI_SET_COURSE_PREF') {
             const prev = mockConfig.coursePreferences[msg.courseId] ?? {
               courseId: msg.courseId,
-              enabled: true,
             };
             mockConfig = {
               ...mockConfig,
               coursePreferences: {
                 ...mockConfig.coursePreferences,
-                [msg.courseId]: { ...prev, ...msg.pref, courseId: msg.courseId },
+                [msg.courseId]: mergeCoursePreference({ ...prev, courseId: msg.courseId }, msg.pref),
               },
             };
           }

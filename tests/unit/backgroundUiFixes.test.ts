@@ -206,17 +206,19 @@ describe('Service Worker background fixes', () => {
       assignedFolderName: 'COMP0001 Intro',
     });
     expect(prefs[2]).toEqual({ courseId: 2, enabled: true });
-    // New pref defaults `enabled` from the discovered course's in-progress flag
-    expect(prefs[3]).toEqual({ courseId: 3, enabled: true, categoryOverride: 'support' });
+    // Non-toggle updates omit `enabled` so the course keeps following `course.isInProgress` across academic years
+    expect(prefs[3]).toEqual({ courseId: 3, categoryOverride: 'support' });
 
     const bulk = await h.send({
       type: 'UI_SET_COURSE_PREFS',
-      prefs: { 1: { enabled: false }, 2: { enabled: false } },
+      prefs: { 1: { enabled: false }, 2: { enabled: null } },
     });
     expect(bulk.ok).toBe(true);
     expect(bulk.config.coursePreferences[1].customFolderName).toBe('Keep Me');
-    expect(bulk.config.coursePreferences[2].enabled).toBe(false);
-    expect(bulk.config.coursePreferences[3].enabled).toBe(true);
+    expect(bulk.config.coursePreferences[1].enabled).toBe(false);
+    // `enabled: null` clears manual override back to Auto (omitted)
+    expect('enabled' in bulk.config.coursePreferences[2]).toBe(false);
+    expect('enabled' in bulk.config.coursePreferences[3]).toBe(false);
   });
 
   it('deep-merges sectionFolderNames and ignores explicit undefined keys', async () => {

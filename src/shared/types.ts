@@ -55,19 +55,33 @@ export type SyncStatusCode =
   | 'error'
   | 'up_to_date';
 
+export type GoogleManagedConfigKey =
+  | 'googleWebClientId'
+  | 'googlePickerBaseUrl'
+  | 'googleGcpProjectNumber'
+  | 'googlePickerApiKey';
+
 export interface CoursePreference {
   courseId: number;
-  enabled: boolean;
+  /** Omitted when the user never explicitly toggled this course (follows `course.isInProgress`). */
+  enabled?: boolean;
   categoryOverride?: CourseCategoryType;
   customFolderName?: string;
   assignedFolderName?: string;
+  /** smart_hierarchy: pinned L1/L2 course root so later title typos or catalog changes never split a folder. */
+  pinnedSmartRoot?: string;
   /** smart_hierarchy: manual term (null = auto-detect). */
   termOverride?: CourseTerm | null;
   /** smart_hierarchy: manual academic year in `YY/YY` form (null = auto-detect). */
   academicYearOverride?: string | null;
-  /** smart_hierarchy: section number -> pinned folder name, fixed on first use so later Moodle renames never split a week. */
-  sectionFolderNames?: Record<number, string>;
+  /** smart_hierarchy: section key (`id:<moodleSectionId>` or legacy section number) -> pinned folder name. */
+  sectionFolderNames?: Record<string, string>;
 }
+
+/** Patch payload for updating a course preference; `enabled: null` clears a manual override back to Auto. */
+export type CoursePreferencePatch = Omit<Partial<CoursePreference>, 'enabled'> & {
+  enabled?: boolean | null;
+};
 
 export interface DiscoveredCourse {
   id: number;
@@ -87,6 +101,8 @@ export interface DiscoveredCourse {
   /** Moodle course start/end (unix seconds), used to infer academic year & term. */
   startDate?: number | null;
   endDate?: number | null;
+  /** True when discovered via GET HTML fallback (lacks authoritative Moodle startDate/endDate). */
+  fromHtmlFallback?: boolean;
 }
 
 export interface SyncConfig {
@@ -94,6 +110,8 @@ export interface SyncConfig {
   destinationMode: DestinationMode;
   downloadsSubfolder: string;
   fsaaFolderName: string | null;
+  /** Unique token rotated whenever the user picks a different FSAA directory (even if it shares the same folder name). */
+  fsaaFolderToken?: string | null;
   googleDriveFolderId: string | null;
   googleDriveFolderName: string | null;
   googleDriveSharedDriveId: string | null;
@@ -104,6 +122,8 @@ export interface SyncConfig {
   googlePickerBaseUrl: string;
   googleGcpProjectNumber: string;
   googlePickerApiKey: string;
+  /** Explicit user overrides for build-managed Google/Picker fields; omitted keys always track the current build's defaults. */
+  googleConfigOverrides?: Partial<Record<GoogleManagedConfigKey, string>>;
 
   scheduleEnabled: boolean;
   dailyTime: string; // HH:MM (24-hour local time), default "08:00"
@@ -153,6 +173,8 @@ export interface DiscoveredItem {
   resourceKey: string; // Stable key: e.g. "rid:8850983" or "url:<normalized_pluginfile>"
   rid: string | null;
   courseId: number;
+  /** Authoritative Moodle section database ID when available from `core_courseformat_get_state`. */
+  sectionId?: number | null;
   sectionNumber: number;
   sectionTitle: string;
   kind: MoodleItemKind;
@@ -286,7 +308,7 @@ export type SwRpcRequest =
   | {
       type: 'RPC_SAVE_COURSE_PREFERENCES';
       /** Partial map allowed: only listed courses are updated; each entry is shallow-merged per courseId. */
-      coursePreferences: Record<number, Partial<CoursePreference>>;
+      coursePreferences: Record<number, CoursePreferencePatch>;
     }
   | { type: 'RPC_UPDATE_PROGRESS'; progress: Partial<SyncProgressState>; runId?: string }
   | { type: 'RPC_SET_DOWNLOADS_UI'; enabled: boolean }
@@ -310,8 +332,10 @@ export type SwRpcRequest =
   | { type: 'RPC_GOOGLE_INVALIDATE_TOKEN'; token: string }
   | { type: 'RPC_NOTIFY_AUTH_REQUIRED'; reason: AuthRequiredReason; url: string; runId?: string }
   | { type: 'RPC_NOTIFY_FSAA_PERMISSION_REQUIRED'; runId?: string }
+  | { type: 'RPC_NOTIFY_FOLDER_SELECTION_REQUIRED'; detail?: string; runId?: string }
   | { type: 'RPC_NOTIFY_DRIVE_QUOTA_FULL'; runId?: string }
   | { type: 'RPC_NOTIFY_DRIVE_AUTH_EXPIRED'; runId?: string }
+  | { type: 'RPC_NOTIFY_DISK_FULL'; detail?: string; runId?: string }
   | { type: 'RPC_DISCOVERY_FINISHED'; progress: Partial<SyncProgressState>; runId?: string }
   | { type: 'RPC_SYNC_FINISHED'; result: SyncProgressState; hadNetworkError: boolean; runId?: string };
 
@@ -356,10 +380,11 @@ export type UiToSwMessage =
   | { type: 'UI_CANCEL_SYNC' }
   | { type: 'UI_SAVE_CONFIG'; patch: Partial<SyncConfig> }
   /** Shallow-merges `pref` into the stored preference of one course (serialized in the SW config queue). */
-  | { type: 'UI_SET_COURSE_PREF'; courseId: number; pref: Partial<CoursePreference> }
+  | { type: 'UI_SET_COURSE_PREF'; courseId: number; pref: CoursePreferencePatch }
   /** Bulk variant: shallow-merges each entry per courseId; courses not listed are untouched. */
-  | { type: 'UI_SET_COURSE_PREFS'; prefs: Record<number, Partial<CoursePreference>> }
-  | { type: 'UI_OPEN_RECOVERY_TAB'; action: 'regrant-fsaa' | 'moodle-login' }
+  | { type: 'UI_SET_COURSE_PREFS'; prefs: Record<number, CoursePreferencePatch> }
+  | { type: 'UI_OPEN_RECOVERY_TAB'; action: 'regrant-fsaa' | 'pick-fsaa' | 'moodle-login' }
+  | { type: 'UI_CLEAR_CACHE' }
   | { type: 'UI_GOOGLE_CONNECT' }
   | { type: 'UI_GOOGLE_DISCONNECT' }
   | { type: 'UI_GOOGLE_CREATE_DEFAULT_FOLDER' }

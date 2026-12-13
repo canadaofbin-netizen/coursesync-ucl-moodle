@@ -11,7 +11,7 @@ import type {
 } from '../shared/types';
 import { SyncAuthError, SyncNetworkError } from '../core/sessionDetector';
 import { SyncEngine } from '../core/syncEngine';
-import type { StorageAdapter } from '../storage/adapter';
+import { type StorageAdapter, isLocalDiskFullError } from '../storage/adapter';
 import {
   DownloadsAdapter,
   createOffscreenDownloadsTransport,
@@ -232,6 +232,15 @@ async function handleStartSync(
         return;
       }
 
+      if (result.status === 'needs_folder_selection') {
+        await sendTerminal({
+          type: 'RPC_NOTIFY_FOLDER_SELECTION_REQUIRED',
+          detail: result.errorMessage,
+          runId,
+        });
+        return;
+      }
+
       if (result.status === 'needs_google_auth') {
         await sendTerminal({ type: 'RPC_NOTIFY_DRIVE_AUTH_EXPIRED', runId });
         return;
@@ -253,6 +262,13 @@ async function handleStartSync(
       if (err instanceof DriveAuthExpiredError) {
         await safeAppendSyncLog({ timestamp: Date.now(), level: 'warn', message: err.message });
         await sendTerminal({ type: 'RPC_NOTIFY_DRIVE_AUTH_EXPIRED', runId });
+        return;
+      }
+
+      if (isLocalDiskFullError(err)) {
+        const msg = err instanceof Error ? err.message : 'Disk full — free up storage space and retry.';
+        await safeAppendSyncLog({ timestamp: Date.now(), level: 'error', message: msg });
+        await sendTerminal({ type: 'RPC_NOTIFY_DISK_FULL', detail: msg, runId });
         return;
       }
 

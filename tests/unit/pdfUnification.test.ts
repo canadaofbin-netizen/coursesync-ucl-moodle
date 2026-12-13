@@ -473,11 +473,14 @@ describe('other file format modes keep today\'s behaviour', () => {
 });
 
 describe('smart_hierarchy wiring', () => {
-  it('uses the academic-year root and pins week folders across a later section rename', async () => {
+  it('uses the academic-year root and pins week/section labels (by sectionId) across a later section rename', async () => {
     const adapter = new MemoryAdapter();
     const state: MoodleState = {
       sections: [{ number: 1, title: 'Week 1: Intro' }],
-      cms: [pdf(102, 'Lecture 1', 'Lecture1.pdf')],
+      cms: [
+        pdf(102, 'Lecture 1', 'Lecture1.pdf'),
+        pdf(104, 'Lab 1 Guide', 'Lab1_Guide.pdf'),
+      ],
       ally: {},
     };
     const moodle = makeMoodle(state);
@@ -493,23 +496,29 @@ describe('smart_hierarchy wiring', () => {
     const cfg = () => config({ namingPreset: 'smart_hierarchy', normalizeFilenames: false, coursePreferences: prefs });
 
     await engine(cfg(), adapter, moodle, onPrefs).run({ mode: 'sync' });
-    const first = (await getJournalEntry('rid:102'))!.relativePath;
-    expect(first.startsWith('2026-27/')).toBe(true);
+    const firstLec = (await getJournalEntry('rid:102'))!.relativePath;
+    const firstLab = (await getJournalEntry('rid:104'))!.relativePath;
+    expect(firstLec.startsWith('2026-27/')).toBe(true);
+    expect(firstLec).toContain('/01 Lectures/W01 - Lecture1.pdf');
     expect(patches).toHaveLength(1);
-    const pinned = patches[0][COURSE.id]?.sectionFolderNames?.[1];
-    expect(pinned).toBeTruthy();
-    expect(first).toContain(`/${pinned}/`);
+    const pinned = patches[0][COURSE.id]?.sectionFolderNames?.['id:1001'];
+    expect(pinned).toBe('Week 01 - Intro');
+    expect(firstLab).toContain(`/03 Labs & Data/${pinned}/`);
+    expect(patches[0][COURSE.id]?.pinnedSmartRoot).toBe('2026-27/PALS0045 - Intermediate Statistical Methods');
     expect(prefs[COURSE.id]).toMatchObject({ courseId: COURSE.id });
     expect(patches[0][COURSE.id]).not.toHaveProperty('enabled');
 
-    // Lecturer renames the section; a newly added file must land in the same pinned folder
-    state.sections = [{ number: 1, title: 'Week 1: Introduction to Statistics (UPDATED)' }];
+    // Lecturer renames the section (even dropping "Week 1"); newly added lecture & lab stay pinned!
+    state.sections = [{ number: 1, title: 'Introduction to Statistics (UPDATED)' }];
     state.cms.push(pdf(103, 'Lecture 1b', 'Lecture1b.pdf'));
+    state.cms.push(pdf(105, 'Lab 1 Extra', 'Lab1_Extra.pdf'));
     await engine(cfg(), adapter, moodle, onPrefs).run({ mode: 'sync' });
-    const second = (await getJournalEntry('rid:103'))!.relativePath;
-    expect(second).toContain(`/${pinned}/`);
+    const secondLec = (await getJournalEntry('rid:103'))!.relativePath;
+    const secondLab = (await getJournalEntry('rid:105'))!.relativePath;
+    expect(secondLec).toContain('/01 Lectures/W01 - Lecture1b.pdf');
+    expect(secondLab).toContain(`/03 Labs & Data/${pinned}/`);
     expect(patches).toHaveLength(1); // nothing new to pin
     const entries = await getJournalByCourse(COURSE.id);
-    expect(entries).toHaveLength(2);
+    expect(entries).toHaveLength(4);
   });
 });

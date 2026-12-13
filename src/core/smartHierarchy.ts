@@ -24,11 +24,32 @@ export type SmartBucket =
 export const SUPPORT_HUB_FOLDER = '99 Department & Hubs';
 
 // ---------------------------------------------------------------------------
-// L1: academic year
+// L1: academic year (Europe/London calendar — matches UCL Moodle server TZ)
 // ---------------------------------------------------------------------------
 
+const LONDON_DATE_FORMATTER = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Europe/London',
+  year: 'numeric',
+  month: 'numeric',
+  day: 'numeric',
+});
+
+/** Calendar year, month (1–12), and day (1–31) in `Europe/London` (BST/GMT aware). */
+export function getLondonDateParts(ms: number): { year: number; month: number; day: number } {
+  const parts = LONDON_DATE_FORMATTER.formatToParts(new Date(ms));
+  let year = 0;
+  let month = 0;
+  let day = 0;
+  for (const p of parts) {
+    if (p.type === 'year') year = Number(p.value);
+    else if (p.type === 'month') month = Number(p.value);
+    else if (p.type === 'day') day = Number(p.value);
+  }
+  return { year, month, day };
+}
+
 /** Start calendar year of a `YY/YY` (or `YYYY/YY`, `YY-YY`) academic year label, or null. */
-function parseAcademicYearStart(label: string | null | undefined): number | null {
+export function parseAcademicYearStart(label: string | null | undefined): number | null {
   if (!label) return null;
   const m = label.trim().match(/^(?:20)?(\d{2})\s*[/-]\s*(?:20)?(\d{2})$/);
   if (!m) return null;
@@ -38,21 +59,24 @@ function parseAcademicYearStart(label: string | null | undefined): number | null
   return 2000 + y1;
 }
 
-/** Academic year (Sep–Aug) start year containing the given instant (UTC). */
-function academicStartYearOf(ms: number): number {
-  const d = new Date(ms);
-  const y = d.getUTCFullYear();
-  return d.getUTCMonth() >= 8 ? y : y - 1;
+/**
+ * Academic year start containing `ms` under UCL's 1 August rollover in `Europe/London`.
+ * Both `nowMs` and Moodle `startDate` use the same August 1 UK boundary so BST midnight
+ * (`2026-07-31T23:00Z` = `2026-08-01 00:00 BST`) classifies consistently as `2026-27`.
+ */
+export function academicStartYearOfCourseStart(ms: number): number {
+  const { year, month } = getLondonDateParts(ms);
+  return month >= 8 ? year : year - 1;
 }
 
 /**
- * Academic year a Moodle course START date belongs to. Courses opening from 1 August (pre-sessional,
- * induction, early-release modules) already belong to the coming academic year.
+ * Active academic year start with an October 1 (`Europe/London`) grace cutoff.
+ * Courses with unset Moodle `enddate = 0` from the prior year stay active through August and
+ * September so MSc dissertations and Late Summer Assessments (LSA) keep syncing until 1 Oct.
  */
-function academicStartYearOfCourseStart(ms: number): number {
-  const d = new Date(ms);
-  const y = d.getUTCFullYear();
-  return d.getUTCMonth() >= 7 ? y : y - 1;
+export function activeAcademicStartYearWithGrace(nowMs: number = Date.now()): number {
+  const { year, month } = getLondonDateParts(nowMs);
+  return month >= 10 ? year : year - 1;
 }
 
 function formatAcademicYear(startYear: number): string {
@@ -80,7 +104,7 @@ export function resolveAcademicYearFolder(
   pref: CoursePreference | undefined,
   nowMs: number
 ): string {
-  return resolveKnownAcademicYear(course, pref) ?? formatAcademicYear(academicStartYearOf(nowMs));
+  return resolveKnownAcademicYear(course, pref) ?? formatAcademicYear(academicStartYearOfCourseStart(nowMs));
 }
 
 // ---------------------------------------------------------------------------
@@ -89,10 +113,10 @@ export function resolveAcademicYearFolder(
 
 const SIX_MONTHS_SECONDS = 183 * 24 * 3600;
 
-/** Months since September of the academic year that `startSec` belongs to (Sep = 0, Jan = 4, Jun = 9). */
+/** Months since September of the academic year that `startSec` belongs to (Aug = -1, Sep = 0, Jan = 4, Jun = 9). */
 function academicMonthIndex(sec: number, academicStartYear: number): number {
-  const d = new Date(sec * 1000);
-  return (d.getUTCFullYear() - academicStartYear) * 12 + d.getUTCMonth() - 8;
+  const { year, month } = getLondonDateParts(sec * 1000);
+  return (year - academicStartYear) * 12 + (month - 1) - 8;
 }
 
 /** Term: override > title marker (`course.term`) > inferred from startDate/endDate > null. */

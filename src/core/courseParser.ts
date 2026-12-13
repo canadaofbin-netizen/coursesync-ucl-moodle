@@ -135,14 +135,22 @@ function visibleText(el: Element | null): string | null {
   return text || null;
 }
 
+/**
+ * Strips Moodle's cache-busting `$revision` integer from `/mod_folder|mod_page|mod_resource/content/<rev>/`
+ * pluginfile paths so adding a new file to an existing Moodle Folder never mints new resourceKeys for old files.
+ */
+export function normalizePluginfileRevision(pathname: string): string {
+  return pathname.replace(/\/(mod_folder|mod_page|mod_resource)\/content\/\d+\//i, '/$1/content/0/');
+}
+
 function stablePluginfileKey(url: string): string {
   try {
     const u = new URL(url, MOODLE_ORIGIN);
     u.search = '';
     u.hash = '';
-    return `url:${u.pathname}`;
+    return `url:${normalizePluginfileRevision(u.pathname)}`;
   } catch {
-    return `url:${url.split('?')[0]}`;
+    return `url:${normalizePluginfileRevision(url.split('?')[0])}`;
   }
 }
 
@@ -656,12 +664,19 @@ export async function parseCourse(options: ParseCourseOptions): Promise<ParsedCo
 
   const registerItems = (list: DiscoveredItem[]) => {
     for (const it of list) {
-      const existing = itemsMap.get(it.resourceKey);
+      const secId = it.sectionId ?? sectionsMap.get(it.sectionNumber)?.id ?? null;
+      const enriched = secId !== null && it.sectionId == null ? { ...it, sectionId: secId } : it;
+      const existing = itemsMap.get(enriched.resourceKey);
       if (!existing) {
-        itemsMap.set(it.resourceKey, it);
-      } else if (!existing.allyContentHash && it.allyContentHash) {
-        // Enrich AJAX-discovered items with DOM `data-ally-content-id` attributes
-        existing.allyContentHash = it.allyContentHash;
+        itemsMap.set(enriched.resourceKey, enriched);
+      } else {
+        if (!existing.allyContentHash && enriched.allyContentHash) {
+          // Enrich AJAX-discovered items with DOM `data-ally-content-id` attributes
+          existing.allyContentHash = enriched.allyContentHash;
+        }
+        if (existing.sectionId == null && secId !== null) {
+          existing.sectionId = secId;
+        }
       }
     }
   };

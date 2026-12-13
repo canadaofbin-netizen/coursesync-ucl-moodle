@@ -9,7 +9,7 @@ import {
 import { isValidDailyTime } from '../../background/scheduler';
 import {
   clearFsaaRootHandle,
-  clearSyncCachesOnly,
+  countJournalEntries,
   getFsaaRootHandle,
   getSyncLogs,
   importLegacyRidCache,
@@ -21,6 +21,8 @@ import { resolveAcademicYearFolder } from '../../core/smartHierarchy';
 import { FolderTreePreview } from './FolderTreePreview';
 import type {
   CoursePreference,
+  CoursePreferencePatch,
+  DestinationMode,
   DiscoveredCourse,
   SyncConfig,
   SyncLogEntry,
@@ -133,7 +135,11 @@ export const OptionsApp: React.FC = () => {
     logs: null,
   });
 
-  const isRegrantMode = new URLSearchParams(window.location.search).get('action') === 'regrant-fsaa';
+  const [pickFsaaResolved, setPickFsaaResolved] = useState(false);
+
+  const actionParam = new URLSearchParams(window.location.search).get('action');
+  const isRegrantMode = actionParam === 'regrant-fsaa';
+  const isPickFsaaMode = actionParam === 'pick-fsaa' && !pickFsaaResolved;
   const isGDriveEnabled = typeof __ENABLE_GDRIVE__ === 'undefined' ? true : __ENABLE_GDRIVE__;
   const isRunning = progress?.status === 'running' || progress?.status === 'scanning';
   const brandIconUrl = getBrandIconUrl();
@@ -285,6 +291,27 @@ export const OptionsApp: React.FC = () => {
     if (ok) clearDraft(field, raw);
   };
 
+  const commitDownloadsSubfolder = async () => {
+    const raw = drafts.downloadsSubfolder;
+    if (raw === undefined) return;
+    const value = raw.trim().replace(/[\\/]+/g, '_').replace(/^\.+/, '') || 'UCL_Moodle_Sync';
+    if (value === config.downloadsSubfolder) {
+      clearDraft('downloadsSubfolder', raw);
+      return;
+    }
+    if (isRunning) {
+      showToast('warn', 'Cannot change the destination while a sync is running. Cancel it first.');
+      clearDraft('downloadsSubfolder', raw);
+      return;
+    }
+    if (config.destinationMode === 'downloads' && !(await confirmDestinationReset())) {
+      clearDraft('downloadsSubfolder', raw);
+      return;
+    }
+    const ok = await updateConfig({ downloadsSubfolder: value });
+    if (ok) clearDraft('downloadsSubfolder', raw);
+  };
+
   const commitDailyTime = async (value: string) => {
     if (!isValidDailyTime(value)) return;
     setDraft('dailyTime', value);
@@ -332,6 +359,29 @@ export const OptionsApp: React.FC = () => {
     }
   };
 
+  const confirmDestinationReset = async (): Promise<boolean> => {
+    let count = 0;
+    try {
+      count = await countJournalEntries();
+    } catch {
+      count = 0;
+    }
+    if (count <= 0) return true;
+    return window.confirm(
+      'Switch storage destination? Sync history will reset for the new destination so files can be saved there. Existing files in your previous folder will stay untouched.'
+    );
+  };
+
+  const selectDestinationMode = async (nextMode: DestinationMode) => {
+    if (nextMode === config.destinationMode) return;
+    if (isRunning) {
+      showToast('warn', 'Cannot change the destination while a sync is running. Cancel it first.');
+      return;
+    }
+    if (!(await confirmDestinationReset())) return;
+    await updateConfig({ destinationMode: nextMode });
+  };
+
   const handlePickLocalFolder = async () => {
     if (isRunning) {
       showToast('warn', 'Cannot change the destination while a sync is running. Cancel it first.');
@@ -341,17 +391,48 @@ export const OptionsApp: React.FC = () => {
       showToast('danger', 'File System Access API is not supported in this browser.');
       return;
     }
+    let prevHandle: PermissionHandle | null = null;
+    try {
+      prevHandle = (await getFsaaRootHandle()) as PermissionHandle | null;
+    } catch {
+      prevHandle = null;
+    }
     try {
       const handle = await window.showDirectoryPicker({
         id: 'coursesync-ucl-moodle',
         mode: 'readwrite',
       });
+      let sameEntry = false;
+      try {
+        if (prevHandle && typeof prevHandle.isSameEntry === 'function') {
+          sameEntry = await prevHandle.isSameEntry(handle);
+        }
+      } catch {
+        sameEntry = false;
+      }
+      const switchingDestination = config.destinationMode !== 'local_fsaa' || !sameEntry;
+      if (switchingDestination && !(await confirmDestinationReset())) {
+        return;
+      }
+      const nextToken = sameEntry
+        ? (config.fsaaFolderToken ?? null)
+        : (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : `fsaa-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
       await saveFsaaRootHandle(handle);
-      setFsaaPerm('granted');
-      await updateConfig({
+      const ok = await updateConfig({
         destinationMode: 'local_fsaa',
         fsaaFolderName: handle.name,
+        fsaaFolderToken: nextToken,
       });
+      if (ok) {
+        setFsaaPerm('granted');
+        setPickFsaaResolved(true);
+      } else {
+        // Restore previous handle if SW rejected (e.g. scheduled sync started while picker was open)
+        if (prevHandle) await saveFsaaRootHandle(prevHandle).catch(() => {});
+        else await clearFsaaRootHandle().catch(() => {});
+      }
     } catch (err) {
       if ((err as DOMException)?.name !== 'AbortError') {
         showToast('danger', `Folder picker failed: ${String(err)}`);
@@ -404,18 +485,15 @@ export const OptionsApp: React.FC = () => {
    * its config write queue, so rapid clicks (or a concurrent engine write) can't drop each other.
    */
   const saveCoursePrefs = async (
-    prefs: Record<number, Partial<CoursePreference>>,
+    prefs: Record<number, CoursePreferencePatch>,
     toastMsg = 'Settings saved.'
   ) => {
-    // Optimistic local merge so fast consecutive clicks render immediately
+    // Optimistic local merge so fast consecutive clicks render immediately without injecting `enabled`.
     setConfig((c) => {
       const merged = { ...c.coursePreferences };
       for (const [id, pref] of Object.entries(prefs)) {
         const courseId = Number(id);
-        const base = merged[courseId] ?? {
-          courseId,
-          enabled: c.discoveredCourses.find((d) => d.id === courseId)?.isInProgress ?? false,
-        };
+        const base: CoursePreference = merged[courseId] ?? { courseId };
         merged[courseId] = mergeCoursePreference({ ...base, courseId }, pref);
       }
       return { ...c, coursePreferences: merged };
@@ -443,14 +521,24 @@ export const OptionsApp: React.FC = () => {
   };
 
   const bulkSetCourses = async (mode: 'active_only' | 'none') => {
-    const updates: Record<number, Partial<CoursePreference>> = {};
+    const updates: Record<number, CoursePreferencePatch> = {};
     for (const c of config.discoveredCourses) {
-      updates[c.id] = { enabled: mode === 'active_only' ? c.isInProgress : false };
+      // `active_only` ("Select current") resets manual `enabled` overrides back to Auto (`null`)
+      // so courses keep following Moodle's current-year active status across future academic years.
+      updates[c.id] = { enabled: mode === 'active_only' ? null : false };
+    }
+    if (mode === 'active_only') {
+      for (const rawId of Object.keys(config.coursePreferences)) {
+        const cid = Number(rawId);
+        if (Number.isFinite(cid) && !(cid in updates)) {
+          updates[cid] = { enabled: null };
+        }
+      }
     }
     await saveCoursePrefs(
       updates,
       mode === 'active_only'
-        ? 'Enabled active in-progress courses only.'
+        ? 'Reset to current active courses (auto).'
         : 'Unchecked all courses.'
     );
   };
@@ -480,6 +568,19 @@ export const OptionsApp: React.FC = () => {
       | 'UI_GOOGLE_OPEN_PICKER',
     successText: string
   ) => {
+    const mayChangeActiveDestination =
+      type === 'UI_GOOGLE_CREATE_DEFAULT_FOLDER' ||
+      type === 'UI_GOOGLE_OPEN_PICKER' ||
+      (type === 'UI_GOOGLE_DISCONNECT' && config.destinationMode === 'google_drive');
+    if (mayChangeActiveDestination) {
+      if (isRunning) {
+        showToast('warn', 'Cannot change the destination while a sync is running. Cancel it first.');
+        return;
+      }
+      if (!(await confirmDestinationReset())) {
+        return;
+      }
+    }
     const res = await sendUiMessage<ConfigResponse>(
       { type },
       type === 'UI_GOOGLE_CONNECT'
@@ -502,8 +603,24 @@ export const OptionsApp: React.FC = () => {
   };
 
   const handleClearCache = async () => {
-    await clearSyncCachesOnly();
-    showToast('success', 'Cleared sync journal & index cache (Candidate Number locks preserved).');
+    if (isRunning) {
+      showToast('warn', 'Cannot clear sync cache while a sync is running. Cancel it first.');
+      return;
+    }
+    if (
+      !window.confirm(
+        'Clear sync cache? Your next sync will re-check course materials and may re-download previously synced files.'
+      )
+    ) {
+      return;
+    }
+    const res = await sendUiMessage<ConfigResponse>({ type: 'UI_CLEAR_CACHE' });
+    if (res?.ok) {
+      if (res.config) applyConfig(res.config);
+      showToast('success', 'Cleared sync journal & folder cache (Candidate Number locks preserved).');
+    } else {
+      showToast('danger', res?.error ?? 'Failed to clear sync cache.');
+    }
   };
 
   const handleCopyLogs = async () => {
@@ -663,7 +780,29 @@ export const OptionsApp: React.FC = () => {
         </div>
       )}
 
-      {(isRegrantMode || (config.destinationMode === 'local_fsaa' && fsaaPerm === 'prompt')) && (
+      {isPickFsaaMode && (
+        <div className="alert alert-warn" role="alert" style={{ marginBottom: 16 }}>
+          <div className="row-between" style={{ flexWrap: 'wrap' }}>
+            <div>
+              <strong>Local folder unavailable</strong>
+              <div>
+                Your previously selected folder could not be found. Choose a local folder to resume
+                syncing.
+              </div>
+            </div>
+            <button
+              type="button"
+              className="btn btn-warn btn-sm"
+              onClick={() => void handlePickLocalFolder()}
+            >
+              Choose folder...
+            </button>
+          </div>
+        </div>
+      )}
+
+      {!isPickFsaaMode &&
+        (isRegrantMode || (config.destinationMode === 'local_fsaa' && fsaaPerm === 'prompt')) && (
         <div className="alert alert-warn" role="alert" style={{ marginBottom: 16 }}>
           <div className="row-between" style={{ flexWrap: 'wrap' }}>
             <div>
@@ -785,8 +924,8 @@ export const OptionsApp: React.FC = () => {
               aria-checked={config.destinationMode === 'downloads'}
               tabIndex={0}
               className={`radio-card ${config.destinationMode === 'downloads' ? 'selected' : ''}`}
-              onClick={() => void updateConfig({ destinationMode: 'downloads' })}
-              onKeyDown={radioKeyHandler(() => void updateConfig({ destinationMode: 'downloads' }))}
+              onClick={() => void selectDestinationMode('downloads')}
+              onKeyDown={radioKeyHandler(() => void selectDestinationMode('downloads'))}
             >
               <div className="row-between">
                 <div className="row">
@@ -812,9 +951,7 @@ export const OptionsApp: React.FC = () => {
                     aria-label="Downloads subfolder name"
                     value={draftValue('downloadsSubfolder')}
                     onChange={(e) => setDraft('downloadsSubfolder', e.target.value)}
-                    onBlur={() =>
-                      void commitDraft('downloadsSubfolder', (v) => v.trim() || 'UCL_Moodle_Sync')
-                    }
+                    onBlur={() => void commitDownloadsSubfolder()}
                   />
                 </div>
               )}
@@ -825,8 +962,8 @@ export const OptionsApp: React.FC = () => {
               aria-checked={config.destinationMode === 'local_fsaa'}
               tabIndex={0}
               className={`radio-card ${config.destinationMode === 'local_fsaa' ? 'selected' : ''}`}
-              onClick={() => void updateConfig({ destinationMode: 'local_fsaa' })}
-              onKeyDown={radioKeyHandler(() => void updateConfig({ destinationMode: 'local_fsaa' }))}
+              onClick={() => void selectDestinationMode('local_fsaa')}
+              onKeyDown={radioKeyHandler(() => void selectDestinationMode('local_fsaa'))}
             >
               <div className="row-between">
                 <div className="row">
@@ -878,10 +1015,8 @@ export const OptionsApp: React.FC = () => {
                 aria-checked={config.destinationMode === 'google_drive'}
                 tabIndex={0}
                 className={`radio-card ${config.destinationMode === 'google_drive' ? 'selected' : ''}`}
-                onClick={() => void updateConfig({ destinationMode: 'google_drive' })}
-                onKeyDown={radioKeyHandler(() =>
-                  void updateConfig({ destinationMode: 'google_drive' })
-                )}
+                onClick={() => void selectDestinationMode('google_drive')}
+                onKeyDown={radioKeyHandler(() => void selectDestinationMode('google_drive'))}
               >
                 <div className="row-between" style={{ flexWrap: 'wrap' }}>
                   <div className="row">
@@ -1194,7 +1329,7 @@ export const OptionsApp: React.FC = () => {
                 {
                   config.discoveredCourses.filter((c) => {
                     const p = config.coursePreferences[c.id];
-                    return p ? p.enabled : c.isInProgress;
+                    return typeof p?.enabled === 'boolean' ? p.enabled : c.isInProgress;
                   }).length
                 }{' '}
                 of {config.discoveredCourses.length} selected
@@ -1225,7 +1360,8 @@ export const OptionsApp: React.FC = () => {
                     <tbody>
                       {list.map((c) => {
                         const pref = config.coursePreferences[c.id];
-                        const enabled = pref ? pref.enabled : c.isInProgress;
+                        const enabled =
+                          typeof pref?.enabled === 'boolean' ? pref.enabled : c.isInProgress;
                         return (
                           <tr key={c.id}>
                             <td>

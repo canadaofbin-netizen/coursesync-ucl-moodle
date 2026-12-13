@@ -28,7 +28,7 @@ describe('demo mock chrome mirrors the service worker', () => {
     expect(res.config).toMatchObject({ fileFormatMode: 'pdf_unified', allyEnabled: true, allyAlwaysKeepCopy: false });
   });
 
-  it('course prefs: deep-merge sectionFolderNames, ignore undefined, unknown course defaults to isInProgress', async () => {
+  it('course prefs: deep-merge sectionFolderNames, ignore undefined, omit enabled on non-toggle updates & reset via null', async () => {
     const past = DEMO_COURSES.find((c) => !c.isInProgress)!;
     // Drop the stored pref so the course is "unknown"
     const cfg = demo.getConfig();
@@ -36,13 +36,18 @@ describe('demo mock chrome mirrors the service worker', () => {
     await send({ type: 'UI_SAVE_CONFIG', patch: { coursePreferences: rest } as Partial<SyncConfig> });
 
     let res = await send({ type: 'UI_SET_COURSE_PREF', courseId: past.id, pref: { sectionFolderNames: { 1: 'Week 01' } } });
-    expect(res.config.coursePreferences[past.id].enabled).toBe(false);
+    // Non-toggle updates keep `enabled` omitted (Auto -> follows course.isInProgress)
+    expect('enabled' in res.config.coursePreferences[past.id]).toBe(false);
     res = await send({
       type: 'UI_SET_COURSE_PREFS',
-      prefs: { [past.id]: { sectionFolderNames: { 2: 'Week 02' }, customFolderName: undefined } },
+      prefs: { [past.id]: { sectionFolderNames: { 2: 'Week 02' }, customFolderName: undefined, enabled: true } },
     });
     expect(res.config.coursePreferences[past.id].sectionFolderNames).toEqual({ 1: 'Week 01', 2: 'Week 02' });
     expect('customFolderName' in res.config.coursePreferences[past.id]).toBe(false);
+    expect(res.config.coursePreferences[past.id].enabled).toBe(true);
+    // Resetting via `enabled: null` clears manual override back to Auto
+    res = await send({ type: 'UI_SET_COURSE_PREF', courseId: past.id, pref: { enabled: null } });
+    expect('enabled' in res.config.coursePreferences[past.id]).toBe(false);
   });
 
   it('UI_RESET_ALL_DATA returns the reset config', async () => {

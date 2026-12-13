@@ -8,11 +8,13 @@ import {
 } from '../shared/constants';
 import {
   appendSyncLog,
+  deleteJournalEntry,
   getAllJournalEntries,
   getIndexHash,
   getJournalByCourse,
   getJournalEntry,
   hasCandidateCopy,
+  migrateJournalKey,
   putIndexHash,
   putJournalEntry,
   recordCandidateCopy,
@@ -28,7 +30,7 @@ import type {
   SyncJournalEntry,
   SyncProgressState,
 } from '../shared/types';
-import type { StorageAdapter, StreamSource } from '../storage/adapter';
+import { type StorageAdapter, type StreamSource, isLocalDiskFullError } from '../storage/adapter';
 import {
   DriveAuthExpiredError,
   DriveQuotaExceededError,
@@ -44,8 +46,8 @@ import {
   resolveAllyContentHash,
 } from './allyClient';
 import { discoverEnrolledCourses } from './courseDiscovery';
-import { parseCourse } from './courseParser';
-import { clampCourseRootFolder, clampRelativePath, splitFilenameExt } from './filenameResolver';
+import { normalizePluginfileRevision, parseCourse } from './courseParser';
+import { appendCourseRootSuffix, clampCourseRootFolder, clampRelativePath, splitFilenameExt } from './filenameResolver';
 import {
   type OrganizedFilePlan,
   buildCourseRootFolder,
@@ -54,7 +56,16 @@ import {
   organizeItemPath,
 } from './fileOrganizer';
 import { mustKeepOriginalFilename } from './filenameNormalizer';
-import { buildSmartCourseRoot, resolveKnownAcademicYear, smartCourseSegmentMaxFor } from './smartHierarchy';
+import {
+  buildSmartCourseRoot,
+  buildSmartSectionFolderName,
+  extractSmartWeekNumber,
+  resolveAcademicYearFolder,
+  resolveCourseTerm,
+  resolveKnownAcademicYear,
+  smartCourseSegmentMaxFor,
+  termFolderName,
+} from './smartHierarchy';
 import {
   buildCourseIndexMarkdown,
   buildMasterIndexAndManifest,
@@ -115,6 +126,7 @@ function isFatalBatchError(err: unknown, signal?: AbortSignal): boolean {
     err instanceof SyncAuthError ||
     err instanceof DriveQuotaExceededError ||
     err instanceof DriveAuthExpiredError ||
+    isLocalDiskFullError(err) ||
     Boolean(signal?.aborted) ||
     (err instanceof DOMException && err.name === 'AbortError')
   );
@@ -415,7 +427,9 @@ export class SyncEngine {
       fetchImpl: this.fetchImpl,
       initialSesskey: extractSesskey(preflight.html),
     });
-    const courses = await discoverEnrolledCourses(ajax, preflight.html, signal);
+    const courses = await discoverEnrolledCourses(ajax, preflight.html, signal, {
+      previousCatalog: this.deps.config.discoveredCourses,
+    });
     await this.deps.onCoursesDiscovered?.(courses);
     return courses;
   }
@@ -505,7 +519,9 @@ export class SyncEngine {
       Date.now() - config.lastCourseDiscoveryAt > COURSE_CATALOG_TTL_MS;
     if (catalog.length === 0 || forceVerify || isCatalogStale) {
       try {
-        catalog = await discoverEnrolledCourses(ajax, preflight.html, signal);
+        catalog = await discoverEnrolledCourses(ajax, preflight.html, signal, {
+          previousCatalog: catalog,
+        });
         await this.deps.onCoursesDiscovered?.(catalog);
       } catch (err) {
         if (isFatalBatchError(err, signal) || catalog.length === 0) throw err;
@@ -529,82 +545,278 @@ export class SyncEngine {
     const changedPrefs: Record<number, Partial<CoursePreference>> = {};
     let creditIdx = 0;
     let supportIdx = 0;
+    const planNowMs = Date.now();
 
     type CoursePlan = {
       course: DiscoveredCourse;
       rootFolder: string;
+      /** Unpinned natural root folder (used to detect symmetric collisions across the full catalog). */
+      naturalRootFolder: string;
       effectiveCategory: CourseCategoryType;
+      isRootPinned: boolean;
+      /** Priority on actual-root collisions: 2 = already-synced pinned/assigned root, 1 = customFolderName, 0 = unpinned. */
+      pinPriority: 0 | 1 | 2;
+      autoPinnedAcademicYear?: string;
     };
 
-    const planCourse = (course: DiscoveredCourse): CoursePlan => {
+    const planCourse = (course: DiscoveredCourse, opts: { mutatePrefs?: boolean } = {}): CoursePlan => {
+      const mutatePrefs = opts.mutatePrefs ?? true;
       const pref = updatedPrefs[course.id];
       const effectiveCat: CourseCategoryType = pref?.categoryOverride ?? course.categoryType;
-      const idx = effectiveCat === 'support' ? ++supportIdx : ++creditIdx;
+      const idx = mutatePrefs ? (effectiveCat === 'support' ? ++supportIdx : ++creditIdx) : 0;
 
       let rootFolder: string;
+      let naturalRootFolder: string;
+      let isRootPinned = false;
+      let pinPriority: 0 | 1 | 2 = 0;
+      let autoPinnedAcademicYear: string | undefined;
+
       if (config.namingPreset === 'smart_hierarchy') {
-        // Year/term/course root (custom folder name replaces only the course segment); nothing to persist
-        rootFolder = buildSmartCourseRoot({
+        let effectivePref = pref;
+        // If a credit course has neither a year in its title nor a Moodle startDate, pin the resolved
+        // academic year on first sync so files uploaded after rollover never split — EXCEPT when the
+        // course came from HTML fallback (which lacks startDate and must not lock in a guessed year).
+        if (
+          mutatePrefs &&
+          mode === 'sync' &&
+          effectiveCat === 'credit' &&
+          !course.fromHtmlFallback &&
+          !pref?.pinnedSmartRoot &&
+          resolveKnownAcademicYear(course, pref) === null
+        ) {
+          const resolvedYear = resolveAcademicYearFolder(course, pref, planNowMs);
+          const shortMatch = resolvedYear.match(/^20(\d{2})-(\d{2})$/);
+          if (shortMatch) {
+            autoPinnedAcademicYear = `${shortMatch[1]}/${shortMatch[2]}`;
+            effectivePref = {
+              ...(pref ?? {}),
+              courseId: course.id,
+              academicYearOverride: autoPinnedAcademicYear,
+            };
+            updatedPrefs[course.id] = effectivePref;
+          }
+        }
+        const computedNatural = buildSmartCourseRoot({
           course,
           effectiveCategory: effectiveCat,
           yearGrouping: config.yearGrouping,
-          pref,
-          nowMs: Date.now(),
+          pref: effectivePref,
+          nowMs: planNowMs,
           maxCourseSegmentLength: smartCourseSegmentMaxFor(adapter.maxRelativePathLength),
         });
+        naturalRootFolder = clampCourseRootFolder(
+          computedNatural,
+          adapter.maxRelativePathLength,
+          adapter.maxSegmentLength
+        );
+        if (pref?.customFolderName && pref.customFolderName.trim()) {
+          rootFolder = naturalRootFolder;
+          isRootPinned = true;
+          pinPriority = 1;
+        } else if (pref?.pinnedSmartRoot && pref.pinnedSmartRoot.trim()) {
+          rootFolder = clampCourseRootFolder(
+            pref.pinnedSmartRoot.trim(),
+            adapter.maxRelativePathLength,
+            adapter.maxSegmentLength
+          );
+          isRootPinned = true;
+          pinPriority = 2;
+        } else {
+          rootFolder = naturalRootFolder;
+        }
       } else if (pref?.customFolderName && pref.customFolderName.trim()) {
         // buildCourseRootFolder sanitizes the custom name (so 'A/B' can never nest folders)
-        rootFolder = buildCourseRootFolder(
-          course,
-          config.namingPreset,
-          effectiveCat === 'credit' ? idx : 0,
-          effectiveCat === 'support' ? idx : 0,
-          effectiveCat,
-          pref.customFolderName
+        rootFolder = clampCourseRootFolder(
+          buildCourseRootFolder(
+            course,
+            config.namingPreset,
+            effectiveCat === 'credit' ? idx : 0,
+            effectiveCat === 'support' ? idx : 0,
+            effectiveCat,
+            pref.customFolderName
+          ),
+          adapter.maxRelativePathLength,
+          adapter.maxSegmentLength
         );
+        naturalRootFolder = rootFolder;
+        isRootPinned = true;
+        pinPriority = 1;
       } else if (config.namingPreset === 'ucl_strict' && pref?.assignedFolderName) {
-        rootFolder = pref.assignedFolderName;
-      } else {
-        rootFolder = buildCourseRootFolder(
-          course,
-          config.namingPreset,
-          effectiveCat === 'credit' ? idx : 0,
-          effectiveCat === 'support' ? idx : 0,
-          effectiveCat,
-          undefined
+        rootFolder = clampCourseRootFolder(
+          pref.assignedFolderName,
+          adapter.maxRelativePathLength,
+          adapter.maxSegmentLength
         );
-        if (config.namingPreset === 'ucl_strict') {
+        naturalRootFolder = rootFolder;
+        isRootPinned = true;
+        pinPriority = 2;
+      } else {
+        rootFolder = clampCourseRootFolder(
+          buildCourseRootFolder(
+            course,
+            config.namingPreset,
+            effectiveCat === 'credit' ? idx : 0,
+            effectiveCat === 'support' ? idx : 0,
+            effectiveCat,
+            undefined
+          ),
+          adapter.maxRelativePathLength,
+          adapter.maxSegmentLength
+        );
+        naturalRootFolder = rootFolder;
+        if (mutatePrefs && config.namingPreset === 'ucl_strict') {
           const nextPref: CoursePreference = {
             ...(pref ?? {}),
             courseId: course.id,
-            enabled: pref ? pref.enabled : course.isInProgress,
             assignedFolderName: rootFolder,
           };
           updatedPrefs[course.id] = nextPref;
           // Patch only what the engine changed. `enabled` is never sent: the engine must not override a
-          // toggle the user flips while this run is in progress (the receiver owns the default).
+          // toggle the user flips while this run is in progress (or lock `enabled` across future years).
           changedPrefs[course.id] = { courseId: course.id, assignedFolderName: rootFolder };
         }
       }
-      // The root exactly as every file path of this course will carry it (INDEX.md lands in the same folder)
-      rootFolder = clampCourseRootFolder(rootFolder, adapter.maxRelativePathLength, adapter.maxSegmentLength);
-      return { course, rootFolder, effectiveCategory: effectiveCat };
+      return {
+        course,
+        rootFolder,
+        naturalRootFolder,
+        effectiveCategory: effectiveCat,
+        isRootPinned,
+        pinPriority,
+        autoPinnedAcademicYear,
+      };
     };
 
-    const allActiveCoursePlans: CoursePlan[] = allEnabledCourses.map(planCourse);
+    const allActiveCoursePlans: CoursePlan[] = allEnabledCourses.map((c) => planCourse(c, { mutatePrefs: true }));
+    const activeById = new Map<number, CoursePlan>(allActiveCoursePlans.map((p) => [p.course.id, p]));
 
-    // Include explicitly requested courses (even if currently toggled off) when `options.courseIds` is provided.
-    // They go through the exact same planCourse() logic (sanitized custom names + persisted assigned folder).
+    // Include explicitly requested courses (even if currently toggled off) when `options.courseIds` is provided,
+    // BEFORE collision disambiguation so they get the exact same collision-safe root folder.
+    const extraRequestedPlans: CoursePlan[] = [];
+    if (options.courseIds && options.courseIds.length > 0) {
+      for (const cid of options.courseIds) {
+        if (activeById.has(cid)) continue;
+        const found = catalog.find((c) => c.id === cid);
+        if (!found) continue;
+        const p = planCourse(found, { mutatePrefs: true });
+        extraRequestedPlans.push(p);
+        activeById.set(cid, p);
+      }
+    }
+
+    // Build non-mutating plans for ALL remaining courses in `catalog` (active + inactive) so collision
+    // detection never flaps when a Term 1 course turns off and a Term 2 sibling turns on (or a past hub retires).
+    const allCatalogPlans: CoursePlan[] = [...allActiveCoursePlans, ...extraRequestedPlans];
+    for (const c of catalog) {
+      if (activeById.has(c.id)) continue;
+      allCatalogPlans.push(planCourse(c, { mutatePrefs: false }));
+    }
+
+    // Disambiguate colliding course roots using suffix-preserving clamping so 60-char course roots
+    // never silently lose `(2026-27)` / `(Term 1)` / `(id)` suffixes.
+    const usedRootsLower = new Set(allCatalogPlans.map((p) => p.rootFolder.toLowerCase()));
+    const disambiguateGroup = (
+      group: CoursePlan[],
+      opts: { keepFirst: boolean; forcePinned: boolean }
+    ) => {
+      const sorted = [...group].sort((a, b) => {
+        if (a.pinPriority !== b.pinPriority) return b.pinPriority - a.pinPriority;
+        return a.course.id - b.course.id;
+      });
+      const distinctYears = new Set(
+        sorted.map((p) => resolveKnownAcademicYear(p.course, updatedPrefs[p.course.id]) ?? '')
+      );
+      const distinctTerms = new Set(
+        sorted.map((p) => resolveCourseTerm(p.course, updatedPrefs[p.course.id]) ?? '')
+      );
+      const startIdx = opts.keepFirst ? 1 : 0;
+      for (let i = startIdx; i < sorted.length; i++) {
+        const plan = sorted[i];
+        if (!opts.forcePinned && plan.isRootPinned) continue;
+        const pref = updatedPrefs[plan.course.id];
+        const yr = resolveKnownAcademicYear(plan.course, pref);
+        const term = resolveCourseTerm(plan.course, pref);
+        const termLabel = term ? termFolderName(term) : null;
+        const rootLower = plan.rootFolder.toLowerCase();
+        const hasYr = yr ? rootLower.includes(yr.toLowerCase()) : false;
+        const hasTerm = termLabel ? rootLower.includes(termLabel.toLowerCase()) : false;
+
+        const rawSuffixes: Array<string | null> = [
+          distinctTerms.size > 1 && termLabel && !hasTerm ? termLabel : null,
+          distinctYears.size > 1 && yr && !hasYr ? yr : null,
+          yr && termLabel && (!hasYr || !hasTerm) ? `${yr} ${termLabel}` : null,
+          yr && !hasYr ? yr : null,
+          termLabel && !hasTerm ? termLabel : null,
+          String(plan.course.id),
+        ];
+        const suffixes = Array.from(new Set(rawSuffixes.filter((s): s is string => Boolean(s))));
+
+        const applySuffix = (suffix: string): boolean => {
+          const cand = appendCourseRootSuffix(
+            plan.rootFolder,
+            suffix,
+            adapter.maxRelativePathLength,
+            adapter.maxSegmentLength
+          );
+          if (usedRootsLower.has(cand.toLowerCase())) return false;
+          plan.rootFolder = cand;
+          usedRootsLower.add(cand.toLowerCase());
+          if (changedPrefs[plan.course.id]?.assignedFolderName) {
+            changedPrefs[plan.course.id].assignedFolderName = cand;
+            if (updatedPrefs[plan.course.id]) {
+              updatedPrefs[plan.course.id] = {
+                ...updatedPrefs[plan.course.id],
+                assignedFolderName: cand,
+              };
+            }
+          }
+          return true;
+        };
+
+        let resolved = false;
+        for (const suffix of suffixes) {
+          if (applySuffix(suffix)) {
+            resolved = true;
+            break;
+          }
+        }
+        if (!resolved) {
+          for (let n = 2; n <= 50; n++) {
+            if (applySuffix(`${plan.course.id}-${n}`)) break;
+          }
+        }
+      }
+    };
+
+    // Pass 1: natural-root collisions across the full catalog (keeps Term 1 / Term 2 symmetric across terms)
+    const plansByNaturalRoot = new Map<string, CoursePlan[]>();
+    for (const plan of allCatalogPlans) {
+      const k = plan.naturalRootFolder.toLowerCase();
+      const group = plansByNaturalRoot.get(k) ?? [];
+      group.push(plan);
+      plansByNaturalRoot.set(k, group);
+    }
+    for (const group of plansByNaturalRoot.values()) {
+      if (group.length >= 2) disambiguateGroup(group, { keepFirst: false, forcePinned: false });
+    }
+
+    // Pass 2: hard safety net — no two distinct courses may EVER share the same actual rootFolder,
+    // even when a user's `customFolderName` collides with an existing `pinnedSmartRoot` or another custom name.
+    const plansByActualRoot = new Map<string, CoursePlan[]>();
+    for (const plan of allCatalogPlans) {
+      const k = plan.rootFolder.toLowerCase();
+      const group = plansByActualRoot.get(k) ?? [];
+      group.push(plan);
+      plansByActualRoot.set(k, group);
+    }
+    for (const group of plansByActualRoot.values()) {
+      if (group.length >= 2) disambiguateGroup(group, { keepFirst: true, forcePinned: true });
+    }
+
     const targetCoursePlans: CoursePlan[] =
       options.courseIds && options.courseIds.length > 0
         ? options.courseIds
-            .map((cid) => {
-              const existingPlan = allActiveCoursePlans.find((p) => p.course.id === cid);
-              if (existingPlan) return existingPlan;
-              const found = catalog.find((c) => c.id === cid);
-              if (!found) return null;
-              return planCourse(found);
-            })
+            .map((cid) => activeById.get(cid) ?? null)
             .filter((p): p is CoursePlan => p !== null)
         : allActiveCoursePlans;
 
@@ -653,7 +865,7 @@ export class SyncEngine {
     };
 
     try {
-      for (const { course, rootFolder, effectiveCategory } of targetCoursePlans) {
+      for (const { course, rootFolder, effectiveCategory, autoPinnedAcademicYear } of targetCoursePlans) {
         if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
         const courseStartCount = progress.newFilesCount + progress.updatedFilesCount;
         const courseFiles: string[] = [];
@@ -696,9 +908,57 @@ export class SyncEngine {
         progress.totalItems += parsed.items.length;
         emit();
 
-        // Preload ALL already-synced paths in this course so newly added same-named items NEVER overwrite cached files
+        // Preload ALL already-synced paths in this course so newly added same-named items NEVER overwrite cached files.
+        // Atomically migrate legacy pluginfile revision keys (`content/<rev>/` -> `content/0/`) in sync mode
+        // so upgrading users never re-download existing files AND never accumulate duplicate journal rows.
         const courseUsedPaths = new Map<string, { sha256: string | null; key: string }>();
-        const existingCourseEntries = await getJournalByCourse(course.id);
+        const legacyNormalizedJournal = new Map<string, SyncJournalEntry>();
+        const rawCourseEntries = await getJournalByCourse(course.id);
+        const canonicalByKey = new Map<string, SyncJournalEntry>();
+        for (const entry of rawCourseEntries) {
+          if (!entry.resourceKey.startsWith('url:')) {
+            canonicalByKey.set(entry.resourceKey, entry);
+            continue;
+          }
+          const normKey = `url:${normalizePluginfileRevision(entry.resourceKey.slice(4))}`;
+          if (normKey === entry.resourceKey) {
+            canonicalByKey.set(normKey, entry);
+          }
+        }
+        const existingCourseEntries: SyncJournalEntry[] = [];
+        for (const entry of rawCourseEntries) {
+          if (!entry.resourceKey.startsWith('url:')) continue;
+          const normKey = `url:${normalizePluginfileRevision(entry.resourceKey.slice(4))}`;
+          if (normKey === entry.resourceKey) continue;
+          const existingCanonical = canonicalByKey.get(normKey);
+          if (mode === 'sync') {
+            const legacyIsNewer =
+              !existingCanonical ||
+              (entry.lastCheckedAt || entry.syncedAt) > (existingCanonical.lastCheckedAt || existingCanonical.syncedAt);
+            if (legacyIsNewer) {
+              const migrated: SyncJournalEntry = { ...entry, resourceKey: normKey };
+              await migrateJournalKey(entry.resourceKey, migrated);
+              canonicalByKey.set(normKey, migrated);
+            } else {
+              await deleteJournalEntry(entry.resourceKey);
+            }
+          } else if (!existingCanonical) {
+            // Read-only scan mode: keep the newest legacy entry in memory under its canonical normKey
+            // so `courseUsedPaths` recognizes it as the same resource (never mutating IDB).
+            const prev = legacyNormalizedJournal.get(normKey);
+            const entryTs = entry.lastCheckedAt || entry.syncedAt;
+            const prevTs = prev ? prev.lastCheckedAt || prev.syncedAt : -1;
+            if (!prev || entryTs > prevTs) {
+              legacyNormalizedJournal.set(normKey, { ...entry, resourceKey: normKey });
+            }
+          }
+        }
+        for (const entry of legacyNormalizedJournal.values()) {
+          existingCourseEntries.push(entry);
+        }
+        for (const entry of canonicalByKey.values()) {
+          existingCourseEntries.push(entry);
+        }
         for (const entry of existingCourseEntries) {
           if (entry.relativePath) {
             courseUsedPaths.set(entry.relativePath.toLowerCase(), {
@@ -717,8 +977,72 @@ export class SyncEngine {
         // ---- Course-scoped helpers (organizer wiring, target paths, Ally-first, safe deletion) ----
         const rootSegmentCount = rootFolder.split('/').filter(Boolean).length || 1;
         let coursePinsChanged = false;
+        let smartRootPinnedThisCourse = false;
+        const PLACEHOLDER_SECTION_RE = /^(?:Topic|Section)\s+\d+$/i;
+        const parsedSectionFoldersById = new Map<number, string | null>();
+        for (const sec of parsed.sections) {
+          parsedSectionFoldersById.set(sec.id, buildSmartSectionFolderName(sec.number, sec.title));
+        }
+        const ensureCourseRootPinned = () => {
+          if (mode !== 'sync' || config.namingPreset !== 'smart_hierarchy') return;
+          // Pin L2 course root once the course has synced files so mid-term title typo fixes or
+          // catalog changes never split it across two folders (skip when year had to be guessed
+          // during HTML fallback so AJAX recovery can still place it accurately).
+          const canPinSmartRoot =
+            !course.fromHtmlFallback ||
+            effectiveCategory === 'support' ||
+            resolveKnownAcademicYear(course, updatedPrefs[course.id]) !== null;
+          if (
+            canPinSmartRoot &&
+            !smartRootPinnedThisCourse &&
+            !updatedPrefs[course.id]?.customFolderName?.trim() &&
+            updatedPrefs[course.id]?.pinnedSmartRoot !== rootFolder
+          ) {
+            const prev = updatedPrefs[course.id];
+            updatedPrefs[course.id] = {
+              ...(prev ?? {}),
+              courseId: course.id,
+              pinnedSmartRoot: rootFolder,
+            };
+            smartRootPinnedThisCourse = true;
+            coursePinsChanged = true;
+          }
+          if (autoPinnedAcademicYear) {
+            coursePinsChanged = true;
+          }
+        };
+        // Upgrading users whose courses already have synced files in the journal still get their L2
+        // root (and auto-pinned academic year) locked on their first sync even when 0 new items arrive.
+        if (existingCourseEntries.some((e) => Boolean(e.relativePath))) {
+          ensureCourseRootPinned();
+        }
         const organizeFor = (item: DiscoveredItem, resolvedFilename: string): OrganizedFilePlan => {
-          const pinned = updatedPrefs[course.id]?.sectionFolderNames?.[item.sectionNumber];
+          const pinMap = updatedPrefs[course.id]?.sectionFolderNames;
+          const pinKey = item.sectionId ? `id:${item.sectionId}` : String(item.sectionNumber);
+          let pinned = pinMap?.[pinKey];
+          let migratedLegacyPin = false;
+          // Backward-compatible fallback to legacy sectionNumber pins ONLY when safe (prevents a newly
+          // inserted section at position N from hijacking an existing section's pinned folder name).
+          if (!pinned && item.sectionId && pinMap) {
+            const legacyVal = pinMap[String(item.sectionNumber)];
+            if (legacyVal) {
+              const claimedByOtherId = Object.entries(pinMap).some(
+                ([k, v]) => k.startsWith('id:') && k !== pinKey && v.toLowerCase() === legacyVal.toLowerCase()
+              );
+              const matchedByOtherSection = parsed.sections.some(
+                (sec) =>
+                  sec.id !== item.sectionId &&
+                  (parsedSectionFoldersById.get(sec.id) ?? '').toLowerCase() === legacyVal.toLowerCase()
+              );
+              const legacyWk = extractSmartWeekNumber(legacyVal);
+              const currentWk = extractSmartWeekNumber(item.sectionTitle);
+              const weekMismatch = legacyWk !== null && currentWk !== null && legacyWk !== currentWk;
+              if (!claimedByOtherId && !matchedByOtherSection && !weekMismatch) {
+                pinned = legacyVal;
+                migratedLegacyPin = true;
+              }
+            }
+          }
           const org = organizeItemPath({
             course,
             courseRootFolder: rootFolder,
@@ -734,16 +1058,23 @@ export class SyncEngine {
             readingsLayout: config.readingsLayout,
             pinnedSectionFolderName: pinned ?? null,
           });
-          // Pin the week folder on first use so a later Moodle section rename never splits a week
-          if (mode === 'sync' && config.namingPreset === 'smart_hierarchy' && org.sectionFolderName && !pinned) {
-            const prev = updatedPrefs[course.id];
-            updatedPrefs[course.id] = {
-              ...(prev ?? {}),
-              courseId: course.id,
-              enabled: prev ? prev.enabled : course.isInProgress,
-              sectionFolderNames: { ...(prev?.sectionFolderNames ?? {}), [item.sectionNumber]: org.sectionFolderName },
-            };
-            coursePinsChanged = true;
+          if (mode === 'sync' && config.namingPreset === 'smart_hierarchy') {
+            ensureCourseRootPinned();
+            // Pin the section folder/week label on first use so a later Moodle section rename never
+            // splits a week, skipping generic placeholders like "Topic 5" that lecturers rename later.
+            if (
+              org.sectionFolderName &&
+              (!pinned || migratedLegacyPin) &&
+              !PLACEHOLDER_SECTION_RE.test(org.sectionFolderName)
+            ) {
+              const prev = updatedPrefs[course.id];
+              updatedPrefs[course.id] = {
+                ...(prev ?? {}),
+                courseId: course.id,
+                sectionFolderNames: { ...(prev?.sectionFolderNames ?? {}), [pinKey]: org.sectionFolderName },
+              };
+              coursePinsChanged = true;
+            }
           }
           return org;
         };
@@ -972,6 +1303,9 @@ export class SyncEngine {
         const shouldQueueAllyForNewOriginal = (ext: string, existing: SyncJournalEntry | undefined): boolean => {
           if (!config.allyEnabled || config.fileFormatMode === 'originals_only') return false;
           if (!isAllyConvertibleExtension(ext)) return false;
+          // If this Office file was previously unified with a lecturer's native PDF and the user later
+          // turned on `keep_both`, download the `.pptx` original without creating a redundant `_Ally.pdf`.
+          if (!unify && existing?.pdfUnification === 'unified_by_native_pdf') return false;
           // Unify mode: no Ally copy for kept-original files (templates), except refreshing a legacy entry that had one
           return !unify || (existing?.pdfUnification === undefined && existing?.allyPdfStatus === 'synced');
         };
@@ -1087,8 +1421,8 @@ export class SyncEngine {
 
         const sortedSectionNums = Array.from(bySection.keys()).sort((a, b) => a - b);
 
-        // smart_hierarchy: newly pinned week folders are persisted even when the course aborts midway
-        // (cancel, auth loss, fatal error), so the next run never re-derives and splits a week folder.
+        // smart_hierarchy: newly pinned course roots & week folders are persisted even when the course
+        // aborts midway (cancel, auth loss, fatal error), so the next run never splits a folder.
         const flushPins = async (rethrowFatal: boolean) => {
           if (mode !== 'sync' || !coursePinsChanged) return;
           coursePinsChanged = false;
@@ -1096,7 +1430,11 @@ export class SyncEngine {
           const patch: Partial<CoursePreference> = {
             ...(changedPrefs[course.id] ?? {}),
             courseId: course.id,
-            sectionFolderNames: { ...(latest?.sectionFolderNames ?? {}) },
+            ...(latest?.pinnedSmartRoot ? { pinnedSmartRoot: latest.pinnedSmartRoot } : {}),
+            ...(autoPinnedAcademicYear ? { academicYearOverride: autoPinnedAcademicYear } : {}),
+            ...(latest?.sectionFolderNames && Object.keys(latest.sectionFolderNames).length > 0
+              ? { sectionFolderNames: { ...latest.sectionFolderNames } }
+              : {}),
           };
           delete patch.enabled;
           changedPrefs[course.id] = patch;
@@ -1104,7 +1442,7 @@ export class SyncEngine {
             await this.deps.onCoursePreferencesUpdated?.({ [course.id]: patch });
           } catch (err) {
             if (rethrowFatal && isFatalBatchError(err, signal)) throw err;
-            await log('warn', 'Failed saving pinned week folder names', err instanceof Error ? err.message : String(err)).catch(
+            await log('warn', 'Failed saving pinned folder names', err instanceof Error ? err.message : String(err)).catch(
               () => {}
             );
           }
@@ -1197,7 +1535,9 @@ export class SyncEngine {
               continue;
             }
 
-            const existing = await getJournalEntry(item.resourceKey);
+            const existing =
+              (await getJournalEntry(item.resourceKey)) ??
+              legacyNormalizedJournal.get(item.resourceKey);
             // Legacy entries (written before PDF unification) are left exactly as they are
             const unifyItem = unify && !(existing && existing.pdfUnification === undefined);
 
@@ -1266,7 +1606,7 @@ export class SyncEngine {
                       needsDownload = true;
                       isRevision = true;
                       revisionProbe = probe;
-                    } else {
+                    } else if (mode === 'sync') {
                       await putJournalEntry({ ...existing, lastCheckedAt: Date.now() });
                     }
                   }
