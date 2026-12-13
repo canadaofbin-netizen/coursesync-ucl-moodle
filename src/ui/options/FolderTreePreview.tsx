@@ -1,4 +1,5 @@
 import React, { useMemo } from 'react';
+import { FileCode2, FileSpreadsheet, FileText, Folder, FolderOpen } from 'lucide-react';
 import {
   MAX_DRIVE_RELATIVE_PATH_LENGTH,
   MAX_DRIVE_SEGMENT_LENGTH,
@@ -260,6 +261,17 @@ function sortedChildren(node: TreeNode): TreeNode[] {
   });
 }
 
+function FileKindIcon({ name }: { name: string }) {
+  const lower = name.toLowerCase();
+  if (/\.(?:csv|tsv|xlsx?|ods)$/.test(lower)) {
+    return <FileSpreadsheet size={14} className="finder-icon finder-icon-file" aria-hidden="true" />;
+  }
+  if (/\.(?:r|rmd|py|ipynb|js|ts|sql|json|sh)$/.test(lower)) {
+    return <FileCode2 size={14} className="finder-icon finder-icon-file" aria-hidden="true" />;
+  }
+  return <FileText size={14} className="finder-icon finder-icon-file" aria-hidden="true" />;
+}
+
 function TreeItems({ node, level }: { node: TreeNode; level: number }) {
   return (
     <>
@@ -274,10 +286,19 @@ function TreeItems({ node, level }: { node: TreeNode; level: number }) {
             aria-selected={false}
             className={`tree-item ${isFolder ? 'tree-folder' : 'tree-file'}`}
           >
-            <span className="tree-label">
-              {isFolder ? `${child.name}/` : child.name}
-              {child.kind === 'ally_pdf' && <span className="tree-tag">Ally PDF</span>}
-            </span>
+            <div className="tree-row">
+              {isFolder ? (
+                level <= 2 ? (
+                  <FolderOpen size={14} className="finder-icon finder-icon-folder" aria-hidden="true" />
+                ) : (
+                  <Folder size={14} className="finder-icon finder-icon-folder" aria-hidden="true" />
+                )
+              ) : (
+                <FileKindIcon name={child.name} />
+              )}
+              <span className="tree-label truncate">{child.name}</span>
+              {child.kind === 'ally_pdf' && <span className="tree-tag">PDF</span>}
+            </div>
             {isFolder && (
               <ul role="group" className="tree-group">
                 <TreeItems node={child} level={level + 1} />
@@ -357,7 +378,10 @@ export const FolderTreePreview: React.FC<{ config: PreviewConfig }> = ({ config 
       {result.tree ? (
         <ul role="tree" aria-label="Folder structure preview" className="tree-root">
           <li role="treeitem" aria-level={1} aria-expanded aria-selected={false} className="tree-item tree-folder">
-            <span className="tree-label">{label}/</span>
+            <div className="tree-row tree-row-root">
+              <FolderOpen size={14} className="finder-icon finder-icon-root" aria-hidden="true" />
+              <span className="tree-label truncate">{label}</span>
+            </div>
             <ul role="group" className="tree-group">
               <TreeItems node={result.tree} level={2} />
             </ul>

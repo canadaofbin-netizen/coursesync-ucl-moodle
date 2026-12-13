@@ -6,6 +6,7 @@ import {
   discoverEnrolledCourses,
   extractAcademicYear,
   normalizeCourseRecord,
+  reconcileEndedCoursePreferences,
 } from '../../src/core/courseDiscovery';
 import { appendCourseRootSuffix, clampCourseRootFolder } from '../../src/core/filenameResolver';
 import { organizeItemPath } from '../../src/core/fileOrganizer';
@@ -2056,6 +2057,118 @@ describe('Adversarial review regression tests', () => {
       });
       container.remove();
       window.history.replaceState(null, '', '/options/index.html');
+    }
+  });
+
+  it('auto-unchecks courses whose Moodle endDate passed, clears stale enabled:true on active->ended transition, and returns re-checked active courses to Auto (null)', async () => {
+    const nowMs = Date.UTC(2027, 0, 20, 12, 0, 0); // 20 Jan 2027
+    const endedYesterdaySec = Math.floor(Date.UTC(2027, 0, 19, 12, 0, 0) / 1000);
+    const endsNextMonthSec = Math.floor(Date.UTC(2027, 1, 20, 12, 0, 0) / 1000);
+
+    // 1. Explicit Moodle endDate in the past flips isInProgress -> false even if Moodle returned it under `inprogress`
+    const endedCourse = normalizeCourseRecord(
+      {
+        id: 501,
+        fullname: 'BASC0047: Machine Reasoning (Term 1) 26/27',
+        shortname: 'BASC0047_26-27',
+        enddate: endedYesterdaySec,
+        hidden: false,
+      },
+      true,
+      nowMs
+    );
+    const activeCourse = normalizeCourseRecord(
+      {
+        id: 502,
+        fullname: 'COMP0088: Machine Learning (Term 2) 26/27',
+        shortname: 'COMP0088_26-27',
+        enddate: endsNextMonthSec,
+        hidden: false,
+      },
+      true,
+      nowMs
+    );
+    expect(endedCourse.isInProgress).toBe(false);
+    expect(activeCourse.isInProgress).toBe(true);
+
+    // 2. Active -> ended transition clears stale `enabled: true`, while manual archive opt-in on an ALREADY ended course stays checked
+    const prevCatalog: DiscoveredCourse[] = [
+      { ...endedCourse, isInProgress: true },
+      makeCourse({ id: 503, academicYear: '24/25', isInProgress: false }),
+    ];
+    const nextCatalog: DiscoveredCourse[] = [
+      endedCourse,
+      makeCourse({ id: 503, academicYear: '24/25', isInProgress: false }),
+    ];
+    const reconciled = reconcileEndedCoursePreferences(prevCatalog, nextCatalog, {
+      501: { courseId: 501, enabled: true, pinnedSmartRoot: '2026-27/BASC0047 - Machine Reasoning' },
+      503: { courseId: 503, enabled: true },
+    });
+    expect(reconciled[501].enabled).toBeUndefined();
+    expect(reconciled[501].pinnedSmartRoot).toBe('2026-27/BASC0047 - Machine Reasoning');
+    expect(reconciled[503].enabled).toBe(true);
+
+    // 3. OptionsApp toggleCourse saves `enabled: null` (Auto) when re-checking an active course
+    (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const sentPrefMessages: Array<{ courseId: number; enabled: boolean | null | undefined }> = [];
+    let cfg: SyncConfig = {
+      ...DEFAULT_CONFIG,
+      discoveredCourses: [activeCourse],
+      coursePreferences: { 502: { courseId: 502, enabled: false } },
+    };
+    (globalThis as any).chrome = {
+      runtime: {
+        sendMessage: vi.fn(async (msg: UiToSwMessage) => {
+          if (msg.type === 'UI_GET_STATE') return { config: cfg, progress: { ...INITIAL_PROGRESS }, nextScheduledAt: null };
+          if (msg.type === 'UI_SET_COURSE_PREF') {
+            sentPrefMessages.push({ courseId: msg.courseId, enabled: msg.pref.enabled });
+            cfg = {
+              ...cfg,
+              coursePreferences: {
+                ...cfg.coursePreferences,
+                [msg.courseId]: mergeCoursePreference(
+                  cfg.coursePreferences[msg.courseId] ?? { courseId: msg.courseId },
+                  msg.pref
+                ),
+              },
+            };
+            return { ok: true, config: cfg };
+          }
+          return { ok: true, config: cfg };
+        }),
+        openOptionsPage: vi.fn(),
+      },
+    };
+    try {
+      await act(async () => {
+        root.render(<OptionsApp />);
+      });
+      // Switch to Courses tab
+      const coursesTab = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]')).find(
+        (b) => b.textContent?.includes('Courses')
+      );
+      expect(coursesTab).toBeTruthy();
+      await act(async () => {
+        coursesTab!.click();
+      });
+      const checkbox = container.querySelector<HTMLInputElement>('input[type="checkbox"]');
+      expect(checkbox).not.toBeNull();
+      expect(checkbox!.checked).toBe(false);
+      // Re-check the active course -> must send enabled: null (Auto), not enabled: true!
+      await act(async () => {
+        checkbox!.click();
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      expect(sentPrefMessages).toEqual([{ courseId: 502, enabled: null }]);
+      expect(cfg.coursePreferences[502]?.enabled).toBeUndefined();
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      container.remove();
     }
   });
 });

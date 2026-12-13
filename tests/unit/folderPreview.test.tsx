@@ -48,7 +48,7 @@ describe('FolderTreePreview', () => {
     const tree = container.querySelector('[role="tree"]');
     expect(tree?.getAttribute('aria-label')).toBe('Folder structure preview');
     expect(container.querySelectorAll('[role="treeitem"]').length).toBeGreaterThan(5);
-    expect(container.textContent).toContain('UCL_Moodle_Sync/');
+    expect(container.textContent).toContain('UCL_Moodle_Sync');
   });
 
   it('reflects destination root label, INDEX.md and feedback switches', async () => {
@@ -66,7 +66,7 @@ describe('FolderTreePreview', () => {
         />
       );
     });
-    expect(container.textContent).toContain('Selected local folder/');
+    expect(container.textContent).toContain('Selected local folder');
     expect(container.textContent).toContain('INDEX.md');
     expect(container.textContent).toContain('00_COURSE_MATERIALS_MASTER_MANIFEST.md');
     expect(container.textContent).not.toContain('Feedback');
@@ -86,9 +86,9 @@ describe('FolderTreePreview', () => {
         />
       );
     });
-    expect(container.textContent).toContain('Google Drive folder/');
+    expect(container.textContent).toContain('Google Drive folder');
     expect(container.textContent).not.toContain('INDEX.md');
-    expect(container.textContent).toContain('Feedback/');
+    expect(container.textContent).toContain('Feedback');
   });
 });
 

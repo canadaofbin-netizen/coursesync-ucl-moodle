@@ -8,6 +8,7 @@ import {
   OFFSCREEN_IDLE_CLOSE_MS,
   STORAGE_KEYS,
 } from '../shared/constants';
+import { reconcileEndedCoursePreferences } from '../core/courseDiscovery';
 import {
   applyGoogleConfigPatch,
   mergeCoursePreference,
@@ -250,6 +251,27 @@ async function saveConfig(patch: Partial<SyncConfig>): Promise<SyncConfig> {
     if (scheduleChanged) {
       await ensureDailyAlarm(next);
     }
+    return next;
+  });
+}
+
+/** Saves a refreshed course catalog and auto-unchecks stale `enabled: true` pins on newly ended courses. */
+async function saveDiscoveredCourses(courses: SyncConfig['discoveredCourses']): Promise<SyncConfig> {
+  return enqueue('config', async () => {
+    const current = await loadConfig();
+    const nextPrefs = reconcileEndedCoursePreferences(
+      current.discoveredCourses ?? [],
+      courses,
+      current.coursePreferences ?? {}
+    );
+    const next: SyncConfig = {
+      ...current,
+      discoveredCourses: courses,
+      coursePreferences: nextPrefs,
+      lastCourseDiscoveryAt: Date.now(),
+      schemaVersion: 2,
+    };
+    await persistConfig(next);
     return next;
   });
 }
@@ -923,10 +945,7 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
         return loadConfig();
       }
       case 'RPC_SAVE_COURSES': {
-        return saveConfig({
-          discoveredCourses: rawMsg.courses,
-          lastCourseDiscoveryAt: Date.now(),
-        });
+        return saveDiscoveredCourses(rawMsg.courses);
       }
       case 'RPC_SAVE_COURSE_PREFERENCES': {
         // Per-course merge: engine may send only changed entries (or a stale snapshot)

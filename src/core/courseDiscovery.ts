@@ -1,5 +1,5 @@
 import { MOODLE_ORIGIN, SUPPORT_COURSE_KEYWORDS, resolveFetch } from '../shared/constants';
-import type { CourseCategoryType, CourseTerm, DiscoveredCourse } from '../shared/types';
+import type { CourseCategoryType, CoursePreference, CourseTerm, DiscoveredCourse } from '../shared/types';
 import { MoodleAjaxBlockedError, MoodleAjaxClient } from './moodleAjax';
 import {
   SyncAuthError,
@@ -295,6 +295,36 @@ function mergeFallbackWithCached(
   });
 }
 
+/**
+ * Clears stale `enabled: true` overrides on courses that just transitioned from active
+ * (`isInProgress: true`) to ended (`isInProgress: false`) when a term or academic year finishes.
+ * Courses that were ALREADY ended (`prev.isInProgress === false`) keep an explicit user `enabled: true`
+ * opt-in so manually archived courses stay checked until unchecked.
+ */
+export function reconcileEndedCoursePreferences(
+  previousCourses: readonly DiscoveredCourse[],
+  nextCourses: readonly DiscoveredCourse[],
+  currentPrefs: Record<number, CoursePreference>
+): Record<number, CoursePreference> {
+  if (!previousCourses.length || !nextCourses.length) return currentPrefs;
+  const prevActiveIds = new Set(previousCourses.filter((c) => c.isInProgress).map((c) => c.id));
+  if (prevActiveIds.size === 0) return currentPrefs;
+
+  let changed = false;
+  const nextPrefs: Record<number, CoursePreference> = { ...currentPrefs };
+  for (const course of nextCourses) {
+    if (!course.isInProgress && prevActiveIds.has(course.id)) {
+      const existing = nextPrefs[course.id];
+      if (existing?.enabled === true) {
+        const { enabled: _dropEnabled, ...rest } = existing;
+        nextPrefs[course.id] = rest;
+        changed = true;
+      }
+    }
+  }
+  return changed ? nextPrefs : currentPrefs;
+}
+
 export function normalizeCourseRecord(
   raw: MoodleAjaxCourse,
   isInProgress: boolean,
@@ -317,8 +347,11 @@ export function normalizeCourseRecord(
   );
   const startDate = typeof raw.startdate === 'number' && raw.startdate > 0 ? raw.startdate : null;
   const endDate = typeof raw.enddate === 'number' && raw.enddate > 0 ? raw.enddate : null;
+  const hasEndedByDate = endDate !== null && endDate * 1000 < nowMs;
   const effectiveInProgress =
-    isInProgress && !isPastAcademicYearWithoutEndDate(academicYear, startDate, endDate, nowMs);
+    isInProgress &&
+    !hasEndedByDate &&
+    !isPastAcademicYearWithoutEndDate(academicYear, startDate, endDate, nowMs);
 
   return {
     id: raw.id,

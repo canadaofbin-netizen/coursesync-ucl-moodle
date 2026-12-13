@@ -517,7 +517,9 @@ export const OptionsApp: React.FC = () => {
   };
 
   const toggleCourse = async (course: DiscoveredCourse, enabled: boolean) => {
-    await saveCoursePrefs({ [course.id]: { enabled } });
+    // Matching the automatic default returns the course to Auto (`null`) so finished courses
+    // automatically uncheck when a term or academic year ends.
+    await saveCoursePrefs({ [course.id]: { enabled: enabled === course.isInProgress ? null : enabled } });
   };
 
   const bulkSetCourses = async (mode: 'active_only' | 'none') => {
@@ -1324,7 +1326,9 @@ export const OptionsApp: React.FC = () => {
 
           {config.discoveredCourses.length > 0 && (
             <div className="row-between muted" style={{ flexWrap: 'wrap', gap: 6 }}>
-              <span>Choose which Moodle courses to sync. Folders follow the groups below.</span>
+              <span>
+                Active courses sync automatically and uncheck once a term or academic year ends.
+              </span>
               <span className="tnum">
                 {
                   config.discoveredCourses.filter((c) => {

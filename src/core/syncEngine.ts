@@ -45,7 +45,7 @@ import {
   requestAllyTaggedPdfUrl,
   resolveAllyContentHash,
 } from './allyClient';
-import { discoverEnrolledCourses } from './courseDiscovery';
+import { discoverEnrolledCourses, reconcileEndedCoursePreferences } from './courseDiscovery';
 import { normalizePluginfileRevision, parseCourse } from './courseParser';
 import { appendCourseRootSuffix, clampCourseRootFolder, clampRelativePath, splitFilenameExt } from './filenameResolver';
 import {
@@ -514,14 +514,17 @@ export class SyncEngine {
     progress.currentStep = 'Discovering enrolled courses...';
     emit();
     let catalog = config.discoveredCourses;
+    let effectivePrefs = config.coursePreferences;
     const isCatalogStale =
       config.lastCourseDiscoveryAt !== null &&
       Date.now() - config.lastCourseDiscoveryAt > COURSE_CATALOG_TTL_MS;
     if (catalog.length === 0 || forceVerify || isCatalogStale) {
+      const previousCatalog = catalog;
       try {
         catalog = await discoverEnrolledCourses(ajax, preflight.html, signal, {
-          previousCatalog: catalog,
+          previousCatalog,
         });
+        effectivePrefs = reconcileEndedCoursePreferences(previousCatalog, catalog, effectivePrefs);
         await this.deps.onCoursesDiscovered?.(catalog);
       } catch (err) {
         if (isFatalBatchError(err, signal) || catalog.length === 0) throw err;
@@ -533,7 +536,7 @@ export class SyncEngine {
     // Compute stable root folders across ALL enabled courses FIRST so single-course sync or toggles
     // never shift ucl_strict `01_`/`02_` numbering or drop other courses from Master INDEX.md
     const allEnabledCourses = catalog.filter((c) => {
-      const pref = config.coursePreferences[c.id];
+      const pref = effectivePrefs[c.id];
       // A stored preference without `enabled` (e.g. only pinned folders were saved) keeps the default
       return typeof pref?.enabled === 'boolean' ? pref.enabled : c.isInProgress;
     });
@@ -541,7 +544,7 @@ export class SyncEngine {
     // Only course entries the engine itself changes (e.g. newly assigned ucl_strict folder) are sent back,
     // so toggles/renames the user makes while this run is in progress are never clobbered by the
     // stale snapshot read at sync start.
-    const updatedPrefs: Record<number, CoursePreference> = { ...config.coursePreferences };
+    const updatedPrefs: Record<number, CoursePreference> = { ...effectivePrefs };
     const changedPrefs: Record<number, Partial<CoursePreference>> = {};
     let creditIdx = 0;
     let supportIdx = 0;

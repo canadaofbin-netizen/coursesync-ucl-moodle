@@ -11,34 +11,24 @@
     <title>CourseSync for UCL Moodle (Unofficial)</title>
     <meta name="google-site-verification" content="fGCX2EsC056flVbucQlS0Vq-lCxRBV4yVQfBIuEKROs" />
     <meta name="google-site-verification" content="6Og4ddePAOHJJ0mGsfPgXiHUiYyLVVuKx2dOJrWphn4" />
+    <link rel="icon" type="image/png" href="./demo/icons/icon48.png" />
     <style>
-      :root {
-        color-scheme: light;
-        --bg: #f6f7f8;
-        --surface: #ffffff;
-        --surface-subtle: #fafafa;
-        --border: #e4e4e7;
-        --text: #18181b;
-        --muted: #52525b;
-        --link: #18181b;
-        --code-bg: #f4f4f5;
-      }
       * {
         box-sizing: border-box;
       }
       body {
         margin: 0;
         font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-        color: var(--text);
-        background: var(--bg);
+        color: #18181b;
+        background: #ffffff;
         font-size: 15px;
-        line-height: 1.65;
+        line-height: 1.68;
         -webkit-font-smoothing: antialiased;
       }
       .wrap {
-        max-width: 780px;
+        max-width: 720px;
         margin: 0 auto;
-        padding: 36px 20px 64px;
+        padding: 36px 20px 72px;
       }
       .nav {
         display: flex;
@@ -46,15 +36,23 @@
         align-items: center;
         flex-wrap: wrap;
         gap: 12px;
-        margin-bottom: 32px;
+        margin-bottom: 40px;
         padding-bottom: 14px;
-        border-bottom: 1px solid var(--border);
+        border-bottom: 1px solid #ececef;
       }
       .nav-brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
         font-weight: 600;
-        font-size: 15px;
+        font-size: 14.5px;
         text-decoration: none;
-        color: var(--text);
+        color: #18181b;
+      }
+      .nav-brand img {
+        width: 22px;
+        height: 22px;
+        border-radius: 5px;
       }
       .nav-links {
         display: flex;
@@ -63,33 +61,34 @@
         font-size: 14px;
       }
       .nav-links a {
-        color: var(--muted);
+        color: #71717a;
         text-decoration: none;
       }
       .nav-links a:hover {
-        color: var(--text);
-        text-decoration: underline;
+        color: #18181b;
       }
       h1 {
         margin: 0 0 10px;
         font-size: 28px;
+        font-weight: 600;
         line-height: 1.25;
         letter-spacing: -0.02em;
       }
       h2 {
-        margin: 0 0 12px;
+        margin: 36px 0 12px;
         font-size: 17px;
+        font-weight: 600;
       }
       .lead {
-        color: var(--muted);
-        font-size: 16px;
-        margin: 0 0 20px;
+        color: #52525b;
+        font-size: 15.5px;
+        margin: 0 0 22px;
       }
       .actions {
         display: flex;
         flex-wrap: wrap;
         gap: 10px;
-        margin-bottom: 28px;
+        margin-bottom: 34px;
       }
       .btn {
         display: inline-flex;
@@ -99,88 +98,148 @@
         font-size: 14px;
         font-weight: 500;
         text-decoration: none;
-        border: 1px solid var(--border);
-        background: var(--surface);
-        color: var(--text);
+        border: 1px solid #e4e4e7;
+        background: #ffffff;
+        color: #18181b;
       }
       .btn:hover {
-        background: var(--code-bg);
+        background: #f4f4f5;
       }
       .btn-primary {
-        background: var(--text);
+        background: #18181b;
         color: #ffffff;
-        border-color: var(--text);
+        border-color: #18181b;
       }
       .btn-primary:hover {
         background: #27272a;
       }
-      .card {
-        background: var(--surface);
-        border: 1px solid var(--border);
-        border-radius: 8px;
-        padding: 22px 24px;
-        margin-top: 18px;
-      }
-      .callout {
-        background: var(--surface-subtle);
-        border: 1px solid var(--border);
-        border-radius: 6px;
-        padding: 13px 15px;
-        margin: 14px 0 0;
-        font-size: 14px;
-      }
-      pre {
-        margin: 12px 0 0;
-        padding: 14px 16px;
-        background: var(--surface-subtle);
-        border: 1px solid var(--border);
-        border-radius: 6px;
-        overflow-x: auto;
-        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-        font-size: 12.5px;
-        line-height: 1.55;
-        color: var(--text);
-      }
-      code {
-        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-        background: var(--code-bg);
-        padding: 1px 5px;
-        border-radius: 4px;
-        font-size: 0.88em;
-      }
-      a {
-        color: var(--link);
-        text-underline-offset: 2px;
+      p {
+        margin: 0 0 14px;
+        color: #27272a;
       }
       ol, ul {
         padding-left: 20px;
-        margin: 8px 0 0;
+        margin: 8px 0 16px;
+        color: #27272a;
       }
       li {
         margin-bottom: 8px;
       }
+      code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        background: #f4f4f5;
+        padding: 1px 5px;
+        border-radius: 4px;
+        font-size: 0.87em;
+      }
+      a {
+        color: #18181b;
+        text-underline-offset: 2px;
+      }
+
+      /* Clean Finder-style folder preview */
+      .finder {
+        border: 1px solid #e4e4e7;
+        border-radius: 8px;
+        background: #fafafa;
+        padding: 12px 14px;
+        margin: 18px 0 20px;
+        font-size: 13.5px;
+        line-height: 1.45;
+        overflow-x: auto;
+      }
+      .finder ul {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+      }
+      .finder li {
+        margin: 0;
+      }
+      .finder .group {
+        margin-left: 11px;
+        padding-left: 14px;
+        border-left: 1px solid #e4e4e7;
+      }
+      .finder .row {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        padding: 3px 6px;
+        border-radius: 5px;
+        white-space: nowrap;
+      }
+      .finder .row:hover {
+        background: #f4f4f5;
+      }
+      .finder .root {
+        font-weight: 600;
+        color: #18181b;
+      }
+      .finder .folder {
+        font-weight: 500;
+        color: #18181b;
+      }
+      .finder .file {
+        color: #3f3f46;
+      }
+      .finder svg {
+        width: 15px;
+        height: 15px;
+        flex-shrink: 0;
+        fill: none;
+        stroke-width: 1.85;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+      .ico-root {
+        stroke: #8432d6;
+      }
+      .ico-folder {
+        stroke: #71717a;
+      }
+      .ico-file {
+        stroke: #a1a1aa;
+      }
+      .pdf-tag {
+        padding: 0 5px;
+        border-radius: 4px;
+        font-size: 10.5px;
+        font-weight: 500;
+        background: #f4f4f5;
+        color: #52525b;
+      }
+
       footer {
-        margin-top: 36px;
+        margin-top: 48px;
         padding-top: 18px;
-        border-top: 1px solid var(--border);
+        border-top: 1px solid #ececef;
         font-size: 13px;
-        color: var(--muted);
+        color: #71717a;
         display: flex;
         flex-wrap: wrap;
         justify-content: space-between;
         gap: 12px;
       }
       footer a {
-        color: var(--muted);
+        color: #71717a;
+        text-decoration: none;
+      }
+      footer a:hover {
+        color: #18181b;
+        text-decoration: underline;
       }
     </style>
   </head>
   <body>
     <main class="wrap">
       <nav class="nav" aria-label="Primary Navigation">
-        <a class="nav-brand" href="https://coursesync.me/">CourseSync for UCL Moodle</a>
+        <a class="nav-brand" href="https://coursesync.me/">
+          <img src="./demo/icons/icon48.png" alt="" aria-hidden="true" />
+          <span>CourseSync</span>
+        </a>
         <div class="nav-links">
-          <a href="https://coursesync.me/demo/">Live Demo</a>
+          <a href="https://coursesync.me/demo/">Demo</a>
           <a href="https://coursesync.me/privacy.html">Privacy</a>
           <a href="https://coursesync.me/terms.html">Terms</a>
           <a href="https://github.com/canadaofbin-netizen/coursesync-ucl-moodle" target="_blank" rel="noopener noreferrer">GitHub</a>
@@ -210,79 +269,183 @@
         >Source Code</a>
       </div>
 
-      <section class="card">
-        <h2>What it does</h2>
+      <h2>How your folder looks</h2>
+      <p>
+        Courses are grouped by academic year, with week-prefixed lectures and readings and dedicated
+        subfolders for labs and coursework. By default, slide decks are saved as a single clean PDF
+        while datasets, code, and editable templates keep their original format.
+      </p>
+
+      <div class="finder" aria-label="Example folder structure">
         <ul>
-          <li><strong>Organized by year, course, and type:</strong> Groups your enrolled Moodle modules into academic years (<code>2026-27/</code>, <code>2025-26/</code>) and sorts lectures, readings, labs, assessments, and past papers into clean subfolders with week-prefixed slides and readings.</li>
-          <li><strong>One PDF per lecture:</strong> By default, CourseSync keeps the lecturer&rsquo;s PDF if one exists, or requests a Blackboard Ally Tagged PDF for <code>.pptx</code>/<code>.docx</code> decks so you don&rsquo;t end up with duplicate files. Editable templates, code, and datasets always stay in their original format (and you can opt to keep original slides alongside PDF in Settings).</li>
-          <li><strong>Tidy file names:</strong> Cleans up inconsistent lecturer names (for example, <code>L3_prop_logic_v2_FINAL.pptx</code> &rarr; <code>W02 - Lecture 03 - Prop Logic.pdf</code>) while leaving code and data file names untouched so scripts keep working.</li>
-          <li><strong>Leaves your edits alone:</strong> Runs once a day at your chosen morning time (default <code>08:00</code>, with automatic wake catch-up) and only adds new materials, so your annotations and notes are never overwritten.</li>
+          <li>
+            <div class="row root">
+              <svg class="ico-root" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2" /></svg>
+              <span>UCL_Moodle_Sync</span>
+            </div>
+            <ul class="group">
+              <li>
+                <div class="row folder">
+                  <svg class="ico-folder" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2" /></svg>
+                  <span>2026-27</span>
+                </div>
+                <ul class="group">
+                  <li>
+                    <div class="row folder">
+                      <svg class="ico-folder" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" /></svg>
+                      <span>BASC0047 - Machine Reasoning</span>
+                    </div>
+                    <ul class="group">
+                      <li>
+                        <div class="row folder">
+                          <svg class="ico-folder" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" /></svg>
+                          <span>01 Lectures</span>
+                        </div>
+                        <ul class="group">
+                          <li>
+                            <div class="row file">
+                              <svg class="ico-file" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" /><path d="M14 2v4a2 2 0 0 0 2 2h4" /></svg>
+                              <span>W01 - Lecture 01.pdf</span>
+                            </div>
+                          </li>
+                          <li>
+                            <div class="row file">
+                              <svg class="ico-file" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" /><path d="M14 2v4a2 2 0 0 0 2 2h4" /></svg>
+                              <span>W02 - Lecture 03 - Prop Logic.pdf</span>
+                              <span class="pdf-tag">PDF</span>
+                            </div>
+                          </li>
+                        </ul>
+                      </li>
+                      <li>
+                        <div class="row folder">
+                          <svg class="ico-folder" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" /></svg>
+                          <span>02 Readings</span>
+                        </div>
+                        <ul class="group">
+                          <li>
+                            <div class="row file">
+                              <svg class="ico-file" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" /><path d="M14 2v4a2 2 0 0 0 2 2h4" /></svg>
+                              <span>W01 - Russell Norvig Ch1.pdf</span>
+                            </div>
+                          </li>
+                        </ul>
+                      </li>
+                      <li>
+                        <div class="row folder">
+                          <svg class="ico-folder" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" /></svg>
+                          <span>03 Labs &amp; Data</span>
+                        </div>
+                        <ul class="group">
+                          <li>
+                            <div class="row folder">
+                              <svg class="ico-folder" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" /></svg>
+                              <span>Week 01 - Foundations</span>
+                            </div>
+                            <ul class="group">
+                              <li>
+                                <div class="row file">
+                                  <svg class="ico-file" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" /><path d="M14 2v4a2 2 0 0 0 2 2h4" /><path d="M8 13h2" /><path d="M14 13h2" /><path d="M8 17h2" /><path d="M14 17h2" /></svg>
+                                  <span>dataset.csv</span>
+                                </div>
+                              </li>
+                            </ul>
+                          </li>
+                        </ul>
+                      </li>
+                      <li>
+                        <div class="row folder">
+                          <svg class="ico-folder" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" /></svg>
+                          <span>04 Assessments</span>
+                        </div>
+                        <ul class="group">
+                          <li>
+                            <div class="row folder">
+                              <svg class="ico-folder" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" /></svg>
+                              <span>Coursework 1</span>
+                            </div>
+                            <ul class="group">
+                              <li>
+                                <div class="row file">
+                                  <svg class="ico-file" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" /><path d="M14 2v4a2 2 0 0 0 2 2h4" /></svg>
+                                  <span>CW1 Brief.pdf</span>
+                                </div>
+                              </li>
+                            </ul>
+                          </li>
+                        </ul>
+                      </li>
+                    </ul>
+                  </li>
+                </ul>
+              </li>
+              <li>
+                <div class="row folder">
+                  <svg class="ico-folder" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" /></svg>
+                  <span>99 Department &amp; Hubs</span>
+                </div>
+                <ul class="group">
+                  <li>
+                    <div class="row folder">
+                      <svg class="ico-folder" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" /></svg>
+                      <span>PALS Student Hub</span>
+                    </div>
+                    <ul class="group">
+                      <li>
+                        <div class="row file">
+                          <svg class="ico-file" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" /><path d="M14 2v4a2 2 0 0 0 2 2h4" /></svg>
+                          <span>Student Handbook.pdf</span>
+                        </div>
+                      </li>
+                    </ul>
+                  </li>
+                </ul>
+              </li>
+            </ul>
+          </li>
         </ul>
-        <pre>UCL_Moodle_Sync/
-├── 2026-27/
-│   └── BASC0047 - Machine Reasoning/
-│       ├── 00 Course Info/Module Syllabus.pdf
-│       ├── 01 Lectures/W01 - Lecture 01.pdf
-│       ├── 02 Readings/W01 - Chapter 01 - Russell Norvig.pdf
-│       ├── 03 Labs &amp; Data/Week 01 - Foundations/experiment_data.csv
-│       └── 04 Assessments/Coursework 1/CW1 Brief.pdf
-└── 99 Department &amp; Hubs/
-    └── PALS Student Hub/Student Handbook.pdf</pre>
-      </section>
+      </div>
 
-      <section class="card">
-        <h2>How it works</h2>
-        <ol>
-          <li><strong>Install CourseSync</strong> in Microsoft Edge (or load the unpacked build in Chrome, Brave, or Whale).</li>
-          <li><strong>Sign in to UCL Moodle as usual</strong> at <code>https://moodle.ucl.ac.uk</code>. CourseSync uses your active browser session and never asks for or stores your UCL password.</li>
-          <li><strong>Choose where files go:</strong> your browser&rsquo;s <code>Downloads/UCL_Moodle_Sync/</code> folder (default), any local folder you pick via the File System Access API, or an optional Google Drive folder.</li>
-          <li><strong>Sync automatically:</strong> Click <em>Sync Now</em> whenever you want an immediate update, or leave the daily morning schedule running quietly in the background.</li>
-        </ol>
-      </section>
+      <h2>How it works</h2>
+      <ol>
+        <li>Install CourseSync in Microsoft Edge (or load the unpacked build in Chrome, Brave, or Whale).</li>
+        <li>Sign in to <code>moodle.ucl.ac.uk</code> normally. CourseSync uses your existing browser session and never asks for your password.</li>
+        <li>Save to <code>Downloads/UCL_Moodle_Sync</code> by default, pick any local folder, or optionally connect Google Drive.</li>
+        <li>Click <em>Sync Now</em> anytime or leave the daily morning schedule (default <code>08:00</code>, with automatic wake catch-up) running quietly. Active courses sync automatically and uncheck once a term or year ends, while your own edits are left alone.</li>
+      </ol>
 
-      <section class="card">
-        <h2>Privacy &amp; Google Drive</h2>
-        <p style="margin-top: 0">
-          CourseSync runs entirely in your browser. There is no CourseSync server, no analytics, and
-          no tracking. Files move directly from UCL Moodle (and Blackboard Ally when enabled) to your
-          device or your own Google Drive.
-        </p>
-        <ul>
-          <li><strong>Minimal Google Drive access (<code>drive.file</code>):</strong> Connecting Google Drive is optional. CourseSync requests only the non-sensitive <code>https://www.googleapis.com/auth/drive.file</code> scope, which limits access strictly to folders and files created by CourseSync or chosen by you in Google Picker.</li>
-          <li><strong>Easy disconnect:</strong> Click <em>Disconnect</em> inside CourseSync Settings &rarr; Storage at any time to clear and revoke the OAuth token, or remove access from your Google Account settings.</li>
-        </ul>
-        <div class="callout">
-          <strong>Google API Services User Data Policy:</strong> CourseSync&rsquo;s use and transfer
-          to any other app of information received from Google APIs adheres to the
-          <a href="https://developers.google.com/terms/api-services-user-data-policy" target="_blank" rel="noopener noreferrer">
-            Google API Services User Data Policy
-          </a>, including the Limited Use requirements. See our
-          <a href="https://coursesync.me/privacy.html">Privacy Policy</a> for full details.
-        </div>
-      </section>
+      <h2>Privacy and Google Drive</h2>
+      <p>
+        CourseSync runs entirely in your browser with no backend server, no analytics, and no
+        tracking. Connecting Google Drive is optional and requests only the non-sensitive
+        <code>https://www.googleapis.com/auth/drive.file</code> scope, limiting access strictly to
+        folders and files created by CourseSync or chosen by you in Google Picker. You can
+        disconnect anytime from Settings.
+      </p>
+      <p>
+        CourseSync for UCL Moodle (Unofficial)&rsquo;s use and transfer to any other app of
+        information received from Google APIs will adhere to the
+        <a href="https://developers.google.com/terms/api-services-user-data-policy" target="_blank" rel="noopener noreferrer">Google API Services User Data Policy</a>,
+        including the Limited Use requirements. See the
+        <a href="https://coursesync.me/privacy.html">Privacy Policy</a> for details.
+      </p>
 
-      <section class="card">
-        <h2>Disclaimer &amp; contact</h2>
-        <p style="margin-top: 0">
-          <strong>CourseSync for UCL Moodle (Unofficial)</strong> is an independent, open-source
-          student project developed by Kyubin Yun under the MIT License. It is <strong>not</strong>
-          affiliated with, endorsed by, or supported by University College London (UCL), Moodle Pty
-          Ltd, Anthology / Blackboard Ally, or Google LLC.
-        </p>
-        <p style="margin-bottom: 0">
-          Questions or bug reports: <a href="mailto:canadaofbin@gmail.com">canadaofbin@gmail.com</a>
-          &middot;
-          <a href="https://github.com/canadaofbin-netizen/coursesync-ucl-moodle/issues" target="_blank" rel="noopener noreferrer">GitHub Issues</a>
-        </p>
-      </section>
+      <h2>Disclaimer</h2>
+      <p>
+        CourseSync for UCL Moodle (Unofficial) is an independent open-source student project under
+        the MIT License. It is not affiliated with, endorsed by, or supported by University College
+        London (UCL), Moodle Pty Ltd, Blackboard Ally, or Google LLC. Bug reports and questions are
+        welcome on
+        <a href="https://github.com/canadaofbin-netizen/coursesync-ucl-moodle/issues" target="_blank" rel="noopener noreferrer">GitHub Issues</a>.
+      </p>
 
       <footer>
-        <span>&copy; 2026 CourseSync for UCL Moodle (Unofficial)</span>
+        <span>CourseSync for UCL Moodle (Unofficial)</span>
         <span>
           <a href="https://coursesync.me/demo/">Demo</a> &middot;
-          <a href="https://coursesync.me/privacy.html">Privacy Policy</a> &middot;
+          <a href="https://coursesync.me/privacy.html">Privacy</a> &middot;
           <a href="https://coursesync.me/terms.html">Terms</a> &middot;
-          <a href="mailto:canadaofbin@gmail.com">Contact</a>
+          <a href="https://github.com/canadaofbin-netizen/coursesync-ucl-moodle/issues" target="_blank" rel="noopener noreferrer">Issues</a>
         </span>
       </footer>
     </main>

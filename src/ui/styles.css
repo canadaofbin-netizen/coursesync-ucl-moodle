@@ -516,17 +516,17 @@ summary:focus-visible,
   margin-left: 6px;
 }
 
-/* Live folder tree preview (Files tab) */
+/* Live Finder-style folder preview (Files tab) */
 .folder-preview {
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  background: var(--surface-subtle);
-  padding: 10px 12px;
-  max-height: 360px;
+  background: var(--surface);
+  padding: 8px 10px;
+  max-height: 380px;
   overflow: auto;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 11.5px;
-  line-height: 1.55;
+  font-family: inherit;
+  font-size: 12.5px;
+  line-height: 1.4;
 }
 
 .tree-root,
@@ -537,32 +537,70 @@ summary:focus-visible,
 }
 
 .tree-group {
-  margin-left: 6px;
+  margin-left: 11px;
   padding-left: 12px;
-  border-left: 1px solid var(--border-strong);
+  border-left: 1px solid #ececef;
+}
+
+.tree-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 3px 6px;
+  border-radius: 4px;
+  min-width: 0;
+}
+
+.tree-row:hover {
+  background: var(--surface-hover);
+}
+
+.tree-row-root {
+  font-weight: 600;
+}
+
+.finder-icon {
+  flex-shrink: 0;
+}
+
+.finder-icon-root {
+  color: #8432d6;
+}
+
+.finder-icon-folder {
+  color: #71717a;
+}
+
+.finder-icon-file {
+  color: #a1a1aa;
 }
 
 .tree-label {
   white-space: nowrap;
 }
 
-.tree-folder > .tree-label {
+.tree-folder > .tree-row > .tree-label {
   color: var(--text);
+  font-weight: 500;
+}
+
+.tree-folder > .tree-row-root > .tree-label {
   font-weight: 600;
 }
 
-.tree-file > .tree-label {
-  color: var(--text);
+.tree-file > .tree-row > .tree-label {
+  color: #3f3f46;
 }
 
 .tree-tag {
-  margin-left: 6px;
+  margin-left: 2px;
   padding: 0 5px;
   border-radius: 4px;
   font-size: 10.5px;
   background: var(--tag-bg);
   color: var(--tag-text);
-  font-weight: 400;
+  font-weight: 500;
+  flex-shrink: 0;
 }
 
 .muted {
