@@ -232,6 +232,8 @@ export interface CourseSyncSummary {
   courseCode: string;
   courseTitle: string;
   newFilesCount: number;
+  /** Relative paths of files written for this course in the latest run (capped for compact session storage). */
+  files?: string[];
 }
 
 export interface SyncProgressState {

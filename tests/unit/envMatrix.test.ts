@@ -440,7 +440,7 @@ describe('Multi-Environment Matrix — Storage Modes, Presets, Browsers, OS, and
     };
 
     try {
-      // 1. Day-0 Quiet Schedule Line + Privacy link
+      // 1. Day-0 Quiet Schedule Line (Privacy Policy lives cleanly inside Settings)
       await act(async () => {
         root.render(React.createElement(PopupApp));
       });
@@ -448,8 +448,7 @@ describe('Multi-Environment Matrix — Storage Modes, Presets, Browsers, OS, and
         await Promise.resolve();
       });
       expect(container.textContent).toContain('Scheduled daily at');
-      expect(container.textContent).toContain('Privacy');
-      expect(container.querySelector('a[href*="privacy.html"]')).not.toBeNull();
+      expect(container.textContent).not.toContain('Privacy');
 
       // 2. Drive Reconnect Banner in Popup
       mockProgress = { ...INITIAL_PROGRESS, status: 'needs_google_auth' as unknown as 'idle', lastSuccessAt: null };

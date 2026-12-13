@@ -495,9 +495,17 @@ export function installDemoChromeMock(onOpenOptions: () => void): DemoController
       let skippedCount = 0;
       let bytes = 0;
       const recent: SyncProgressState['recentFiles'] = [];
-      const courseCounts = new Map<number, { courseCode: string; courseTitle: string; newFilesCount: number }>();
+      const courseCounts = new Map<
+        number,
+        { courseCode: string; courseTitle: string; newFilesCount: number; files: string[] }
+      >();
       for (const c of enabledCourses) {
-        courseCounts.set(c.id, { courseCode: c.primaryCode, courseTitle: c.cleanTitle, newFilesCount: 0 });
+        courseCounts.set(c.id, {
+          courseCode: c.primaryCode,
+          courseTitle: c.cleanTitle,
+          newFilesCount: 0,
+          files: [],
+        });
       }
 
       for (let i = 0; i < planned.length; i++) {
@@ -520,6 +528,8 @@ export function installDemoChromeMock(onOpenOptions: () => void): DemoController
           if (p.relPath) {
             bytes += p.sample.bytes;
             upsertVirtual({ path: p.relPath, bytes: p.sample.bytes, kind: 'original' });
+            const summary = courseCounts.get(p.course.id);
+            if (summary && !summary.files.includes(p.relPath)) summary.files.push(p.relPath);
             recent.unshift({
               path: p.relPath,
               bytes: p.sample.bytes,
@@ -533,6 +543,8 @@ export function installDemoChromeMock(onOpenOptions: () => void): DemoController
             const allyBytes = Math.round(p.sample.bytes * 0.14);
             bytes += allyBytes;
             upsertVirtual({ path: p.allyRelPath, bytes: allyBytes, kind: 'ally_pdf' });
+            const summary = courseCounts.get(p.course.id);
+            if (summary && !summary.files.includes(p.allyRelPath)) summary.files.push(p.allyRelPath);
             recent.unshift({
               path: p.allyRelPath,
               bytes: allyBytes,

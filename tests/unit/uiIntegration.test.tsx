@@ -112,7 +112,7 @@ describe('PopupApp & OptionsApp UI integration', () => {
     expect(container.querySelectorAll('[role="tab"]').length).toBe(5);
     expect(container.querySelectorAll('[role="radio"]').length).toBeGreaterThanOrEqual(3);
 
-    // Switch to Files tab and confirm the clean built-in folder preview + 2 toggles
+    // Switch to Files tab and confirm the single clean toggle + live folder preview
     const orgTab = Array.from(container.querySelectorAll('button')).find(
       (b) => b.textContent?.trim() === 'Files'
     );
@@ -121,7 +121,7 @@ describe('PopupApp & OptionsApp UI integration', () => {
     });
     expect(container.textContent).toContain('Folder structure');
     expect(container.textContent).toContain('Keep original slides (.pptx / .docx) alongside PDF');
-    expect(container.textContent).toContain('Group courses by term');
+    expect(container.textContent).not.toContain('Group courses by term');
     expect(container.querySelector('[role="tree"]')).not.toBeNull();
     expect(container.textContent).not.toContain('Clean Moodle mirror');
     expect(container.textContent).not.toContain('UCL strict');
@@ -308,12 +308,13 @@ describe('OptionsApp Files & Courses tabs (smart hierarchy, file format, preview
     container.remove();
   });
 
-  it('Files tab shows live folder preview and only 2 toggles (keep original slides + group by term)', async () => {
+  it('Files tab shows live folder preview and only 1 safe toggle (keep original slides)', async () => {
     await render('Files');
 
     expect(container.querySelector('[role="tree"]')).not.toBeNull();
-    expect(container.querySelectorAll('#panel-organization input[type="checkbox"]').length).toBe(2);
+    expect(container.querySelectorAll('#panel-organization input[type="checkbox"]').length).toBe(1);
     expect(container.textContent).not.toContain('Recommended');
+    expect(container.textContent).not.toContain('Group courses by term');
     expect(container.textContent).not.toContain('Readings layout');
     expect(container.textContent).not.toContain('Candidate number');
 
@@ -338,23 +339,9 @@ describe('OptionsApp Files & Courses tabs (smart hierarchy, file format, preview
     });
     expect(savedPatches()).toContainEqual({ fileFormatMode: 'pdf_unified' });
     expect(previewText()).not.toContain('.pptx');
-
-    const groupByTerm = checkboxByLabel('Group courses by term');
-    expect(groupByTerm?.checked).toBe(false);
-    await act(async () => {
-      groupByTerm!.click();
-    });
-    expect(savedPatches()).toContainEqual({ yearGrouping: 'year_and_term' });
-    expect(previewText()).toContain('Term 1');
-
-    await act(async () => {
-      groupByTerm!.click();
-    });
-    expect(savedPatches()).toContainEqual({ yearGrouping: 'academic_year' });
-    expect(previewText()).not.toContain('Term 1');
   });
 
-  it('Courses tab shows a clean checklist grouped by year/hubs with zero Group/Year dropdown clutter', async () => {
+  it('Courses tab shows a clean checklist grouped by year/hubs with zero dropdown clutter', async () => {
     mockConfig = {
       ...DEFAULT_CONFIG,
       yearGrouping: 'academic_year',
@@ -380,9 +367,7 @@ describe('OptionsApp Files & Courses tabs (smart hierarchy, file format, preview
     };
     await render('Courses');
 
-    expect(container.querySelector('select[aria-label="Category for BASC0047"]')).toBeNull();
-    expect(container.querySelector('select[aria-label="Academic year for BASC0047"]')).toBeNull();
-    expect(container.querySelector('select[aria-label="Term for BASC0047"]')).toBeNull();
+    expect(container.querySelectorAll('#panel-courses select').length).toBe(0);
     expect(Array.from(container.querySelectorAll('th')).map((th) => th.textContent)).toEqual([
       'Sync',
       'Code',
@@ -410,59 +395,9 @@ describe('OptionsApp Files & Courses tabs (smart hierarchy, file format, preview
       pref: { enabled: false },
     });
   });
-
-  it('Courses tab shows Term selector only when Group courses by term is enabled', async () => {
-    mockConfig = {
-      ...DEFAULT_CONFIG,
-      yearGrouping: 'year_and_term',
-      discoveredCourses: [
-        demoCourse({}),
-        demoCourse({
-          id: 2,
-          primaryCode: 'COMP0002',
-          codes: ['COMP0002'],
-          cleanTitle: 'Principles of Programming',
-          academicYear: '25/26',
-          term: null,
-        }),
-      ],
-      coursePreferences: {},
-    };
-    await render('Courses');
-
-    const termSelect = container.querySelector<HTMLSelectElement>('select[aria-label="Term for BASC0047"]');
-    expect(termSelect).not.toBeNull();
-    expect(Array.from(termSelect!.options).map((o) => o.textContent)).toEqual([
-      'Auto (Term 1)',
-      'Term 1',
-      'Term 2',
-      'Term 3',
-      'Full Year',
-    ]);
-
-    await act(async () => {
-      termSelect!.value = 'term_2';
-      termSelect!.dispatchEvent(new Event('change', { bubbles: true }));
-    });
-    expect(sentMessages).toContainEqual({
-      type: 'UI_SET_COURSE_PREF',
-      courseId: 1,
-      pref: { termOverride: 'term_2' },
-    });
-
-    await act(async () => {
-      termSelect!.value = '';
-      termSelect!.dispatchEvent(new Event('change', { bubbles: true }));
-    });
-    expect(sentMessages).toContainEqual({
-      type: 'UI_SET_COURSE_PREF',
-      courseId: 1,
-      pref: { termOverride: null },
-    });
-  });
 });
 
-describe('PopupApp single action & per-course summary', () => {
+describe('PopupApp single action & expandable per-course summary', () => {
   let container: HTMLDivElement;
   let root: Root;
 
@@ -473,7 +408,7 @@ describe('PopupApp single action & per-course summary', () => {
     container.remove();
   });
 
-  it('shows only Sync Now (no Scan Preview) and 1 clean row per synced course without file sizes', async () => {
+  it('omits Privacy from popup, shows only Sync Now, and expands/collapses synced files per course (capped at 5)', async () => {
     (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     container = document.createElement('div');
     document.body.appendChild(container);
@@ -489,12 +424,26 @@ describe('PopupApp single action & per-course summary', () => {
                 ...INITIAL_PROGRESS,
                 status: 'up_to_date',
                 mode: 'sync',
-                newFilesCount: 3,
+                newFilesCount: 7,
                 bytesDownloaded: 5_242_880,
                 lastSuccessAt: Date.now(),
                 courseSummaries: [
-                  { courseId: 104, courseCode: 'PALSTUT2', courseTitle: 'Support Hub', newFilesCount: 0 },
-                  { courseId: 101, courseCode: 'BASC0047', courseTitle: 'Machine Reasoning', newFilesCount: 3 },
+                  { courseId: 104, courseCode: 'PALSTUT2', courseTitle: 'Support Hub', newFilesCount: 0, files: [] },
+                  {
+                    courseId: 101,
+                    courseCode: 'BASC0047',
+                    courseTitle: 'Machine Reasoning',
+                    newFilesCount: 7,
+                    files: [
+                      '2026-27/BASC0047/01 Lectures/Lecture 01.pdf',
+                      '2026-27/BASC0047/01 Lectures/Lecture 02.pdf',
+                      '2026-27/BASC0047/02 Readings/Paper A.pdf',
+                      '2026-27/BASC0047/02 Readings/Paper B.pdf',
+                      '2026-27/BASC0047/03 Labs & Data/lab1.R',
+                      '2026-27/BASC0047/04 Assessments/CW1.pdf',
+                      '2026-27/BASC0047/04 Assessments/Rubric.pdf',
+                    ],
+                  },
                 ],
               },
               nextScheduledAt: null,
@@ -513,18 +462,39 @@ describe('PopupApp single action & per-course summary', () => {
     const text = container.textContent ?? '';
     expect(text).toContain('Sync Now');
     expect(text).not.toContain('Scan Preview');
+    expect(text).not.toContain('Privacy');
     expect(text).toContain('Synced courses');
-    expect(text).toContain('3 new files');
+    expect(text).toContain('7 new files');
     expect(text).not.toContain('MB');
     expect(text).not.toContain('KB');
 
-    const rows = Array.from(container.querySelectorAll('.file-list li')).map((li) => li.textContent ?? '');
-    expect(rows.length).toBe(2);
-    // Courses with new files are sorted first
-    expect(rows[0]).toContain('BASC0047');
-    expect(rows[0]).toContain('Machine Reasoning');
-    expect(rows[0]).toContain('3 new');
-    expect(rows[1]).toContain('PALSTUT2');
-    expect(rows[1]).toContain('Up to date');
+    // Only the course with new files is an expandable button; Up to date row is static
+    const expandBtns = container.querySelectorAll<HTMLButtonElement>('.course-row-btn');
+    expect(expandBtns.length).toBe(1);
+    expect(expandBtns[0].textContent).toContain('BASC0047');
+    expect(expandBtns[0].textContent).toContain('7 new');
+    expect(expandBtns[0].getAttribute('aria-expanded')).toBe('false');
+    expect(container.querySelector('.course-sublist')).toBeNull();
+
+    // Expand -> shows first 5 basenames + "+2 more"
+    await act(async () => {
+      expandBtns[0].click();
+    });
+    expect(expandBtns[0].getAttribute('aria-expanded')).toBe('true');
+    const subItems = Array.from(container.querySelectorAll('.course-sublist li')).map((li) => li.textContent);
+    expect(subItems).toEqual([
+      'Lecture 01.pdf',
+      'Lecture 02.pdf',
+      'Paper A.pdf',
+      'Paper B.pdf',
+      'lab1.R',
+      '+2 more',
+    ]);
+
+    // Click again -> collapses
+    await act(async () => {
+      expandBtns[0].click();
+    });
+    expect(container.querySelector('.course-sublist')).toBeNull();
   });
 });

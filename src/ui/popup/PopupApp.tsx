@@ -1,9 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Loader2 } from 'lucide-react';
+import { ChevronDown, ChevronRight, Loader2 } from 'lucide-react';
 import {
   DEFAULT_CONFIG,
   INITIAL_PROGRESS,
-  PRIVACY_POLICY_URL,
   STORAGE_KEYS,
 } from '../../shared/constants';
 import { sendUiMessage } from '../../shared/messaging';
@@ -32,6 +31,13 @@ function formatTime(ts: number | null): string {
   });
 }
 
+const MAX_EXPANDED_FILES = 5;
+
+function basenameOf(relPath: string): string {
+  const parts = relPath.split('/').filter(Boolean);
+  return parts.pop() || relPath;
+}
+
 function deriveCourseSummaries(progress: SyncProgressState): CourseSyncSummary[] {
   if (progress.courseSummaries && progress.courseSummaries.length > 0) {
     return [...progress.courseSummaries].sort((a, b) => {
@@ -41,17 +47,20 @@ function deriveCourseSummaries(progress: SyncProgressState): CourseSyncSummary[]
     });
   }
   if (!progress.recentFiles.length) return [];
-  const counts = new Map<string, number>();
+  const grouped = new Map<string, string[]>();
   for (const f of progress.recentFiles) {
     const codeMatch = f.path.match(/\b([A-Z]{3,5}\d{3,4}[A-Z]?|PALSTUT\d+)\b/);
     const key = codeMatch ? codeMatch[1] : f.path.split('/').filter(Boolean)[0] ?? 'Synced';
-    counts.set(key, (counts.get(key) ?? 0) + 1);
+    const list = grouped.get(key) ?? [];
+    if (!list.includes(f.path)) list.push(f.path);
+    grouped.set(key, list);
   }
-  return Array.from(counts.entries()).map(([code, count], idx) => ({
+  return Array.from(grouped.entries()).map(([code, files], idx) => ({
     courseId: -(idx + 1),
     courseCode: code,
     courseTitle: code,
-    newFilesCount: count,
+    newFilesCount: files.length,
+    files,
   }));
 }
 
@@ -145,6 +154,7 @@ export const PopupApp: React.FC = () => {
   const [nextScheduledAt, setNextScheduledAt] = useState<number | null>(null);
   const [hydrated, setHydrated] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [expandedCourseId, setExpandedCourseId] = useState<number | null>(null);
   const [notice, setNotice] = useState<{ kind: 'warn' | 'danger'; text: string } | null>(null);
   const configReqRef = useRef(0);
   const progressReqRef = useRef(0);
@@ -522,7 +532,7 @@ export const PopupApp: React.FC = () => {
         </div>
       )}
 
-      {/* Synced Courses Summary (1 crisp row per course) */}
+      {/* Synced Courses Summary (1 crisp row per course, expandable for courses with new files) */}
       {!isRunning && courseRows.length > 0 ? (
         <div className="col" style={{ gap: 5 }}>
           <div className="row-between">
@@ -531,32 +541,80 @@ export const PopupApp: React.FC = () => {
               {totalNew > 0 ? `${totalNew} new file${totalNew === 1 ? '' : 's'}` : 'Up to date'}
             </span>
           </div>
-          <ul className="file-list">
-            {courseRows.map((c) => (
-              <li
-                key={c.courseId}
-                title={
-                  c.courseTitle && c.courseTitle !== c.courseCode
-                    ? `${c.courseCode} — ${c.courseTitle}`
-                    : c.courseCode
-                }
-              >
-                <span className="truncate">
-                  <span className="mono" style={{ fontWeight: 500 }}>
-                    {c.courseCode}
-                  </span>
-                  {c.courseTitle && c.courseTitle !== c.courseCode ? (
-                    <span className="muted"> · {c.courseTitle}</span>
-                  ) : null}
-                </span>
-                <span
-                  className={`tnum${c.newFilesCount === 0 ? ' muted' : ''}`}
-                  style={{ flexShrink: 0, fontWeight: c.newFilesCount > 0 ? 500 : 400 }}
-                >
-                  {c.newFilesCount > 0 ? `${c.newFilesCount} new` : 'Up to date'}
-                </span>
-              </li>
-            ))}
+          <ul className="course-summary-list">
+            {courseRows.map((c) => {
+              const files = c.files ?? [];
+              const expandable = c.newFilesCount > 0 && files.length > 0;
+              const isExpanded = expandable && expandedCourseId === c.courseId;
+              const labelTitle =
+                c.courseTitle && c.courseTitle !== c.courseCode
+                  ? `${c.courseCode} — ${c.courseTitle}`
+                  : c.courseCode;
+              const visibleFiles = files.slice(0, MAX_EXPANDED_FILES);
+              const overflowCount = Math.max(files.length, c.newFilesCount) - visibleFiles.length;
+
+              return (
+                <li key={c.courseId}>
+                  {expandable ? (
+                    <button
+                      type="button"
+                      className="course-row-btn"
+                      aria-expanded={isExpanded}
+                      title={labelTitle}
+                      onClick={() =>
+                        setExpandedCourseId((prev) => (prev === c.courseId ? null : c.courseId))
+                      }
+                    >
+                      <span className="truncate">
+                        <span className="mono" style={{ fontWeight: 500 }}>
+                          {c.courseCode}
+                        </span>
+                        {c.courseTitle && c.courseTitle !== c.courseCode ? (
+                          <span className="muted"> · {c.courseTitle}</span>
+                        ) : null}
+                      </span>
+                      <span className="course-row-meta tnum">
+                        {c.newFilesCount} new
+                        {isExpanded ? (
+                          <ChevronDown size={13} aria-hidden="true" />
+                        ) : (
+                          <ChevronRight size={13} aria-hidden="true" />
+                        )}
+                      </span>
+                    </button>
+                  ) : (
+                    <div className="course-row-static" title={labelTitle}>
+                      <span className="truncate">
+                        <span className="mono" style={{ fontWeight: 500 }}>
+                          {c.courseCode}
+                        </span>
+                        {c.courseTitle && c.courseTitle !== c.courseCode ? (
+                          <span className="muted"> · {c.courseTitle}</span>
+                        ) : null}
+                      </span>
+                      <span
+                        className={`tnum${c.newFilesCount === 0 ? ' muted' : ''}`}
+                        style={{ flexShrink: 0, fontWeight: c.newFilesCount > 0 ? 500 : 400 }}
+                      >
+                        {c.newFilesCount > 0 ? `${c.newFilesCount} new` : 'Up to date'}
+                      </span>
+                    </div>
+                  )}
+                  {isExpanded && (
+                    <ul className="course-sublist" aria-label={`New files in ${c.courseCode}`}>
+                      {visibleFiles.map((filePath) => (
+                        <li key={filePath} className="truncate" title={filePath}>
+                          {basenameOf(filePath)}
+                        </li>
+                      ))}
+                      {overflowCount > 0 && (
+                        <li className="muted">+{overflowCount} more</li>
+                      )}
+                    </ul>
+                  )}
+                </li>
+              );
+            })}
           </ul>
         </div>
       ) : hasSyncSummary ? (
@@ -567,19 +625,9 @@ export const PopupApp: React.FC = () => {
         </div>
       ) : null}
 
-      <footer className="row-between muted popup-footer-bar">
-        <span className="tnum">
-          {progress.lastSuccessAt ? `Last: ${formatTime(progress.lastSuccessAt)} · ` : ''}
-          Next: {config.scheduleEnabled ? formatTime(nextScheduledAt) : 'Off'}
-        </span>
-        <a
-          href={PRIVACY_POLICY_URL}
-          target="_blank"
-          rel="noopener noreferrer"
-          style={{ textDecoration: 'none' }}
-        >
-          Privacy
-        </a>
+      <footer className="muted popup-footer-bar tnum">
+        {progress.lastSuccessAt ? `Last: ${formatTime(progress.lastSuccessAt)} · ` : ''}
+        Next: {config.scheduleEnabled ? formatTime(nextScheduledAt) : 'Off'}
       </footer>
     </main>
   );

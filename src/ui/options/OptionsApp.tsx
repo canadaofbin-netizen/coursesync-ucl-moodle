@@ -17,15 +17,10 @@ import {
 } from '../../shared/db';
 import { sendUiMessage } from '../../shared/messaging';
 import { mergeCoursePreference } from '../../shared/configMigration';
-import {
-  resolveAcademicYearFolder,
-  resolveCourseTerm,
-  termFolderName,
-} from '../../core/smartHierarchy';
+import { resolveAcademicYearFolder } from '../../core/smartHierarchy';
 import { FolderTreePreview } from './FolderTreePreview';
 import type {
   CoursePreference,
-  CourseTerm,
   DiscoveredCourse,
   SyncConfig,
   SyncLogEntry,
@@ -94,13 +89,6 @@ function radioKeyHandler(onActivate: () => void) {
   };
 }
 
-const TERM_CHOICES: Array<{ value: CourseTerm; label: string }> = [
-  { value: 'term_1', label: 'Term 1' },
-  { value: 'term_2', label: 'Term 2' },
-  { value: 'term_3', label: 'Term 3' },
-  { value: 'full_year', label: 'Full Year' },
-];
-
 /** `2026-27` folder -> `26/27`; null when unparseable. */
 function folderYearToShort(folder: string): string | null {
   const m = folder.match(/^20(\d{2})-(\d{2})$/);
@@ -112,22 +100,6 @@ function safeDetectedYear(course: DiscoveredCourse, nowMs: number): string | nul
     return folderYearToShort(resolveAcademicYearFolder(course, undefined, nowMs)) ?? course.academicYear;
   } catch {
     return course.academicYear;
-  }
-}
-
-function safeDetectedTerm(course: DiscoveredCourse): CourseTerm | null {
-  try {
-    return resolveCourseTerm(course, undefined);
-  } catch {
-    return course.term ?? null;
-  }
-}
-
-function termLabel(term: CourseTerm): string {
-  try {
-    return termFolderName(term);
-  } catch {
-    return TERM_CHOICES.find((t) => t.value === term)?.label ?? term;
   }
 }
 
@@ -585,7 +557,6 @@ export const OptionsApp: React.FC = () => {
 
   const isSmart = config.namingPreset === 'smart_hierarchy';
   const isStrict = config.namingPreset === 'ucl_strict';
-  const showTerm = isSmart && config.yearGrouping === 'year_and_term';
   const nowMs = Date.now();
 
   // Group discovered courses by where their folder actually lands (Support hubs separate from academic years)
@@ -1249,15 +1220,12 @@ export const OptionsApp: React.FC = () => {
                         <th style={{ width: 36 }}>Sync</th>
                         <th style={{ width: 105 }}>Code</th>
                         <th>Course</th>
-                        {showTerm && <th style={{ width: 120 }}>Term</th>}
                       </tr>
                     </thead>
                     <tbody>
                       {list.map((c) => {
                         const pref = config.coursePreferences[c.id];
                         const enabled = pref ? pref.enabled : c.isInProgress;
-                        const cat = pref?.categoryOverride ?? c.categoryType;
-                        const detectedTerm = showTerm ? safeDetectedTerm(c) : null;
                         return (
                           <tr key={c.id}>
                             <td>
@@ -1270,36 +1238,6 @@ export const OptionsApp: React.FC = () => {
                             </td>
                             <td className="mono">{c.primaryCode}</td>
                             <td>{c.cleanTitle}</td>
-                            {showTerm && (
-                              <td>
-                                {cat === 'support' ? (
-                                  <span className="muted">&mdash;</span>
-                                ) : (
-                                  <select
-                                    className="select select-ghost"
-                                    aria-label={`Term for ${c.primaryCode}`}
-                                    style={{ padding: '3px 6px', width: 110, fontSize: 12 }}
-                                    value={pref?.termOverride ?? ''}
-                                    onChange={(e) =>
-                                      void saveCoursePrefs({
-                                        [c.id]: {
-                                          termOverride: (e.target.value || null) as CourseTerm | null,
-                                        },
-                                      })
-                                    }
-                                  >
-                                    <option value="">
-                                      {detectedTerm ? `Auto (${termLabel(detectedTerm)})` : 'Auto'}
-                                    </option>
-                                    {TERM_CHOICES.map((t) => (
-                                      <option key={t.value} value={t.value}>
-                                        {t.label}
-                                      </option>
-                                    ))}
-                                  </select>
-                                )}
-                              </td>
-                            )}
                           </tr>
                         );
                       })}
@@ -1321,7 +1259,7 @@ export const OptionsApp: React.FC = () => {
           className="col"
           style={{ gap: 12 }}
         >
-          <div className="card col" style={{ gap: 12 }}>
+          <div className="card col" style={{ gap: 10 }}>
             <strong>Options</strong>
 
             <div className="col" style={{ gap: 3 }}>
@@ -1341,24 +1279,6 @@ export const OptionsApp: React.FC = () => {
                 Off by default — keeps one clean PDF per lecture while code, data, and editable
                 templates stay as-is. Unmodified temporary originals may be moved to Drive Trash or
                 removed from a custom local folder once replaced.
-              </span>
-            </div>
-
-            <div className="col" style={{ gap: 3 }}>
-              <label className="row" style={{ cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={config.yearGrouping === 'year_and_term'}
-                  onChange={(e) =>
-                    void updateConfig({
-                      yearGrouping: e.target.checked ? 'year_and_term' : 'academic_year',
-                    })
-                  }
-                />
-                <span>Group courses by term</span>
-              </label>
-              <span className="muted" style={{ marginLeft: 22 }}>
-                Adds Term 1 / Term 2 / Full Year folders inside each academic year.
               </span>
             </div>
           </div>

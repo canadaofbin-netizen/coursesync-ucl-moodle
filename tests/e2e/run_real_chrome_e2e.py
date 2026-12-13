@@ -235,10 +235,10 @@ def main():
             popup.on("pageerror", lambda e: console_errors.append(f"popup pageerror: {e}"))
             popup.on("console", lambda m: console_errors.append(f"popup console.error: {m.text}") if m.type == "error" else None)
 
-            # E2E-2: Popup Day-0 Minimal UI + Privacy Link + Auto Daily Alarm
+            # E2E-2: Popup Day-0 Minimal UI (Privacy lives in Settings) + Auto Daily Alarm
             popup.goto(f"chrome-extension://{ext_id}/popup/index.html", wait_until="networkidle")
             popup.wait_for_selector("text=Scheduled daily at", timeout=8000)
-            popup.wait_for_selector("a:has-text('Privacy')", timeout=5000)
+            assert popup.locator("a:has-text('Privacy')").count() == 0, "Privacy link should live in Settings only"
             alarm_info = popup.evaluate(
                 """() => new Promise(r => chrome.alarms.get('daily-moodle-sync', a => r(a || null)))"""
             )
@@ -250,7 +250,7 @@ def main():
             popup_bg = popup.evaluate("() => getComputedStyle(document.querySelector('.popup-shell')).backgroundColor")
             assert popup_bg == "rgb(255, 255, 255)", f"Expected clean light mode popup bg rgb(255, 255, 255), got {popup_bg}"
             popup.emulate_media(color_scheme="light")
-            record("E2E-2", "Popup Minimal UI, Clean Light Mode, Privacy Link & Daily Alarm", f"alarm={alarm_info['name']}, lightBg={popup_bg}")
+            record("E2E-2", "Popup Minimal UI, Clean Light Mode & Daily Alarm", f"alarm={alarm_info['name']}, lightBg={popup_bg}")
 
             # E2E-3: Options 5 Minimal Tabs, Append-Only Default, Password-Masked Picker Key
             opts = ctx.new_page()
@@ -299,11 +299,17 @@ def main():
             prog1 = day1_state["progress"]
             assert prog1["errorCount"] == 0, f"Unexpected errors: {prog1}"
             assert prog1["allyPdfsCount"] >= 2, f"Expected Ally PDFs for DeckA + Large_12MiB_Deck, got {prog1['allyPdfsCount']}"
-            # Verify Popup displays 1 crisp per-course summary row (no file sizes)
+            # Verify Popup displays 1 crisp per-course summary row (expandable dropdown, no file sizes)
             popup.wait_for_selector("text=Synced courses", timeout=5000)
             popup_text_after = popup.locator(".popup-shell").inner_text()
             assert "BASC0047" in popup_text_after, f"Expected BASC0047 in Popup course summary: {popup_text_after}"
             assert "MB" not in popup_text_after and "KB" not in popup_text_after, f"File sizes leaked in Popup: {popup_text_after}"
+            popup.locator(".course-row-btn").first.click()
+            popup.wait_for_selector(".course-sublist li", timeout=3000)
+            sub_text = popup.locator(".course-sublist").inner_text()
+            assert "Deck B Native.pdf" in sub_text and "+2 more" in sub_text, (
+                f"Expected top 5 files + overflow in expanded course dropdown: {sub_text}"
+            )
 
             disk1 = list_disk_files(DL_DIR)
             if not disk1:

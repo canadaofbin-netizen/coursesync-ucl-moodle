@@ -656,6 +656,12 @@ export class SyncEngine {
       for (const { course, rootFolder, effectiveCategory } of targetCoursePlans) {
         if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
         const courseStartCount = progress.newFilesCount + progress.updatedFilesCount;
+        const courseFiles: string[] = [];
+        const recordCourseFile = (p: string) => {
+          if (p && !courseFiles.includes(p) && courseFiles.length < 20) {
+            courseFiles.push(p);
+          }
+        };
 
         progress.currentCourse = `${course.primaryCode} — ${course.cleanTitle}`;
         progress.currentStep = `Scanning ${course.primaryCode}...`;
@@ -877,6 +883,7 @@ export class SyncEngine {
         };
 
         const pushRecent = (path: string, bytes: number, kind: 'original' | 'ally_pdf') => {
+          recordCourseFile(path);
           progress.recentFiles = [{ path, bytes, kind, timestamp: Date.now() }, ...progress.recentFiles].slice(0, 10);
         };
 
@@ -1668,6 +1675,7 @@ export class SyncEngine {
                     createdAt: Date.now(),
                   });
                   if (!candRes.skippedExisting) {
+                    recordCourseFile(org.candidateCopyRelativePath);
                     progress.recentFiles = [
                       {
                         path: org.candidateCopyRelativePath,
@@ -2273,6 +2281,7 @@ export class SyncEngine {
 
                 progress.allyPdfsCount++;
                 progress.bytesDownloaded += pdfWrite.bytesWritten;
+                recordCourseFile(allyTargetPath);
                 progress.recentFiles = [
                   {
                     path: allyTargetPath,
@@ -2323,16 +2332,18 @@ export class SyncEngine {
           }
         }
 
-        // Record clean per-course summary for the Popup (1 row per synced course)
+        // Record clean per-course summary for the Popup (1 row per synced course + files for expandable dropdown)
         if (mode === 'sync') {
           const courseDelta = Math.max(0, progress.newFilesCount + progress.updatedFilesCount - courseStartCount);
+          const effectiveNew = courseDelta > 0 ? courseDelta : courseFiles.length;
           progress.courseSummaries = [
             ...(progress.courseSummaries ?? []),
             {
               courseId: course.id,
               courseCode: course.primaryCode,
               courseTitle: course.cleanTitle,
-              newFilesCount: courseDelta,
+              newFilesCount: effectiveNew,
+              files: courseFiles,
             },
           ];
           emit();
