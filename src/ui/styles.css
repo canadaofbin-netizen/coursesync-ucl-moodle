@@ -22,6 +22,11 @@
   --warn-bg: #fffbeb;
   --warn-border: #fde68a;
   --warn-text: #92400e;
+  --verify: #4338ca;
+  --verify-hover: #3730a3;
+  --verify-bg: #eef2ff;
+  --verify-border: #c7d2fe;
+  --verify-text: #3730a3;
   --danger: #b91c1c;
   --danger-hover: #991b1b;
   --danger-bg: #fef2f2;
@@ -188,6 +193,12 @@ summary:focus-visible,
   border-color: var(--warn-border);
 }
 
+.badge-verify {
+  background: var(--verify-bg);
+  color: var(--verify-text);
+  border-color: var(--verify-border);
+}
+
 .badge-danger {
   background: var(--danger-bg);
   color: var(--danger-text);
@@ -251,6 +262,17 @@ summary:focus-visible,
   border-color: var(--warn-hover);
 }
 
+.btn-verify {
+  background: var(--verify);
+  border-color: var(--verify);
+  color: #ffffff;
+}
+
+.btn-verify:hover:not(:disabled) {
+  background: var(--verify-hover);
+  border-color: var(--verify-hover);
+}
+
 .btn-ghost {
   background: transparent;
   border-color: transparent;
@@ -281,6 +303,12 @@ summary:focus-visible,
   background: var(--warn-bg);
   border: 1px solid var(--warn-border);
   color: var(--warn-text);
+}
+
+.alert-verify {
+  background: var(--verify-bg);
+  border: 1px solid var(--verify-border);
+  color: var(--verify-text);
 }
 
 .alert-danger {

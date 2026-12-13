@@ -97,12 +97,12 @@ function renderStatusBadge(status: SyncProgressState['status']) {
     case 'needs_login':
       return (
         <span className="badge badge-warn" role="status">
-          Sign-in required
+          Sign in
         </span>
       );
     case 'needs_verification':
       return (
-        <span className="badge badge-warn" role="status">
+        <span className="badge badge-verify" role="status">
           Verify Moodle
         </span>
       );
@@ -361,21 +361,35 @@ export const PopupApp: React.FC = () => {
         </div>
       )}
 
-      {(progress.status === 'needs_login' || progress.status === 'needs_verification') && (
+      {progress.status === 'needs_login' && (
         <div className="alert alert-warn" role="alert">
           <div>
-            <strong>
-              {progress.status === 'needs_verification'
-                ? 'UCL Moodle verification required'
-                : 'UCL Moodle sign-in required'}
-            </strong>
+            <strong>UCL Moodle sign-in required</strong>
             <div style={{ marginTop: 2 }}>
-              Sign in or complete the check on Moodle, then click Sync Now.
+              Sign in on Moodle, then click Sync Now.
             </div>
           </div>
           <button
             type="button"
             className="btn btn-warn btn-sm"
+            onClick={() => void openRecoveryTab('moodle-login')}
+          >
+            Open UCL Moodle
+          </button>
+        </div>
+      )}
+
+      {progress.status === 'needs_verification' && (
+        <div className="alert alert-verify" role="alert">
+          <div>
+            <strong>UCL Moodle verification required</strong>
+            <div style={{ marginTop: 2 }}>
+              Complete the security check on Moodle, then click Sync Now.
+            </div>
+          </div>
+          <button
+            type="button"
+            className="btn btn-verify btn-sm"
             onClick={() => void openRecoveryTab('moodle-login')}
           >
             Open UCL Moodle

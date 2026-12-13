@@ -471,7 +471,13 @@ async function updateActionBadge(progress: SyncProgressState): Promise<void> {
       progress.status === 'error'
     ) {
       await chrome.action.setBadgeText({ text: '!' });
-      await chrome.action.setBadgeBackgroundColor({ color: '#DC2626' });
+      const badgeBg =
+        progress.status === 'needs_login'
+          ? '#D97706'
+          : progress.status === 'needs_verification'
+            ? '#4338CA'
+            : '#DC2626';
+      await chrome.action.setBadgeBackgroundColor({ color: badgeBg });
       const labelMap: Record<string, string> = {
         needs_login: 'UCL Moodle sign-in required',
         needs_verification: 'UCL Moodle verification required',

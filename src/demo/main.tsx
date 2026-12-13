@@ -56,10 +56,18 @@ const DemoPlayground: React.FC = () => {
             <button className="btn btn-sm" onClick={() => demo.setScenario('day0')}>
               Empty state
             </button>
-            <button className="btn btn-sm" onClick={() => demo.setScenario('needs_login')}>
+            <button
+              className="btn btn-sm"
+              style={{ borderColor: '#fde68a', background: '#fffbeb', color: '#92400e' }}
+              onClick={() => demo.setScenario('needs_login')}
+            >
               Login expired
             </button>
-            <button className="btn btn-sm" onClick={() => demo.setScenario('needs_verification')}>
+            <button
+              className="btn btn-sm"
+              style={{ borderColor: '#c7d2fe', background: '#eef2ff', color: '#3730a3' }}
+              onClick={() => demo.setScenario('needs_verification')}
+            >
               Verification prompt
             </button>
             <a

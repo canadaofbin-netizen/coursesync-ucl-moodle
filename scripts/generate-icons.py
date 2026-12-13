@@ -8,22 +8,22 @@ STORE_DIR = os.path.join(ROOT, "docs", "store-assets")
 os.makedirs(ICONS_DIR, exist_ok=True)
 os.makedirs(STORE_DIR, exist_ok=True)
 
-INK = (24, 24, 27, 255)        # #18181b
-PLUM = (91, 33, 102, 255)      # #5b2166 (UCL-inspired deep plum)
-TILE_BG = (248, 248, 249, 255) # #f8f8f9
-TILE_RIM = (228, 228, 231, 255)# #e4e4e7
-PAGE_BG = (246, 247, 248, 255) # #f6f7f8
+INK = (17, 17, 20, 255)          # #111114 crisp jet black for entire mark
+UCL_PURPLE = (153, 59, 255, 255) # #993BFF official UCL signature bright purple
+UCL_RIM = (126, 34, 224, 255)    # #7E22E0 subtle crisp edge
+TILE_RIM = (228, 228, 231, 255)  # #e4e4e7
+PAGE_BG = (246, 247, 248, 255)   # #f6f7f8
 WHITE = (255, 255, 255, 255)
-MUTED = (113, 113, 122, 255)   # #71717a
-SUBTLE = (250, 250, 250, 255)  # #fafafa
+MUTED = (113, 113, 122, 255)     # #71717a
+SUBTLE = (250, 250, 250, 255)    # #fafafa
 
 FONT_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 FONT_REG = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 FONT_MONO = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
 
 
-def draw_ucl_slim_mark(d: ImageDraw.ImageDraw, ox: float, oy: float, s: float, plum_l: bool = False):
-    """Draw the crisp geometric portico + 3 pillars + slim extended U C L foundation plinth inside [ox, oy, ox+s, oy+s]."""
+def draw_ucl_slim_mark(d: ImageDraw.ImageDraw, ox: float, oy: float, s: float):
+    """Draw the crisp all-black geometric portico + 3 pillars + slim extended U C L foundation plinth."""
     # Pediment roof (bold classical triangle)
     ped = [
         (ox + 0.14 * s, oy + 0.285 * s),
@@ -32,18 +32,18 @@ def draw_ucl_slim_mark(d: ImageDraw.ImageDraw, ox: float, oy: float, s: float, p
     ]
     d.polygon(ped, fill=INK)
 
-    # 3 tall vertical pillars (left, middle ink; right UCL plum)
+    # 3 tall vertical pillars (all black)
     py0 = oy + 0.325 * s
     py1 = oy + 0.690 * s
     pillars = [
-        (0.185, 0.325, INK),
-        (0.430, 0.570, INK),
-        (0.675, 0.815, PLUM),
+        (0.185, 0.325),
+        (0.430, 0.570),
+        (0.675, 0.815),
     ]
-    for x0, x1, col in pillars:
-        d.rectangle([ox + x0 * s, py0, ox + x1 * s, py1], fill=col)
+    for x0, x1 in pillars:
+        d.rectangle([ox + x0 * s, py0, ox + x1 * s, py1], fill=INK)
 
-    # Slim, ultra-wide geometric U C L foundation plinth directly beneath the 3 pillars
+    # Slim, ultra-wide geometric U C L foundation plinth directly beneath the 3 pillars (all black)
     ly0 = oy + 0.740 * s
     ly1 = oy + 0.865 * s
     st = 0.036 * s  # crisp stroke thickness
@@ -62,33 +62,31 @@ def draw_ucl_slim_mark(d: ImageDraw.ImageDraw, ox: float, oy: float, s: float, p
 
     # L: [0.645 .. 0.860]
     lx0, lx1 = ox + 0.645 * s, ox + 0.860 * s
-    l_col = PLUM if plum_l else INK
-    d.rectangle([lx0, ly0, lx0 + st, ly1], fill=l_col)
-    d.rectangle([lx0, ly1 - st, lx1, ly1], fill=l_col)
+    d.rectangle([lx0, ly0, lx0 + st, ly1], fill=INK)
+    d.rectangle([lx0, ly1 - st, lx1, ly1], fill=INK)
 
 
-def render_tile_icon(size: int, plum_l: bool = False) -> Image.Image:
-    """Rounded-square off-white tile with transparent corners — pops cleanly on both light & dark toolbars."""
+def render_tile_icon(size: int) -> Image.Image:
+    """Rounded-square UCL signature purple tile with all-black portico mark."""
     ss = max(512, size * 4)
     img = Image.new("RGBA", (ss, ss), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
     pad = ss * 0.03
     rad = ss * 0.21
-    rim_w = max(2, int(ss * 0.016))
-    d.rounded_rectangle([pad, pad, ss - pad, ss - pad], radius=rad, fill=TILE_BG, outline=TILE_RIM, width=rim_w)
-    # Slight inner scale so mark breathes nicely inside rounded tile
+    rim_w = max(2, int(ss * 0.014))
+    d.rounded_rectangle([pad, pad, ss - pad, ss - pad], radius=rad, fill=UCL_PURPLE, outline=UCL_RIM, width=rim_w)
     inset = ss * 0.09
-    draw_ucl_slim_mark(d, inset, inset, ss - 2 * inset, plum_l=plum_l)
+    draw_ucl_slim_mark(d, inset, inset, ss - 2 * inset)
     return img.resize((size, size), Image.LANCZOS)
 
 
-def render_profile_square(size: int, plum_l: bool = False) -> Image.Image:
-    """Full-bleed off-white square for GitHub circular profile & Google OAuth 120x120."""
+def render_profile_square(size: int) -> Image.Image:
+    """Full-bleed UCL signature purple square with all-black mark for GitHub avatar & Google OAuth 120x120."""
     ss = max(1024, size * 2)
-    img = Image.new("RGBA", (ss, ss), PAGE_BG)
+    img = Image.new("RGBA", (ss, ss), UCL_PURPLE)
     d = ImageDraw.Draw(img)
     inset = ss * 0.14  # generous padding so circular avatar crop never clips pediment or U/L corners
-    draw_ucl_slim_mark(d, inset, inset, ss - 2 * inset, plum_l=plum_l)
+    draw_ucl_slim_mark(d, inset, inset, ss - 2 * inset)
     return img.resize((size, size), Image.LANCZOS).convert("RGB")
 
 
@@ -115,8 +113,8 @@ def render_promo_small() -> Image.Image:
     lines = [
         "UCL_Moodle_Sync / 2026-27 /",
         "  BASC0047 - Machine Reasoning /",
-        "    01 Lectures / Week 01 / Lecture 01.pdf",
-        "    02 Readings / Week 01 / Paper.pdf",
+        "    01 Lectures / W01 - Lecture 01.pdf",
+        "    02 Readings / W01 - Russell Norvig.pdf",
     ]
     y = 158
     for idx, line in enumerate(lines):
@@ -164,15 +162,15 @@ def render_promo_marquee() -> Image.Image:
         ("      00 Course Info/", MUTED),
         ("        Module Syllabus.pdf", INK),
         ("      01 Lectures/", MUTED),
-        ("        Week 01 - Foundations/", MUTED),
-        ("          Lecture 01.pdf", INK),
+        ("        W01 - Lecture 01.pdf", INK),
+        ("        W02 - Lecture 03 - Prop Logic.pdf", INK),
         ("      02 Readings/", MUTED),
-        ("        Week 01 - Foundations/", MUTED),
-        ("          Russell Norvig Ch1.pdf", INK),
+        ("        W01 - Chapter 01 - Russell Norvig.pdf", INK),
         ("      03 Labs & Data/", MUTED),
-        ("        experiment_data.csv", INK),
+        ("        Week 01 - Foundations/", MUTED),
+        ("          Lab 01 / lab1_analysis.R, dataset.csv", INK),
         ("      04 Assessments/", MUTED),
-        ("        Coursework 01 - Brief.pdf", INK),
+        ("        Coursework 1 / Coursework 01 - Brief.pdf", INK),
     ]
     y = cy0 + 74
     for text, col in tree:
@@ -197,9 +195,8 @@ def main():
     # Also export crisp profile avatars if ARTIFACT_DIR is set
     art_dir = os.environ.get("COURSESYNC_ARTIFACT_DIR")
     if art_dir and os.path.isdir(art_dir):
-        render_profile_square(512, plum_l=False).save(os.path.join(art_dir, "profile_github_512x512.png"), optimize=True)
-        render_profile_square(512, plum_l=True).save(os.path.join(art_dir, "profile_github_plum_l_512x512.png"), optimize=True)
-        render_profile_square(120, plum_l=False).save(os.path.join(art_dir, "oauth_logo_120x120.png"), optimize=True)
+        render_profile_square(512).save(os.path.join(art_dir, "profile_github_512x512.png"), optimize=True)
+        render_profile_square(120).save(os.path.join(art_dir, "oauth_logo_120x120.png"), optimize=True)
         render_tile_icon(128).save(os.path.join(art_dir, "store_icon_128x128.png"), optimize=True)
         render_promo_small().save(os.path.join(art_dir, "promo_small_440x280.png"), optimize=True)
         render_promo_marquee().save(os.path.join(art_dir, "promo_marquee_1400x560.png"), optimize=True)
