@@ -213,17 +213,17 @@
       <section class="card">
         <h2>What it does</h2>
         <ul>
-          <li><strong>Organized by year, course, and type:</strong> Groups your enrolled Moodle modules into academic years (<code>2026-27/</code>, <code>2025-26/</code>) and sorts lectures, readings, labs, assessments, and past papers into clean subfolders. You can also switch to a plain Moodle mirror or strict numbered layout.</li>
-          <li><strong>One PDF per lecture (optional):</strong> By default, CourseSync keeps the lecturer&rsquo;s PDF if one exists, or requests a Blackboard Ally Tagged PDF for <code>.pptx</code>/<code>.docx</code> decks so you don&rsquo;t end up with duplicate files. Editable templates, code, and datasets always stay in their original format.</li>
-          <li><strong>Tidy file names:</strong> Optionally cleans up inconsistent lecturer names (for example, <code>L3_prop_logic_v2_FINAL.pptx</code> &rarr; <code>Lecture 03 - Prop Logic.pdf</code>) while leaving code and data file names untouched so scripts keep working.</li>
-          <li><strong>Leaves your edits alone:</strong> Runs once a day at your chosen morning time (default <code>08:00</code>) and only adds new materials, so your annotations and notes are never overwritten.</li>
+          <li><strong>Organized by year, course, and type:</strong> Groups your enrolled Moodle modules into academic years (<code>2026-27/</code>, <code>2025-26/</code>) and sorts lectures, readings, labs, assessments, and past papers into clean subfolders with week-prefixed slides and readings.</li>
+          <li><strong>One PDF per lecture:</strong> By default, CourseSync keeps the lecturer&rsquo;s PDF if one exists, or requests a Blackboard Ally Tagged PDF for <code>.pptx</code>/<code>.docx</code> decks so you don&rsquo;t end up with duplicate files. Editable templates, code, and datasets always stay in their original format (and you can opt to keep original slides alongside PDF in Settings).</li>
+          <li><strong>Tidy file names:</strong> Cleans up inconsistent lecturer names (for example, <code>L3_prop_logic_v2_FINAL.pptx</code> &rarr; <code>W02 - Lecture 03 - Prop Logic.pdf</code>) while leaving code and data file names untouched so scripts keep working.</li>
+          <li><strong>Leaves your edits alone:</strong> Runs once a day at your chosen morning time (default <code>08:00</code>, with automatic wake catch-up) and only adds new materials, so your annotations and notes are never overwritten.</li>
         </ul>
         <pre>UCL_Moodle_Sync/
 ├── 2026-27/
 │   └── BASC0047 - Machine Reasoning/
 │       ├── 00 Course Info/Module Syllabus.pdf
-│       ├── 01 Lectures/Week 01 - Foundations/Lecture 01.pdf
-│       ├── 02 Readings/Week 01 - Foundations/Russell Norvig Ch1.pdf
+│       ├── 01 Lectures/W01 - Lecture 01.pdf
+│       ├── 02 Readings/W01 - Chapter 01 - Russell Norvig.pdf
 │       ├── 03 Labs &amp; Data/Week 01 - Foundations/experiment_data.csv
 │       └── 04 Assessments/Coursework 1/CW1 Brief.pdf
 └── 99 Department &amp; Hubs/
@@ -236,7 +236,7 @@
           <li><strong>Install CourseSync</strong> in Microsoft Edge (or load the unpacked build in Chrome, Brave, or Whale).</li>
           <li><strong>Sign in to UCL Moodle as usual</strong> at <code>https://moodle.ucl.ac.uk</code>. CourseSync uses your active browser session and never asks for or stores your UCL password.</li>
           <li><strong>Choose where files go:</strong> your browser&rsquo;s <code>Downloads/UCL_Moodle_Sync/</code> folder (default), any local folder you pick via the File System Access API, or an optional Google Drive folder.</li>
-          <li><strong>Preview or sync:</strong> Click <em>Scan Preview</em> to see what is new, click <em>Sync Now</em>, or leave the daily morning schedule running quietly in the background.</li>
+          <li><strong>Sync automatically:</strong> Click <em>Sync Now</em> whenever you want an immediate update, or leave the daily morning schedule running quietly in the background.</li>
         </ol>
       </section>
 

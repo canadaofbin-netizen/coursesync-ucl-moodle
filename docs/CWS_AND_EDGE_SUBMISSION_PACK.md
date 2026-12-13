@@ -24,10 +24,10 @@ Release packages are built and verified in `release/`:
 > **CourseSync for UCL Moodle (Unofficial)** checks your enrolled UCL Moodle modules once a day and saves new lecture slides, readings, labs, and coursework into one tidy folder on your computer or Google Drive.
 >
 > **What it does**
-> - **Smart folder hierarchy:** Groups courses by academic year (`2026-27/`, `2025-26/`) and optional term, then separates Course Info, Lectures, Readings, Labs & Data, Assessments, and Exams & Revision. Plain Moodle mirror and strict numbered layouts are also available.
-> - **One PDF per lecture (default):** Keeps the lecturer's PDF if one exists, or fetches a Blackboard Ally Tagged PDF for `.pptx`/`.docx` decks so you don't end up with duplicate files. Editable templates, code, and datasets always keep their original format.
+> - **Clean academic folder structure:** Groups courses by academic year (`2026-27/`, `2025-26/`), flattens lectures (`01 Lectures/W01 - ...`) and readings (`02 Readings/W01 - ...`) with week prefixes, and keeps labs, datasets, assessments, and past papers grouped cleanly.
+> - **One PDF per lecture (default):** Keeps the lecturer's PDF if one exists, or fetches a Blackboard Ally Tagged PDF for `.pptx`/`.docx` decks so you don't end up with duplicate files. Editable templates, code, and datasets always keep their original format (with an option to keep original slides alongside PDF).
 > - **Tidy file names:** Cleans up inconsistent lecturer filenames while preserving code and dataset filenames so scripts keep working.
-> - **Daily append-only sync:** Runs once a day at your chosen morning time (default `08:00`) with wake-from-sleep catch-up, without overwriting your local annotations or notes.
+> - **Daily append-only sync:** Runs once a day at your chosen morning time (default `08:00`) with automatic wake-from-sleep catch-up, without overwriting your local annotations or notes.
 > - **Flexible destinations:** Browser `Downloads/` subfolder (default), any local folder (File System Access API), or optional Google Drive (`drive.file` scope).
 >
 > **Privacy**

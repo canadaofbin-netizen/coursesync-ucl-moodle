@@ -5,15 +5,16 @@ All notable changes to **CourseSync for UCL Moodle (Unofficial)** are documented
 ## [0.2.0] - 2026-12-13
 
 ### Added
-- **Smart folder hierarchy (new default):** Organizes courses by academic year (`2026-27/`, `2025-26/`), optional Term grouping, and content buckets (`00 Course Info`, `01 Lectures`, `02 Readings`, `03 Labs & Data`, `04 Assessments`, `05 Exams & Revision`) with Parent Context Lock so assignment datasets and lab guides stay together.
-- **One PDF per document (new default):** Keeps the lecturer's native PDF when present or fetches a Blackboard Ally Tagged PDF before downloading `.pptx`/`.docx` decks, avoiding duplicate files while preserving editable templates, code, and datasets.
-- **Tidy file names (new default):** Normalizes inconsistent lecturer filenames (e.g., `L3_prop_logic_v2_FINAL.pptx` → `Lecture 03 - Prop Logic.pdf`) while leaving code and dataset filenames untouched.
-- **Live folder tree preview & Courses year/term controls** in Settings, plus interactive browser preview at `https://coursesync.me/demo/`.
-- **Safe config migration (`schemaVersion` 1 → 2):** Preserves existing users' folder structure and preferences on upgrade.
+- **Opinionated academic folder structure (new default):** Organizes courses by academic year (`2026-27/`, `2025-26/`) and content type (`00 Course Info`, `01 Lectures`, `02 Readings`, `03 Labs & Data`, `04 Assessments`, `05 Exams & Revision`), flattening lectures and readings with week prefixes (`W01 - ...`) while keeping labs and assessments grouped cleanly via Parent Context Lock.
+- **One PDF per lecture (new default):** Keeps the lecturer's native PDF when present or fetches a Blackboard Ally Tagged PDF before downloading `.pptx`/`.docx` decks, avoiding duplicate files while preserving editable templates, code, and datasets. Optional toggle to keep original `.pptx`/`.docx` alongside PDF.
+- **Tidy file names (new default):** Normalizes inconsistent lecturer filenames (e.g., `L3_prop_logic_v2_FINAL.pptx` → `W02 - Lecture 03 - Prop Logic.pdf`) while leaving code and dataset filenames untouched.
+- **Minimal Popup & Settings with live preview:** Single `Sync Now` action, expandable per-course summary (`N new ▸`), distinct amber (`Sign in`) vs. indigo (`Verify Moodle`) states, live folder tree preview in Settings, and interactive browser preview at `https://coursesync.me/demo/`.
+- **Multi-year reliability hardening:** `Europe/London` August 1 academic year rollover, October 1 grace cutoff for unset Moodle `enddate = 0` (protecting MSc dissertations & LSA), Moodle folder `$revision` deduplication, stable `section.id` & course-root pinning, local disk-full immediate halt, and confirmation guards before resetting sync history on destination changes.
+- **Safe config migration (`schemaVersion` 1 → 2):** Preserves existing users' folder structure and preferences while auto-recovering managed Google Picker config defaults on upgrade.
 - **MIT License, Terms of Service (`coursesync.me/terms.html`), and updated Privacy Policy** covering owned-file cleanup rules.
 
 ### Changed
-- Redesigned Popup and Settings into a clean, light-only minimal UI (`#18181b` graphite palette).
+- Redesigned Popup and Settings into a clean, light-only minimal UI with a new UCL Royal Purple portico icon.
 - Raised local relative path budget from 130 to 200 characters with word-boundary directory trimming and deterministic parent folder preservation.
 - Downloads mode never deletes local files (cannot verify user edits); Drive moves unmodified replaced temporary originals to 30-day Trash, and custom local folders verify on-disk SHA-256 before removal.
 

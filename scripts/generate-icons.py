@@ -10,8 +10,8 @@ os.makedirs(STORE_DIR, exist_ok=True)
 
 INK = (24, 24, 27, 255)          # #18181b for promo typography
 MARK_IVORY = (250, 249, 252, 255)# #FAF9FC crisp ivory for portico mark
-UCL_PLUM = (80, 7, 120, 255)     # #500778 UCL Royal Plum heritage purple
-UCL_RIM = (62, 5, 94, 255)       # #3E055E subtle crisp edge
+UCL_PLUM = (132, 50, 214, 255)   # #8432D6 Bright Royal Purple (optically clear at 16px-512px)
+UCL_RIM = (107, 36, 181, 255)    # #6B24B5 subtle crisp edge
 TILE_RIM = (228, 228, 231, 255)  # #e4e4e7
 PAGE_BG = (246, 247, 248, 255)   # #f6f7f8
 WHITE = (255, 255, 255, 255)
@@ -68,7 +68,7 @@ def draw_ucl_slim_mark(d: ImageDraw.ImageDraw, ox: float, oy: float, s: float, f
 
 
 def render_tile_icon(size: int) -> Image.Image:
-    """Rounded-square UCL Royal Plum (#500778) tile with crisp ivory (#FAF9FC) portico mark."""
+    """Rounded-square Bright Royal Purple (#8432D6) tile with crisp ivory (#FAF9FC) portico mark."""
     ss = max(512, size * 4)
     img = Image.new("RGBA", (ss, ss), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
