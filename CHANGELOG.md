@@ -2,6 +2,15 @@
 
 All notable changes to **CourseSync for UCL Moodle (Unofficial)** are documented here.
 
+## [0.2.1] - 2026-12-13
+
+### Added
+- **Smart auto sync (new default):** Syncs quietly when you open your browser or wake your laptop if at least 6 hours have passed since the last sync, so lecture slides uploaded the evening before or overnight are ready without needing your laptop on at a fixed morning hour. Fixed daily clock time remains available under **Settings → Schedule → More schedule options**.
+
+### Changed
+- Automatically unchecks finished courses once a Moodle course `endDate` passes or a term/academic year ends, and preserves explicit manual re-checks for archived modules.
+- Redesigned folder structure previews to a clean Finder-style view and simplified Privacy Policy, Terms, and Homepage with zero personal info.
+
 ## [0.2.0] - 2026-12-13
 
 ### Added

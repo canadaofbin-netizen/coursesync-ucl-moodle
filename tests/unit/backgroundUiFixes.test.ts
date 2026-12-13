@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ALARM_DAILY_SYNC,
   ALARM_WAKE_STABILIZE,
+  INITIAL_PROGRESS,
   OFFSCREEN_IDLE_CLOSE_MS,
   STORAGE_KEYS,
 } from '../../src/shared/constants';
@@ -413,17 +414,23 @@ describe('Service Worker background fixes', () => {
     expect(typeof cfg.scheduleJitterMinutes).toBe('number');
   });
 
-  it('persists a per-install jitter on install so the first daily alarm is jittered', async () => {
+  it('persists a per-install jitter on install so the first auto alarm is jittered', async () => {
+    const beforeMs = Date.now();
     const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0.75); // -> 8 minutes
     try {
       await h.chrome.runtime.onInstalled.listeners[0]({ reason: 'install' });
     } finally {
       randomSpy.mockRestore();
     }
+    const afterMs = Date.now();
     const cfg = h.local.data.get(STORAGE_KEYS.CONFIG) as any;
+    expect(cfg.scheduleMode).toBe('auto');
     expect(cfg.scheduleJitterMinutes).toBe(8);
     const alarm = h.alarms.get(ALARM_DAILY_SYNC)!;
-    expect(new Date(alarm.scheduledTime).getMinutes()).toBe(8);
+    const expectedMin = beforeMs + 6 * 3_600_000 + 8 * 60_000;
+    const expectedMax = afterMs + 6 * 3_600_000 + 8 * 60_000;
+    expect(alarm.scheduledTime).toBeGreaterThanOrEqual(expectedMin);
+    expect(alarm.scheduledTime).toBeLessThanOrEqual(expectedMax);
   });
 
   it('resets RETRY_ATTEMPT before deferring a late (wake-from-sleep) daily alarm', async () => {
@@ -434,6 +441,31 @@ describe('Service Worker background fixes', () => {
     });
     expect(h.session.data.get(STORAGE_KEYS.RETRY_ATTEMPT)).toBe(0);
     expect(h.alarms.has(ALARM_WAKE_STABILIZE)).toBe(true);
+  });
+
+  it('auto schedule mode catches up on browser startup only after 6h cooldown and resets next alarm after sync', async () => {
+    const now = Date.now();
+    // 1. Recent attempt (1h ago) -> startup skips catch-up
+    h.local.data.set(STORAGE_KEYS.LAST_SCHEDULED_ATTEMPT_AT, now - 1 * 3_600_000);
+    await h.chrome.runtime.onStartup.listeners[0]();
+    expect(h.alarms.has(ALARM_WAKE_STABILIZE)).toBe(false);
+
+    // 2. Old attempt (7h ago) -> startup triggers 30s wake stabilize catch-up
+    h.local.data.set(STORAGE_KEYS.LAST_SCHEDULED_ATTEMPT_AT, now - 7 * 3_600_000);
+    await h.chrome.runtime.onStartup.listeners[0]();
+    expect(h.alarms.has(ALARM_WAKE_STABILIZE)).toBe(true);
+
+    // 3. Finishing a sync pushes the next auto alarm ~6h ahead from now
+    h.alarms.clear();
+    await h.send({
+      type: 'RPC_SYNC_FINISHED',
+      runId: 'auto-done',
+      hadNetworkError: false,
+      result: { ...INITIAL_PROGRESS, status: 'up_to_date', mode: 'sync', finishedAt: Date.now() },
+    });
+    const nextAlarm = h.alarms.get(ALARM_DAILY_SYNC)!;
+    expect(nextAlarm).toBeTruthy();
+    expect(nextAlarm.scheduledTime).toBeGreaterThanOrEqual(Date.now() + 5.9 * 3_600_000);
   });
 
   it('does not record early completions for unrelated browser downloads', async () => {

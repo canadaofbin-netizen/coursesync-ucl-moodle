@@ -643,7 +643,7 @@ export function installDemoChromeMock(onOpenOptions: () => void): DemoController
     runtime: {
       id: 'ihdjdhmhjpcillaemfepegfbgjbpjoef',
       getURL: (relPath: string) => `./${relPath.replace(/^\/+/, '')}`,
-      getManifest: () => ({ version: '0.2.0', name: 'CourseSync for UCL Moodle (Unofficial)' }),
+      getManifest: () => ({ version: '0.2.1', name: 'CourseSync for UCL Moodle (Unofficial)' }),
       openOptionsPage: () => {
         onOpenOptions();
         return Promise.resolve();
@@ -654,7 +654,11 @@ export function installDemoChromeMock(onOpenOptions: () => void): DemoController
             return {
               config,
               progress,
-              nextScheduledAt: config.scheduleEnabled ? computeNextEightAm(config.dailyTime) : null,
+              nextScheduledAt: !config.scheduleEnabled
+                ? null
+                : config.scheduleMode === 'auto'
+                  ? Date.now() + (config.autoCooldownHours || 6) * 3_600_000
+                  : computeNextEightAm(config.dailyTime),
             };
           case 'UI_ACK_BADGE':
             return { ok: true };

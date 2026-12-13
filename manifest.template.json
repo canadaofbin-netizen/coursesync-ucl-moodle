@@ -3,10 +3,10 @@
   "minimum_chrome_version": "120",
   "name": "CourseSync for UCL Moodle (Unofficial)",
   "short_name": "CourseSync",
-  "version": "0.2.0",
-  "description": "Unofficial. Saves your UCL Moodle files into tidy course and week folders on your computer or Google Drive, once a day.",
+  "version": "0.2.1",
+  "description": "Unofficial. Automatically saves your UCL Moodle files into tidy course and week folders on your computer or Google Drive.",
   "homepage_url": "https://coursesync.me/",
-  "author": "Kyubin Yun",
+  "author": "CourseSync Contributors",
   "icons": {
     "16": "icons/icon16.png",
     "32": "icons/icon32.png",

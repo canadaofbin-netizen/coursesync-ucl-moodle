@@ -534,9 +534,11 @@ export const PopupApp: React.FC = () => {
       {hydrated && !isRunning && progress.status === 'idle' && progress.lastSuccessAt === null && (
         <div className="col muted" style={{ gap: 2, fontSize: 12 }}>
           <span>
-            {config.scheduleEnabled
-              ? `Scheduled daily at ${config.dailyTime}.`
-              : 'Automatic daily sync is off.'}
+            {!config.scheduleEnabled
+              ? 'Automatic sync is off.'
+              : config.scheduleMode === 'auto'
+                ? `Syncs automatically every ${config.autoCooldownHours} hours while your browser is open.`
+                : `Scheduled daily at ${config.dailyTime}.`}
           </span>
           {config.destinationMode === 'downloads' && (
             <span style={{ fontSize: 11 }}>

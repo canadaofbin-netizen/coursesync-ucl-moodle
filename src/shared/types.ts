@@ -27,6 +27,8 @@ export type PdfUnificationState =
   | 'original_kept_permanent' // no PDF obtainable (Ally disabled / too large / retries exhausted)
   | 'replace_blocked'; // PDF obtained but the original could not be safely removed (both kept)
 
+export type ScheduleMode = 'auto' | 'daily_time';
+
 export type RevisionCheckWindow = '30d' | 'all_active' | 'manual_only';
 
 export type CourseCategoryType = 'credit' | 'support';
@@ -126,6 +128,9 @@ export interface SyncConfig {
   googleConfigOverrides?: Partial<Record<GoogleManagedConfigKey, string>>;
 
   scheduleEnabled: boolean;
+  /** Default `'auto'` syncs quietly when opening/waking the browser after `autoCooldownHours`; `'daily_time'` uses `dailyTime`. */
+  scheduleMode: ScheduleMode;
+  autoCooldownHours: number; // default 6 hours
   dailyTime: string; // HH:MM (24-hour local time), default "08:00"
   scheduleJitterMinutes?: number;
   catchUpOnWakeOrStartup: boolean;

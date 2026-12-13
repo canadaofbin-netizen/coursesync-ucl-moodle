@@ -1,13 +1,16 @@
 import crypto from 'node:crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  computeNextAutoAlarmTimestamp,
   computeNextDailyAlarmTimestamp,
   generateScheduleJitterMinutes,
+  isAutoCooldownElapsed,
   isValidDailyTime,
   getNextOfflineRetryDelayMinutes,
   isMissedTodaysSchedule,
   isWakeFromSleepAlarm,
 } from '../../src/background/scheduler';
+import { migrateConfig } from '../../src/shared/configMigration';
 import {
   IncrementalSha256,
   detectInPlaceRevision,
@@ -78,6 +81,34 @@ describe('scheduler, streamPipeline & legacy RID import', () => {
     expect(isValidDailyTime('24:00')).toBe(false);
     expect(isValidDailyTime('8:00')).toBe(false);
     expect(isValidDailyTime('08:6')).toBe(false);
+  });
+
+  it('computes 6-hour smart auto cooldown alarms, startup catch-up, and preserves explicit custom daily times on migration', () => {
+    const now = new Date(2026, 11, 13, 14, 0, 0, 0);
+    const twoHoursAgo = now.getTime() - 2 * 3_600_000;
+    const sevenHoursAgo = now.getTime() - 7 * 3_600_000;
+
+    // Within 6h cooldown: do NOT catch up on startup, and schedule next alarm at lastCheck + 6h + jitter
+    expect(isAutoCooldownElapsed(twoHoursAgo, 6, now, 5)).toBe(false);
+    expect(computeNextAutoAlarmTimestamp(twoHoursAgo, 6, now, 5)).toBe(
+      twoHoursAgo + 6 * 3_600_000 + 5 * 60_000
+    );
+
+    // Past 6h cooldown or never synced: catch up on startup, and schedule next periodic alarm from now
+    expect(isAutoCooldownElapsed(null, 6, now, 5)).toBe(true);
+    expect(isAutoCooldownElapsed(sevenHoursAgo, 6, now, 5)).toBe(true);
+    expect(computeNextAutoAlarmTimestamp(sevenHoursAgo, 6, now, 5)).toBe(
+      now.getTime() + 6 * 3_600_000 + 5 * 60_000
+    );
+
+    // Migration: default '08:00' legacy config upgrades to smart 'auto'; explicit custom time stays 'daily_time'
+    const migratedDefault = migrateConfig({ schemaVersion: 2, dailyTime: '08:00' } as any);
+    expect(migratedDefault.scheduleMode).toBe('auto');
+    expect(migratedDefault.autoCooldownHours).toBe(6);
+
+    const migratedCustom = migrateConfig({ schemaVersion: 2, dailyTime: '06:30' } as any);
+    expect(migratedCustom.scheduleMode).toBe('daily_time');
+    expect(migratedCustom.dailyTime).toBe('06:30');
   });
 
   it('matches Node SHA-256 incrementally over splitStreamHeader chunks without buffering full stream', async () => {

@@ -37,6 +37,7 @@ export const RATE_LIMIT_MAX_JITTER_MS = 800;
 export const ALARM_DAILY_SYNC = 'daily-moodle-sync';
 export const ALARM_WAKE_STABILIZE = 'wake-stabilize-sync';
 export const ALARM_OFFLINE_RETRY = 'offline-retry-sync';
+export const DEFAULT_AUTO_COOLDOWN_HOURS = 6;
 export const OFFLINE_RETRY_DELAYS_MINUTES = [2, 10, 30];
 export const WAKE_LATE_THRESHOLD_MS = 60_000;
 export const HEARTBEAT_INTERVAL_MS = 20_000;
@@ -238,6 +239,8 @@ export const DEFAULT_CONFIG: SyncConfig = {
   googleConfigOverrides: {},
 
   scheduleEnabled: true,
+  scheduleMode: 'auto',
+  autoCooldownHours: DEFAULT_AUTO_COOLDOWN_HOURS,
   dailyTime: '08:00',
   catchUpOnWakeOrStartup: true,
   notificationsEnabled: true,

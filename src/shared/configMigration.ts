@@ -8,6 +8,7 @@ import type {
   CoursePreferencePatch,
   FileFormatMode,
   GoogleManagedConfigKey,
+  ScheduleMode,
   SyncConfig,
 } from './types';
 
@@ -247,12 +248,27 @@ export function migrateConfig(
       ? base.fileFormatMode
       : defaults.fileFormatMode;
 
+  const scheduleMode: ScheduleMode =
+    base.scheduleMode === 'auto' || base.scheduleMode === 'daily_time'
+      ? base.scheduleMode
+      : typeof saved.dailyTime === 'string' && saved.dailyTime.trim() !== '' && saved.dailyTime !== defaults.dailyTime
+        ? 'daily_time'
+        : defaults.scheduleMode;
+
+  const rawCooldown = Number(base.autoCooldownHours);
+  const autoCooldownHours =
+    Number.isFinite(rawCooldown) && rawCooldown >= 1 && rawCooldown <= 24
+      ? Math.round(rawCooldown)
+      : defaults.autoCooldownHours;
+
   const googleFields = resolveGoogleManagedFields(saved, defaults);
 
   return {
     ...defaults,
     ...base,
     ...googleFields,
+    scheduleMode,
+    autoCooldownHours,
     fileFormatMode,
     ...allyFlagsForFormatMode(fileFormatMode),
     schemaVersion: 2,

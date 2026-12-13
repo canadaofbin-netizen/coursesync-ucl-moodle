@@ -447,7 +447,7 @@ describe('Multi-Environment Matrix — Storage Modes, Presets, Browsers, OS, and
       await act(async () => {
         await Promise.resolve();
       });
-      expect(container.textContent).toContain('Scheduled daily at');
+      expect(container.textContent).toContain('Syncs automatically every 6 hours');
       expect(container.textContent).not.toContain('Privacy');
 
       // 2. Drive Reconnect Banner in Popup

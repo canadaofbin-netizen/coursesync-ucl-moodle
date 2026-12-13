@@ -988,8 +988,8 @@ describe('P0-7: Disk full immediate batch halt, lastAttemptedScheduleAt & episod
     const send = (msg: unknown) =>
       new Promise<any>((resolve) => onMessage.listeners[0](msg, {}, resolve));
 
-    // 1. Set dailyTime to 00:01 (already passed today) and finish a partial_error sync (lastSuccessAt remains null!)
-    await send({ type: 'UI_SAVE_CONFIG', patch: { dailyTime: '00:01', scheduleJitterMinutes: 0 } });
+    // 1. Set fixed dailyTime to 00:01 (already passed today) and finish a partial_error sync (lastSuccessAt remains null!)
+    await send({ type: 'UI_SAVE_CONFIG', patch: { scheduleMode: 'daily_time', dailyTime: '00:01', scheduleJitterMinutes: 0 } });
     await send({
       type: 'RPC_SYNC_FINISHED',
       runId: 'run-partial',

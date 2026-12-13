@@ -68,10 +68,10 @@ function getBrandIconUrl(): string | null {
 function getExtensionVersion(): string {
   try {
     return typeof chrome !== 'undefined' && chrome.runtime?.getManifest
-      ? chrome.runtime.getManifest().version || '0.2.0'
-      : '0.2.0';
+      ? chrome.runtime.getManifest().version || '0.2.1'
+      : '0.2.1';
   } catch {
-    return '0.2.0';
+    return '0.2.1';
   }
 }
 
@@ -1080,57 +1080,68 @@ export const OptionsApp: React.FC = () => {
           className="card col"
           style={{ gap: 14 }}
         >
-          <label className="row" style={{ cursor: 'pointer' }}>
-            <input
-              type="checkbox"
-              checked={config.scheduleEnabled}
-              onChange={(e) => void updateConfig({ scheduleEnabled: e.target.checked })}
-            />
-            <strong>Sync automatically every day</strong>
-          </label>
-
-          <div className="col" style={{ gap: 6 }}>
-            <label htmlFor="daily-sync-time" style={{ fontWeight: 500 }}>
-              Time
-            </label>
-            <div className="row" style={{ maxWidth: 300 }}>
+          <div className="col" style={{ gap: 4 }}>
+            <label className="row" style={{ cursor: 'pointer' }}>
               <input
-                id="daily-sync-time"
-                type="time"
-                className="input"
-                value={draftValue('dailyTime')}
-                onChange={(e) => {
-                  const v = e.target.value;
-                  setDraft('dailyTime', v);
-                  if (isValidDailyTime(v)) void commitDailyTime(v);
-                }}
-                onBlur={() => {
-                  if (!isValidDailyTime(drafts.dailyTime ?? config.dailyTime)) {
-                    clearDraft('dailyTime');
-                  }
-                }}
+                type="checkbox"
+                checked={config.scheduleEnabled}
+                onChange={(e) => void updateConfig({ scheduleEnabled: e.target.checked })}
               />
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => void commitDailyTime('06:00')}
-              >
-                06:00
-              </button>
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => void commitDailyTime('08:00')}
-              >
-                08:00
-              </button>
-            </div>
-            <span className="muted">
-              {config.catchUpOnWakeOrStartup
-                ? `If your computer is asleep at ${config.dailyTime}, CourseSync runs automatically when you next open your browser.`
-                : `Runs at ${config.dailyTime} while your browser is open.`}
-            </span>
+              <strong>Sync automatically</strong>
+            </label>
+            {config.scheduleMode === 'auto' && (
+              <span className="muted" style={{ marginLeft: 22 }}>
+                Checks quietly when you open your browser or wake your laptop if at least{' '}
+                {config.autoCooldownHours} hours have passed, so slides uploaded the evening before
+                or overnight are ready before class.
+              </span>
+            )}
           </div>
+
+          {config.scheduleMode === 'daily_time' && (
+            <div className="col" style={{ gap: 6 }}>
+              <label htmlFor="daily-sync-time" style={{ fontWeight: 500 }}>
+                Daily time
+              </label>
+              <div className="row" style={{ maxWidth: 300 }}>
+                <input
+                  id="daily-sync-time"
+                  type="time"
+                  className="input"
+                  value={draftValue('dailyTime')}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    setDraft('dailyTime', v);
+                    if (isValidDailyTime(v)) void commitDailyTime(v);
+                  }}
+                  onBlur={() => {
+                    if (!isValidDailyTime(drafts.dailyTime ?? config.dailyTime)) {
+                      clearDraft('dailyTime');
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => void commitDailyTime('06:00')}
+                >
+                  06:00
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => void commitDailyTime('08:00')}
+                >
+                  08:00
+                </button>
+              </div>
+              <span className="muted">
+                {config.catchUpOnWakeOrStartup
+                  ? `If your computer is asleep at ${config.dailyTime}, CourseSync runs automatically when you next open your browser.`
+                  : `Runs at ${config.dailyTime} while your browser is open.`}
+              </span>
+            </div>
+          )}
 
           <label className="row" style={{ cursor: 'pointer' }}>
             <input
@@ -1146,14 +1157,39 @@ export const OptionsApp: React.FC = () => {
               More schedule options
             </summary>
             <div className="col" style={{ gap: 12, marginTop: 10 }}>
-              <label className="row" style={{ cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={config.catchUpOnWakeOrStartup}
-                  onChange={(e) => void updateConfig({ catchUpOnWakeOrStartup: e.target.checked })}
-                />
-                <span>Run missed sync if computer was asleep at {config.dailyTime}</span>
-              </label>
+              <div className="col" style={{ maxWidth: 420 }}>
+                <label htmlFor="schedule-mode" style={{ fontWeight: 500 }}>
+                  Sync timing
+                </label>
+                <select
+                  id="schedule-mode"
+                  className="select"
+                  value={config.scheduleMode}
+                  onChange={(e) =>
+                    void updateConfig({
+                      scheduleMode: e.target.value as SyncConfig['scheduleMode'],
+                    })
+                  }
+                >
+                  <option value="auto">
+                    Smart auto — when browser opens (every {config.autoCooldownHours} hours)
+                  </option>
+                  <option value="daily_time">Fixed daily time (custom clock time)</option>
+                </select>
+              </div>
+
+              {config.scheduleMode === 'daily_time' && (
+                <label className="row" style={{ cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={config.catchUpOnWakeOrStartup}
+                    onChange={(e) =>
+                      void updateConfig({ catchUpOnWakeOrStartup: e.target.checked })
+                    }
+                  />
+                  <span>Run missed sync if computer was asleep at {config.dailyTime}</span>
+                </label>
+              )}
 
               <div className="col" style={{ maxWidth: 420 }}>
                 <label htmlFor="revision-window" style={{ fontWeight: 500 }}>

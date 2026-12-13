@@ -1,4 +1,5 @@
 import {
+  DEFAULT_AUTO_COOLDOWN_HOURS,
   OFFLINE_RETRY_DELAYS_MINUTES,
   WAKE_LATE_THRESHOLD_MS,
 } from '../shared/constants';
@@ -102,6 +103,48 @@ export function isMissedTodaysSchedule(
     return true;
   }
   return lastSuccessAt < todayScheduled;
+}
+
+export function clampAutoCooldownHours(hours: number | undefined): number {
+  const n = Number(hours ?? DEFAULT_AUTO_COOLDOWN_HOURS);
+  if (!Number.isFinite(n)) return DEFAULT_AUTO_COOLDOWN_HOURS;
+  return Math.max(1, Math.min(24, Math.round(n)));
+}
+
+/**
+ * Computes the next smart-auto sync timestamp: `lastCheckAt + cooldownHours (+ per-install jitter)`
+ * if still in the future, otherwise `now + cooldownHours (+ jitter)` so background checks stay
+ * cleanly bounded while the browser stays open.
+ */
+export function computeNextAutoAlarmTimestamp(
+  lastCheckAt: number | null,
+  cooldownHours: number = DEFAULT_AUTO_COOLDOWN_HOURS,
+  now: Date = new Date(),
+  jitterMinutes = 0
+): number {
+  const intervalMs = clampAutoCooldownHours(cooldownHours) * 3_600_000 + clampJitterMs(jitterMinutes);
+  const nowMs = now.getTime();
+  if (lastCheckAt !== null && Number.isFinite(lastCheckAt) && lastCheckAt + intervalMs > nowMs + 5_000) {
+    return lastCheckAt + intervalMs;
+  }
+  return nowMs + intervalMs;
+}
+
+/**
+ * True when smart-auto sync has never run yet or at least `cooldownHours (+ jitter)` has passed
+ * since the last sync/attempt — triggers a quiet catch-up sync when opening or waking the browser.
+ */
+export function isAutoCooldownElapsed(
+  lastCheckAt: number | null,
+  cooldownHours: number = DEFAULT_AUTO_COOLDOWN_HOURS,
+  now: Date = new Date(),
+  jitterMinutes = 0
+): boolean {
+  if (lastCheckAt === null || !Number.isFinite(lastCheckAt)) {
+    return true;
+  }
+  const intervalMs = clampAutoCooldownHours(cooldownHours) * 3_600_000 + clampJitterMs(jitterMinutes);
+  return now.getTime() - lastCheckAt >= intervalMs;
 }
 
 /**

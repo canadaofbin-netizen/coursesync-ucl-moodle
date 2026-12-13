@@ -1,8 +1,8 @@
 # Chrome Web Store & Microsoft Edge Add-ons Submission Pack
 
 Release packages are built and verified in `release/`:
-- **Microsoft Edge Add-ons Store (published live):** `release/coursesync-ucl-moodle-edge-v0.2.0.zip` (`"key"` stripped, live at https://microsoftedge.microsoft.com/addons/detail/coursesync-for-ucl-moodle/gnglnkmoiheahjhdnfiljgdplmpnlmla)
-- **Chrome Web Store:** `release/coursesync-ucl-moodle-cws-v0.2.0.zip` (build with `VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID_CWS` configured once the CWS item ID is assigned; `"key"` stripped, no remote code)
+- **Microsoft Edge Add-ons Store (published live):** `release/coursesync-ucl-moodle-edge-v0.2.1.zip` (`"key"` stripped, live at https://microsoftedge.microsoft.com/addons/detail/coursesync-for-ucl-moodle/gnglnkmoiheahjhdnfiljgdplmpnlmla)
+- **Chrome Web Store:** `release/coursesync-ucl-moodle-cws-v0.2.1.zip` (build with `VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID_CWS` configured once the CWS item ID is assigned; `"key"` stripped, no remote code)
 
 ---
 
@@ -10,7 +10,7 @@ Release packages are built and verified in `release/`:
 
 - **Extension Name:** `CourseSync for UCL Moodle (Unofficial)`
 - **Short Name:** `CourseSync`
-- **Version:** `0.2.0`
+- **Version:** `0.2.1`
 - **Category:** `Productivity` (or `Education`)
 - **Language:** `English (UK)`
 - **Homepage URL:** `https://coursesync.me/`
@@ -18,14 +18,14 @@ Release packages are built and verified in `release/`:
 - **Terms of Service URL:** `https://coursesync.me/terms.html`
 
 ### Short Summary (<= 132 chars — matches `manifest.template.json`)
-> Unofficial. Saves your UCL Moodle files into tidy course and week folders on your computer or Google Drive, once a day.
+> Unofficial. Automatically saves your UCL Moodle files into tidy course and week folders on your computer or Google Drive.
 
 ### Detailed Description
-> CourseSync checks your enrolled UCL Moodle modules once a day and saves new lecture slides, readings, labs, and coursework into one tidy folder on your computer or Google Drive.
+> CourseSync quietly checks your enrolled UCL Moodle modules when you open your browser and saves new lecture slides, readings, labs, and coursework into one tidy folder on your computer or Google Drive.
 >
 > - Sorts files by academic year, course, and content type (lectures, readings, labs, assessments)
 > - Saves one clean PDF per lecture by default, while keeping code, datasets, and templates in their original format
-> - Runs automatically on a daily schedule and unchecks finished courses once a term or academic year ends
+> - Runs automatically in the background (every 6 hours when your browser is open, or on a custom daily schedule) and unchecks finished courses once a term or academic year ends
 > - Runs entirely in your browser with no backend server, analytics, or tracking (Google Drive is optional and uses only the `drive.file` scope)
 >
 > Unofficial open-source student project (MIT License). Not affiliated with or endorsed by University College London (UCL), Moodle Pty Ltd, or Google LLC.
@@ -68,7 +68,7 @@ Release packages are built and verified in `release/`:
 ## 5. Store Listing Status
 - **Microsoft Edge Add-ons** ([partner.microsoft.com/dashboard/microsoftedge](https://partner.microsoft.com/dashboard/microsoftedge)) — **Live:**
   - Listing: https://microsoftedge.microsoft.com/addons/detail/coursesync-for-ucl-moodle/gnglnkmoiheahjhdnfiljgdplmpnlmla
-  - Live version: `v0.1.0` | Ready update package: `release/coursesync-ucl-moodle-edge-v0.2.0.zip`
+  - Live version: `v0.1.0` | Submitted update package: `release/coursesync-ucl-moodle-edge-v0.2.1.zip`
 - **Google OAuth Brand Verification:** **Approved** for `coursesync.me` (`drive.file` scope).
 - **Chrome Web Store** ([chrome.google.com/webstore/devconsole](https://chrome.google.com/webstore/devconsole)):
   - Ready to submit once developer registration is completed and `VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID_CWS` is configured in `.env.local`.
