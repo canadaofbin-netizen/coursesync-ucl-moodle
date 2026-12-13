@@ -433,6 +433,7 @@ export class SyncEngine {
       mode,
       startedAt: Date.now(),
       recentFiles: [],
+      courseSummaries: [],
       scanPreview: mode === 'scan' ? [] : undefined,
     };
 
@@ -654,6 +655,7 @@ export class SyncEngine {
     try {
       for (const { course, rootFolder, effectiveCategory } of targetCoursePlans) {
         if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+        const courseStartCount = progress.newFilesCount + progress.updatedFilesCount;
 
         progress.currentCourse = `${course.primaryCode} — ${course.cleanTitle}`;
         progress.currentStep = `Scanning ${course.primaryCode}...`;
@@ -2319,6 +2321,21 @@ export class SyncEngine {
           } catch (err) {
             await handleIndexWriteError(err, `INDEX.md for ${course.primaryCode}`, course.primaryCode);
           }
+        }
+
+        // Record clean per-course summary for the Popup (1 row per synced course)
+        if (mode === 'sync') {
+          const courseDelta = Math.max(0, progress.newFilesCount + progress.updatedFilesCount - courseStartCount);
+          progress.courseSummaries = [
+            ...(progress.courseSummaries ?? []),
+            {
+              courseId: course.id,
+              courseCode: course.primaryCode,
+              courseTitle: course.cleanTitle,
+              newFilesCount: courseDelta,
+            },
+          ];
+          emit();
         }
       }
 

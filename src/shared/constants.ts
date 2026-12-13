@@ -259,6 +259,7 @@ export const INITIAL_PROGRESS: SyncProgressState = {
   errorCount: 0,
   bytesDownloaded: 0,
   recentFiles: [],
+  courseSummaries: [],
 };
 
 /**

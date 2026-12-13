@@ -1,6 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef } from 'react';
 import ReactDOM from 'react-dom/client';
-import { installDemoChromeMock, type VirtualFileEntry } from './mockChrome';
+import { installDemoChromeMock } from './mockChrome';
 import { PopupApp } from '../ui/popup/PopupApp';
 import { OptionsApp } from '../ui/options/OptionsApp';
 import '../ui/styles.css';
@@ -13,15 +13,11 @@ const demo = installDemoChromeMock(() => scrollToOptions());
 
 const DemoPlayground: React.FC = () => {
   const optionsRef = useRef<HTMLDivElement | null>(null);
-  const [files, setFiles] = useState<VirtualFileEntry[]>(demo.getVirtualFiles());
 
   useEffect(() => {
     scrollToOptions = () => {
       optionsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     };
-    return demo.subscribe(() => {
-      setFiles(demo.getVirtualFiles());
-    });
   }, []);
 
   return (
@@ -96,49 +92,6 @@ const DemoPlayground: React.FC = () => {
             }}
           >
             <PopupApp />
-          </div>
-
-          <div
-            className="card"
-            style={{
-              marginTop: 14,
-              width: 360,
-              maxWidth: '100%',
-            }}
-          >
-            <div className="row-between" style={{ marginBottom: 6 }}>
-              <strong style={{ fontSize: 12.5 }}>Output folder preview</strong>
-              <span className="muted tnum">{files.length} files</span>
-            </div>
-            {files.length === 0 ? (
-              <div className="muted" style={{ padding: '8px 0' }}>
-                Click <strong>Sync Now</strong> to preview organized file paths.
-              </div>
-            ) : (
-              <div
-                style={{
-                  maxHeight: 260,
-                  overflowY: 'auto',
-                  borderTop: '1px solid #e4e4e7',
-                  paddingTop: 6,
-                  fontSize: 11.5,
-                  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
-                }}
-              >
-                {files.map((f) => (
-                  <div
-                    key={f.path}
-                    style={{
-                      padding: '4px 0',
-                      borderBottom: '1px solid #f4f4f5',
-                      wordBreak: 'break-all',
-                    }}
-                  >
-                    <span>{f.path}</span>
-                  </div>
-                ))}
-              </div>
-            )}
           </div>
         </div>
 

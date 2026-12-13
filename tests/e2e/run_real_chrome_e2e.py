@@ -275,16 +275,20 @@ def main():
             opts.emulate_media(color_scheme="light")
             record("E2E-3", "Options Minimal UI, Clean Light Mode, ARIA Tabs, Append-Only Default & Masked Key", "revisionCheckWindow=manual_only, password input & clean light mode verified")
 
-            # E2E-4: Scan Preview (real Moodle AJAX + folder + coursework + book + Ally + zero downloads!)
+            # E2E-4: Backend Scan Mode (real Moodle AJAX + folder + coursework + book + Ally + zero downloads!)
+            # Scan Preview button was removed from Popup UI for simplicity, so verify single-button UI + backend scan mode
             ctrl_reset("normal")
             popup.bring_to_front()
-            popup.click("button:has-text('Scan Preview')")
+            assert popup.locator("button:has-text('Scan Preview')").count() == 0, "Scan Preview button should be removed"
+            popup.evaluate(
+                """() => new Promise(r => chrome.runtime.sendMessage({ type: 'UI_TRIGGER_SYNC', mode: 'scan' }, r))"""
+            )
             scan_state = wait_for_sync_status(popup, {"up_to_date"}, timeout_s=30)
             preview = scan_state["progress"].get("scanPreview") or []
             assert len(preview) >= 7, f"Expected >=7 scanned items, got {len(preview)}"
             disk0 = list_disk_files(DL_DIR)
-            assert disk0 == {}, f"Scan Preview must download ZERO files! got={disk0}"
-            record("E2E-4", "Real-Chrome Scan Preview (Zero Downloads)", f"previewItems={len(preview)}, diskFiles=0")
+            assert disk0 == {}, f"Scan mode must download ZERO files! got={disk0}"
+            record("E2E-4", "Real-Chrome Backend Scan Mode (Zero Downloads) & Single-Button Popup", f"previewItems={len(preview)}, diskFiles=0, scanButtonRemoved=true")
 
             # E2E-5: Day 1 Full Real Sync with the new default layout (Downloads + smart_hierarchy + pdf_unified + tidy names) + Ally-first 202->200 + Nested Folder + Coursework + Book Ch2
             prev_fin = scan_state["progress"].get("finishedAt")
@@ -295,6 +299,11 @@ def main():
             prog1 = day1_state["progress"]
             assert prog1["errorCount"] == 0, f"Unexpected errors: {prog1}"
             assert prog1["allyPdfsCount"] >= 2, f"Expected Ally PDFs for DeckA + Large_12MiB_Deck, got {prog1['allyPdfsCount']}"
+            # Verify Popup displays 1 crisp per-course summary row (no file sizes)
+            popup.wait_for_selector("text=Synced courses", timeout=5000)
+            popup_text_after = popup.locator(".popup-shell").inner_text()
+            assert "BASC0047" in popup_text_after, f"Expected BASC0047 in Popup course summary: {popup_text_after}"
+            assert "MB" not in popup_text_after and "KB" not in popup_text_after, f"File sizes leaked in Popup: {popup_text_after}"
 
             disk1 = list_disk_files(DL_DIR)
             if not disk1:

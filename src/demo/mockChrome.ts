@@ -429,7 +429,7 @@ export function installDemoChromeMock(onOpenOptions: () => void): DemoController
       return { ok: false, alreadyRunning: true, error: 'A sync or scan is already running.' };
     }
     cancelCurrentRun = false;
-    const { courseRoots, planned } = planEnabledFiles(config);
+    const { enabledCourses, courseRoots, planned } = planEnabledFiles(config);
     const startedAt = Date.now();
 
     emitProgressChange({
@@ -495,6 +495,10 @@ export function installDemoChromeMock(onOpenOptions: () => void): DemoController
       let skippedCount = 0;
       let bytes = 0;
       const recent: SyncProgressState['recentFiles'] = [];
+      const courseCounts = new Map<number, { courseCode: string; courseTitle: string; newFilesCount: number }>();
+      for (const c of enabledCourses) {
+        courseCounts.set(c.id, { courseCode: c.primaryCode, courseTitle: c.cleanTitle, newFilesCount: 0 });
+      }
 
       for (let i = 0; i < planned.length; i++) {
         await new Promise((r) => {
@@ -508,7 +512,11 @@ export function installDemoChromeMock(onOpenOptions: () => void): DemoController
           skippedCount++;
         } else {
           syncedKeys.add(p.sample.item.resourceKey);
-          if (p.relPath || p.allyRelPath) newCount++;
+          if (p.relPath || p.allyRelPath) {
+            newCount++;
+            const summary = courseCounts.get(p.course.id);
+            if (summary) summary.newFilesCount++;
+          }
           if (p.relPath) {
             bytes += p.sample.bytes;
             upsertVirtual({ path: p.relPath, bytes: p.sample.bytes, kind: 'original' });
@@ -602,6 +610,10 @@ export function installDemoChromeMock(onOpenOptions: () => void): DemoController
         skippedCount,
         bytesDownloaded: bytes,
         recentFiles: recent.slice(0, 8),
+        courseSummaries: Array.from(courseCounts.entries()).map(([courseId, s]) => ({
+          courseId,
+          ...s,
+        })),
       });
     })();
 

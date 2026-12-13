@@ -227,6 +227,13 @@ export interface ScanPreviewItem {
   willGenerateAllyPdf: boolean;
 }
 
+export interface CourseSyncSummary {
+  courseId: number;
+  courseCode: string;
+  courseTitle: string;
+  newFilesCount: number;
+}
+
 export interface SyncProgressState {
   status: SyncStatusCode;
   mode: 'sync' | 'scan' | 'discover' | null;
@@ -249,6 +256,7 @@ export interface SyncProgressState {
     kind: 'original' | 'ally_pdf' | 'candidate_copy' | 'index';
     timestamp: number;
   }>;
+  courseSummaries?: CourseSyncSummary[];
   authUrl?: string;
   errorMessage?: string;
   scanPreview?: ScanPreviewItem[];

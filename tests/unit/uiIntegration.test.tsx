@@ -112,16 +112,19 @@ describe('PopupApp & OptionsApp UI integration', () => {
     expect(container.querySelectorAll('[role="tab"]').length).toBe(5);
     expect(container.querySelectorAll('[role="radio"]').length).toBeGreaterThanOrEqual(3);
 
-    // Switch to Files tab and confirm the three folder styles
+    // Switch to Files tab and confirm the clean built-in folder preview + 2 toggles
     const orgTab = Array.from(container.querySelectorAll('button')).find(
       (b) => b.textContent?.trim() === 'Files'
     );
     await act(async () => {
       orgTab!.click();
     });
-    expect(container.textContent).toContain('Smart hierarchy');
-    expect(container.textContent).toContain('Clean Moodle mirror');
-    expect(container.textContent).toContain('UCL strict');
+    expect(container.textContent).toContain('Folder structure');
+    expect(container.textContent).toContain('Keep original slides (.pptx / .docx) alongside PDF');
+    expect(container.textContent).toContain('Group courses by term');
+    expect(container.querySelector('[role="tree"]')).not.toBeNull();
+    expect(container.textContent).not.toContain('Clean Moodle mirror');
+    expect(container.textContent).not.toContain('UCL strict');
 
     // Switch to Log tab and confirm Copy Log button
     const logsTab = Array.from(container.querySelectorAll('button')).find(
@@ -132,13 +135,14 @@ describe('PopupApp & OptionsApp UI integration', () => {
     });
     expect(container.textContent).toContain('Copy Log');
 
-    // Switch to Schedule tab and save 06:00
+    // Switch to Schedule tab, confirm wake explanation, and save 06:00
     const schedTab = Array.from(container.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('Schedule')
     );
     await act(async () => {
       schedTab!.click();
     });
+    expect(container.textContent).toContain('asleep at 08:00');
     const btn0600 = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === '06:00');
     await act(async () => {
       btn0600!.click();
@@ -238,11 +242,6 @@ describe('OptionsApp Files & Courses tabs (smart hierarchy, file format, preview
     ...over,
   });
 
-  const radioByTitle = (title: string) =>
-    Array.from(container.querySelectorAll<HTMLElement>('[role="radio"]')).find(
-      (r) => r.querySelector('strong')?.textContent?.trim() === title
-    );
-
   const checkboxByLabel = (text: string) =>
     Array.from(container.querySelectorAll('label'))
       .find((l) => l.textContent?.includes(text))
@@ -261,7 +260,6 @@ describe('OptionsApp Files & Courses tabs (smart hierarchy, file format, preview
 
   const savedPatches = () =>
     sentMessages.flatMap((m) => (m.type === 'UI_SAVE_CONFIG' ? [m.patch] : []));
-  let failSaves = false;
 
   beforeEach(async () => {
     await clearAllDbStores();
@@ -272,7 +270,6 @@ describe('OptionsApp Files & Courses tabs (smart hierarchy, file format, preview
     root = createRoot(container);
     sentMessages = [];
     mockConfig = { ...DEFAULT_CONFIG };
-    failSaves = false;
 
     (globalThis as unknown as { chrome: unknown }).chrome = {
       runtime: {
@@ -282,7 +279,6 @@ describe('OptionsApp Files & Courses tabs (smart hierarchy, file format, preview
             return { config: mockConfig, progress: { ...INITIAL_PROGRESS }, nextScheduledAt: null };
           }
           if (msg.type === 'UI_SAVE_CONFIG') {
-            if (failSaves) return { ok: false, error: 'Save failed' };
             mockConfig = { ...mockConfig, ...msg.patch };
           }
           if (msg.type === 'UI_SET_COURSE_PREF') {
@@ -312,20 +308,25 @@ describe('OptionsApp Files & Courses tabs (smart hierarchy, file format, preview
     container.remove();
   });
 
-  it('file format radio saves only fileFormatMode and the preview shows the PPT -> PDF effect', async () => {
+  it('Files tab shows live folder preview and only 2 toggles (keep original slides + group by term)', async () => {
     await render('Files');
 
-    expect(radioByTitle('One PDF per document')?.getAttribute('aria-checked')).toBe('true');
     expect(container.querySelector('[role="tree"]')).not.toBeNull();
+    expect(container.querySelectorAll('#panel-organization input[type="checkbox"]').length).toBe(2);
+    expect(container.textContent).not.toContain('Recommended');
+    expect(container.textContent).not.toContain('Readings layout');
+    expect(container.textContent).not.toContain('Candidate number');
+
     const unified = previewText();
     expect(unified).not.toContain('.pptx');
     expect(unified).not.toContain('_Ally.pdf');
-    // Year folders come from the real smart hierarchy builder
     expect(unified).toContain(resolveAcademicYearFolder(PREVIEW_SAMPLE_COURSES[0], undefined, Date.now()));
     expect(unified).toContain(resolveAcademicYearFolder(PREVIEW_SAMPLE_COURSES[1], undefined, Date.now()));
 
+    const keepOriginals = checkboxByLabel('Keep original slides');
+    expect(keepOriginals?.checked).toBe(false);
     await act(async () => {
-      radioByTitle('PDF + original')!.click();
+      keepOriginals!.click();
     });
     expect(savedPatches()).toContainEqual({ fileFormatMode: 'keep_both' });
     expect(savedPatches().some((p) => 'allyEnabled' in p || 'allyAlwaysKeepCopy' in p)).toBe(false);
@@ -333,21 +334,13 @@ describe('OptionsApp Files & Courses tabs (smart hierarchy, file format, preview
     expect(previewText()).toContain('_Ally.pdf');
 
     await act(async () => {
-      radioByTitle('Originals only')!.click();
+      keepOriginals!.click();
     });
-    expect(savedPatches()).toContainEqual({ fileFormatMode: 'originals_only' });
-    expect(previewText()).toContain('.pptx');
-    expect(previewText()).not.toContain('_Ally.pdf');
-  });
+    expect(savedPatches()).toContainEqual({ fileFormatMode: 'pdf_unified' });
+    expect(previewText()).not.toContain('.pptx');
 
-  it('smart style shows term + readings controls; switching style shows the notice and keeps the ucl_strict side effect', async () => {
-    await render('Files');
-
-    const groupByTerm = checkboxByLabel('Group by term');
-    expect(groupByTerm).toBeDefined();
-    expect(radioByTitle('By week')?.getAttribute('aria-checked')).toBe('true');
-    expect(radioByTitle('One folder, week tag')).toBeDefined();
-
+    const groupByTerm = checkboxByLabel('Group courses by term');
+    expect(groupByTerm?.checked).toBe(false);
     await act(async () => {
       groupByTerm!.click();
     });
@@ -355,43 +348,70 @@ describe('OptionsApp Files & Courses tabs (smart hierarchy, file format, preview
     expect(previewText()).toContain('Term 1');
 
     await act(async () => {
-      radioByTitle('One folder, week tag')!.click();
+      groupByTerm!.click();
     });
-    expect(savedPatches()).toContainEqual({ readingsLayout: 'flat_tagged' });
-
-    expect(container.textContent).not.toContain('Files already synced stay where they are');
-    await act(async () => {
-      radioByTitle('UCL strict')!.click();
-    });
-    expect(savedPatches()).toContainEqual({ namingPreset: 'ucl_strict', generateIndexMd: true });
-    expect(container.textContent).toContain('Files already synced stay where they are');
-    // Smart-only controls disappear
-    expect(checkboxByLabel('Group by term')).toBeUndefined();
-    expect(radioByTitle('By week')).toBeUndefined();
+    expect(savedPatches()).toContainEqual({ yearGrouping: 'academic_year' });
+    expect(previewText()).not.toContain('Term 1');
   });
 
-  it('tidy file names toggle is disabled with an explanation for ucl_strict', async () => {
-    await render('Files');
-    const tidy = checkboxByLabel('Tidy file names');
-    expect(tidy?.disabled).toBe(false);
-    expect(tidy?.checked).toBe(true);
-    expect(container.textContent).toContain('keeps code and data names unchanged');
+  it('Courses tab shows a clean checklist grouped by year/hubs with zero Group/Year dropdown clutter', async () => {
+    mockConfig = {
+      ...DEFAULT_CONFIG,
+      yearGrouping: 'academic_year',
+      discoveredCourses: [
+        demoCourse({}),
+        demoCourse({
+          id: 2,
+          primaryCode: 'COMP0002',
+          codes: ['COMP0002'],
+          cleanTitle: 'Programming',
+          academicYear: '26/27',
+        }),
+        demoCourse({
+          id: 3,
+          primaryCode: 'PALSTUT2',
+          codes: ['PALSTUT2'],
+          cleanTitle: 'Support Hub',
+          academicYear: '26/27',
+          categoryType: 'support',
+        }),
+      ],
+      coursePreferences: { 2: { courseId: 2, enabled: true, academicYearOverride: '24/25' } },
+    };
+    await render('Courses');
 
-    await act(async () => {
-      tidy!.click();
-    });
-    expect(savedPatches()).toContainEqual({ normalizeFilenames: false });
+    expect(container.querySelector('select[aria-label="Category for BASC0047"]')).toBeNull();
+    expect(container.querySelector('select[aria-label="Academic year for BASC0047"]')).toBeNull();
+    expect(container.querySelector('select[aria-label="Term for BASC0047"]')).toBeNull();
+    expect(Array.from(container.querySelectorAll('th')).map((th) => th.textContent)).toEqual([
+      'Sync',
+      'Code',
+      'Course',
+      'Sync',
+      'Code',
+      'Course',
+      'Sync',
+      'Code',
+      'Course',
+    ]);
+    expect(container.textContent).toContain('Academic Year 24/25');
+    expect(container.textContent).toContain('Academic Year 26/27');
+    expect(container.textContent).toContain('Department & Hubs');
+    expect(container.textContent).toContain('3 of 3 selected');
 
+    const box = container.querySelector<HTMLInputElement>('input[aria-label="Sync BASC0047 Machine Reasoning"]');
+    expect(box?.checked).toBe(true);
     await act(async () => {
-      radioByTitle('UCL strict')!.click();
+      box!.click();
     });
-    const tidyStrict = checkboxByLabel('Tidy file names');
-    expect(tidyStrict?.disabled).toBe(true);
-    expect(tidyStrict?.checked).toBe(false);
-    expect(container.textContent).toContain('uses UCL strict naming');
+    expect(sentMessages).toContainEqual({
+      type: 'UI_SET_COURSE_PREF',
+      courseId: 1,
+      pref: { enabled: false },
+    });
   });
 
-  it('Courses tab term and academic year selects send per-course overrides (smart hierarchy only)', async () => {
+  it('Courses tab shows Term selector only when Group courses by term is enabled', async () => {
     mockConfig = {
       ...DEFAULT_CONFIG,
       yearGrouping: 'year_and_term',
@@ -410,12 +430,8 @@ describe('OptionsApp Files & Courses tabs (smart hierarchy, file format, preview
     };
     await render('Courses');
 
-    expect(container.textContent).toContain('Academic Year 26/27');
-    expect(container.textContent).toContain('Academic Year 25/26');
-
     const termSelect = container.querySelector<HTMLSelectElement>('select[aria-label="Term for BASC0047"]');
     expect(termSelect).not.toBeNull();
-    expect(termSelect!.options[0].textContent).toBe('Auto (Term 1)');
     expect(Array.from(termSelect!.options).map((o) => o.textContent)).toEqual([
       'Auto (Term 1)',
       'Term 1',
@@ -443,92 +459,10 @@ describe('OptionsApp Files & Courses tabs (smart hierarchy, file format, preview
       courseId: 1,
       pref: { termOverride: null },
     });
-
-    const yearSelect = container.querySelector<HTMLSelectElement>(
-      'select[aria-label="Academic year for COMP0002"]'
-    );
-    expect(yearSelect).not.toBeNull();
-    const values = Array.from(yearSelect!.options).map((o) => o.value);
-    expect(values).toContain('25/26');
-    expect(values).toContain('26/27');
-    await act(async () => {
-      yearSelect!.value = '26/27';
-      yearSelect!.dispatchEvent(new Event('change', { bubbles: true }));
-    });
-    expect(sentMessages).toContainEqual({
-      type: 'UI_SET_COURSE_PREF',
-      courseId: 2,
-      pref: { academicYearOverride: '26/27' },
-    });
-  });
-
-  it('Courses tab hides term/year selects outside smart hierarchy', async () => {
-    mockConfig = {
-      ...DEFAULT_CONFIG,
-      namingPreset: 'clean_mirror',
-      discoveredCourses: [demoCourse({})],
-    };
-    await render('Courses');
-    expect(container.querySelector('select[aria-label="Term for BASC0047"]')).toBeNull();
-    expect(container.querySelector('select[aria-label="Academic year for BASC0047"]')).toBeNull();
-  });
-
-  it('Courses tab shows Term only with year_and_term grouping, and groups by override/detected year', async () => {
-    mockConfig = {
-      ...DEFAULT_CONFIG,
-      yearGrouping: 'academic_year',
-      discoveredCourses: [
-        demoCourse({}),
-        demoCourse({ id: 2, primaryCode: 'COMP0002', codes: ['COMP0002'], cleanTitle: 'Programming', academicYear: '26/27' }),
-        demoCourse({ id: 3, primaryCode: 'PALSTUT2', codes: ['PALSTUT2'], cleanTitle: 'Support Hub', academicYear: '26/27', categoryType: 'support' }),
-      ],
-      coursePreferences: { 2: { courseId: 2, enabled: true, academicYearOverride: '24/25' } },
-    };
-    await render('Courses');
-    expect(container.querySelector('select[aria-label="Term for BASC0047"]')).toBeNull();
-    expect(Array.from(container.querySelectorAll('th')).some((th) => th.textContent === 'Term')).toBe(false);
-    expect(container.textContent).not.toContain('Academic year and term decide');
-    expect(container.querySelector('select[aria-label="Academic year for BASC0047"]')).not.toBeNull();
-    // Override moves COMP0002 into its own year group; Support hubs stay in their own card
-    expect(container.textContent).toContain('Academic Year 24/25');
-    expect(container.textContent).toContain('Academic Year 26/27');
-    expect(container.textContent).toContain('Department & Hubs');
-  });
-
-  it('academic year choices never go below 00/01', async () => {
-    mockConfig = {
-      ...DEFAULT_CONFIG,
-      discoveredCourses: [demoCourse({ academicYear: '00/01', fullname: 'BASC0047_00-01: Machine Reasoning' })],
-    };
-    await render('Courses');
-    const yearSelect = container.querySelector<HTMLSelectElement>('select[aria-label="Academic year for BASC0047"]');
-    expect(yearSelect).not.toBeNull();
-    const values = Array.from(yearSelect!.options).map((o) => o.value).filter(Boolean);
-    expect(values.some((v) => v.startsWith('-'))).toBe(false);
-    expect(values.every((v) => /^\d{2}\/\d{2}$/.test(v))).toBe(true);
-  });
-
-  it('Files tab uses quiet "Default" text (no Recommended pill) and shows the style notice only after a successful save', async () => {
-    await render('Files');
-    expect(container.textContent).not.toContain('Recommended');
-    expect(container.querySelector('.badge-success')).toBeNull();
-    expect(radioByTitle('Smart hierarchy')?.textContent).toContain('Default');
-
-    failSaves = true;
-    await act(async () => {
-      radioByTitle('Clean Moodle mirror')!.click();
-    });
-    expect(container.textContent).not.toContain('Files already synced stay where they are');
-
-    failSaves = false;
-    await act(async () => {
-      radioByTitle('Clean Moodle mirror')!.click();
-    });
-    expect(container.textContent).toContain('Files already synced stay where they are');
   });
 });
 
-describe('PopupApp scan preview', () => {
+describe('PopupApp single action & per-course summary', () => {
   let container: HTMLDivElement;
   let root: Root;
 
@@ -539,33 +473,30 @@ describe('PopupApp scan preview', () => {
     container.remove();
   });
 
-  it('counts unified_pdf separately and shows the target .pdf name for Ally-first items in pdf_unified', async () => {
+  it('shows only Sync Now (no Scan Preview) and 1 clean row per synced course without file sizes', async () => {
     (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
-    const item = (over: Record<string, unknown>) => ({
-      courseCode: 'BASC0047',
-      courseTitle: 'Machine Reasoning',
-      sectionTitle: 'Week 1',
-      kind: 'resource',
-      willGenerateAllyPdf: false,
-      ...over,
-    });
-    const scanPreview = [
-      item({ filename: 'Deck A.pptx', relativePath: '2026-27/BASC0047/01 Lectures/Deck A.pdf', status: 'new', willGenerateAllyPdf: true }),
-      item({ filename: 'Kripke_Semantics_Paper.pdf', relativePath: '2026-27/BASC0047/02 Readings/Kripke Semantics Paper.pdf', status: 'new' }),
-      item({ filename: 'data.csv', relativePath: '2026-27/BASC0047/03 Labs & Data/data.csv', status: 'modified' }),
-      item({ filename: 'Deck B.pptx', relativePath: '', status: 'unified_pdf' }),
-      item({ filename: 'Old.pdf', relativePath: 'x/Old.pdf', status: 'exists' }),
-    ];
+
     (globalThis as unknown as { chrome: unknown }).chrome = {
       runtime: {
         sendMessage: vi.fn(async (msg: UiToSwMessage) => {
           if (msg.type === 'UI_GET_STATE') {
             return {
-              config: { ...DEFAULT_CONFIG, fileFormatMode: 'pdf_unified' },
-              progress: { ...INITIAL_PROGRESS, status: 'up_to_date', mode: 'scan', scanPreview },
+              config: { ...DEFAULT_CONFIG },
+              progress: {
+                ...INITIAL_PROGRESS,
+                status: 'up_to_date',
+                mode: 'sync',
+                newFilesCount: 3,
+                bytesDownloaded: 5_242_880,
+                lastSuccessAt: Date.now(),
+                courseSummaries: [
+                  { courseId: 104, courseCode: 'PALSTUT2', courseTitle: 'Support Hub', newFilesCount: 0 },
+                  { courseId: 101, courseCode: 'BASC0047', courseTitle: 'Machine Reasoning', newFilesCount: 3 },
+                ],
+              },
               nextScheduledAt: null,
             };
           }
@@ -574,23 +505,26 @@ describe('PopupApp scan preview', () => {
         openOptionsPage: vi.fn(),
       },
     };
+
     await act(async () => {
       root.render(<PopupApp />);
     });
+
     const text = container.textContent ?? '';
-    expect(text).toContain('3 new · 1 merged into PDF');
-    // Do not contradict "3 new" with an "Up to Date" badge
-    expect(text).not.toContain('Up to Date');
-    expect(text).toContain('Deck A.pdf');
-    expect(text).not.toContain('Deck A.pptx');
-    // Normalized destination basename shown for regular files too
-    expect(text).toContain('Kripke Semantics Paper.pdf');
-    expect(text).not.toContain('Kripke_Semantics_Paper.pdf');
-    expect(text).not.toContain('+PDF');
-    const deckRow = Array.from(container.querySelectorAll('.file-list li')).find((li) =>
-      li.textContent?.includes('Deck A.pdf')
-    );
-    expect(deckRow?.textContent).toMatch(/PDF$/);
-    expect(text).toContain('Deck B.pptx');
+    expect(text).toContain('Sync Now');
+    expect(text).not.toContain('Scan Preview');
+    expect(text).toContain('Synced courses');
+    expect(text).toContain('3 new files');
+    expect(text).not.toContain('MB');
+    expect(text).not.toContain('KB');
+
+    const rows = Array.from(container.querySelectorAll('.file-list li')).map((li) => li.textContent ?? '');
+    expect(rows.length).toBe(2);
+    // Courses with new files are sorted first
+    expect(rows[0]).toContain('BASC0047');
+    expect(rows[0]).toContain('Machine Reasoning');
+    expect(rows[0]).toContain('3 new');
+    expect(rows[1]).toContain('PALSTUT2');
+    expect(rows[1]).toContain('Up to date');
   });
 });

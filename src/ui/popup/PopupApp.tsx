@@ -7,7 +7,12 @@ import {
   STORAGE_KEYS,
 } from '../../shared/constants';
 import { sendUiMessage } from '../../shared/messaging';
-import type { SyncConfig, SyncProgressState, UiTriggerResponse } from '../../shared/types';
+import type {
+  CourseSyncSummary,
+  SyncConfig,
+  SyncProgressState,
+  UiTriggerResponse,
+} from '../../shared/types';
 
 const RUNNING_HEAL_POLL_MS = 5000;
 
@@ -27,13 +32,27 @@ function formatTime(ts: number | null): string {
   });
 }
 
-function shortFileEntry(relPath: string): { name: string; context: string } {
-  const parts = relPath.split('/').filter(Boolean);
-  const name = parts.pop() || relPath;
-  const codeMatch = relPath.match(/\b([A-Z]{3,5}\d{3,4}[A-Z]?|PALSTUT\d+)\b/);
-  if (codeMatch) return { name, context: codeMatch[1] };
-  const parent = parts.pop() ?? '';
-  return { name, context: parent };
+function deriveCourseSummaries(progress: SyncProgressState): CourseSyncSummary[] {
+  if (progress.courseSummaries && progress.courseSummaries.length > 0) {
+    return [...progress.courseSummaries].sort((a, b) => {
+      if (a.newFilesCount > 0 && b.newFilesCount === 0) return -1;
+      if (a.newFilesCount === 0 && b.newFilesCount > 0) return 1;
+      return 0;
+    });
+  }
+  if (!progress.recentFiles.length) return [];
+  const counts = new Map<string, number>();
+  for (const f of progress.recentFiles) {
+    const codeMatch = f.path.match(/\b([A-Z]{3,5}\d{3,4}[A-Z]?|PALSTUT\d+)\b/);
+    const key = codeMatch ? codeMatch[1] : f.path.split('/').filter(Boolean)[0] ?? 'Synced';
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return Array.from(counts.entries()).map(([code, count], idx) => ({
+    courseId: -(idx + 1),
+    courseCode: code,
+    courseTitle: code,
+    newFilesCount: count,
+  }));
 }
 
 function getBrandIconUrl(): string | null {
@@ -199,11 +218,11 @@ export const PopupApp: React.FC = () => {
       : 0;
   const isIndeterminate = isRunning && progress.totalItems === 0;
 
-  const handleSync = async (mode: 'sync' | 'scan') => {
+  const handleSync = async () => {
     setBusy(true);
     setNotice(null);
     try {
-      const res = await sendUiMessage<UiTriggerResponse>({ type: 'UI_TRIGGER_SYNC', mode });
+      const res = await sendUiMessage<UiTriggerResponse>({ type: 'UI_TRIGGER_SYNC', mode: 'sync' });
       if (res?.alreadyRunning) {
         setNotice({ kind: 'warn', text: res.error ?? 'A sync is already running.' });
       } else if (!res?.ok) {
@@ -250,17 +269,13 @@ export const PopupApp: React.FC = () => {
     config.destinationMode === 'downloads' ||
     (config.destinationMode === 'google_drive' && Boolean(config.googleDriveFolderId));
 
-  const scanNewItems = progress.scanPreview?.filter((i) => i.status === 'new' || i.status === 'modified') ?? [];
-  const scanMergedItems = progress.scanPreview?.filter((i) => i.status === 'unified_pdf') ?? [];
-  const newScanCount = scanNewItems.length;
-  const mergedScanCount = scanMergedItems.length;
-  const pdfUnified = config.fileFormatMode === 'pdf_unified';
+  const courseRows = !isRunning ? deriveCourseSummaries(progress) : [];
+  const totalNew = progress.newFilesCount + progress.updatedFilesCount;
 
   const hasSyncSummary =
     !isRunning &&
     (progress.lastSuccessAt !== null ||
-      progress.newFilesCount > 0 ||
-      progress.updatedFilesCount > 0 ||
+      totalNew > 0 ||
       progress.bytesDownloaded > 0);
 
   return (
@@ -280,8 +295,7 @@ export const PopupApp: React.FC = () => {
           </div>
         </div>
         <div className="row" style={{ gap: 4, flexShrink: 0 }}>
-          {!(progress.mode === 'scan' && progress.status === 'up_to_date' && newScanCount > 0) &&
-            renderStatusBadge(progress.status)}
+          {renderStatusBadge(progress.status)}
           {canQuickOpenDestination && (
             <button
               type="button"
@@ -438,30 +452,18 @@ export const PopupApp: React.FC = () => {
         </div>
       )}
 
-      {/* Primary Action Row */}
+      {/* Primary Action */}
       <div className="row">
         {!isRunning ? (
-          <>
-            <button
-              type="button"
-              className="btn btn-primary"
-              style={{ flex: 1 }}
-              disabled={busy || !isOnline}
-              onClick={() => void handleSync('sync')}
-            >
-              {progress.mode === 'scan' && newScanCount > 0
-                ? `Sync Now (${newScanCount} new)`
-                : 'Sync Now'}
-            </button>
-            <button
-              type="button"
-              className="btn"
-              disabled={busy || !isOnline}
-              onClick={() => void handleSync('scan')}
-            >
-              Scan Preview
-            </button>
-          </>
+          <button
+            type="button"
+            className="btn btn-primary"
+            style={{ flex: 1 }}
+            disabled={busy || !isOnline}
+            onClick={() => void handleSync()}
+          >
+            Sync Now
+          </button>
         ) : (
           <button
             type="button"
@@ -520,86 +522,50 @@ export const PopupApp: React.FC = () => {
         </div>
       )}
 
-      {/* Compact Last-Run Summary (only shown after a sync has run) */}
-      {hasSyncSummary && (
-        <div className="muted tnum" style={{ fontSize: 11.5 }}>
-          {progress.newFilesCount + progress.updatedFilesCount > 0 ? (
-            <>
-              {progress.newFilesCount + progress.updatedFilesCount} new file
-              {progress.newFilesCount + progress.updatedFilesCount === 1 ? '' : 's'}
-              {/* pdf_unified: Ally PDFs replace originals and are already counted as new */}
-              {!pdfUnified && progress.allyPdfsCount > 0
-                ? ` · ${progress.allyPdfsCount} Ally PDF`
-                : ''}
-            </>
-          ) : (
-            'Everything is up to date.'
-          )}
-        </div>
-      )}
-
-      {/* Scan Preview List */}
-      {!isRunning && progress.mode === 'scan' && progress.scanPreview && progress.scanPreview.length > 0 && (
+      {/* Synced Courses Summary (1 crisp row per course) */}
+      {!isRunning && courseRows.length > 0 ? (
         <div className="col" style={{ gap: 5 }}>
           <div className="row-between">
-            <span style={{ fontSize: 12, fontWeight: 500 }}>Preview</span>
-            <span className="muted tnum">
-              {newScanCount} new{mergedScanCount > 0 ? ` · ${mergedScanCount} merged into PDF` : ''}
+            <span style={{ fontSize: 12, fontWeight: 500 }}>Synced courses</span>
+            <span className="muted tnum" style={{ fontSize: 11.5 }}>
+              {totalNew > 0 ? `${totalNew} new file${totalNew === 1 ? '' : 's'}` : 'Up to date'}
             </span>
           </div>
           <ul className="file-list">
-            {scanNewItems.slice(0, 6).map((item, idx) => {
-              // Always show the final destination filename (respects Tidy file names & PDF unification)
-              const asPdf = pdfUnified && item.willGenerateAllyPdf;
-              const shown = item.relativePath.split('/').pop() || item.filename;
-              return (
-                <li key={idx}>
-                  <span className="truncate" title={item.relativePath}>
-                    <span className="muted">{item.courseCode} · </span>
-                    {shown}
+            {courseRows.map((c) => (
+              <li
+                key={c.courseId}
+                title={
+                  c.courseTitle && c.courseTitle !== c.courseCode
+                    ? `${c.courseCode} — ${c.courseTitle}`
+                    : c.courseCode
+                }
+              >
+                <span className="truncate">
+                  <span className="mono" style={{ fontWeight: 500 }}>
+                    {c.courseCode}
                   </span>
-                  {item.willGenerateAllyPdf && (
-                    <span className="muted" style={{ flexShrink: 0 }}>
-                      {asPdf ? 'PDF' : '+PDF'}
-                    </span>
-                  )}
-                </li>
-              );
-            })}
-            {scanMergedItems.slice(0, 3).map((item, idx) => (
-              <li key={`m${idx}`}>
-                <span className="truncate muted" title={item.filename}>
-                  {item.courseCode} · {item.filename}
+                  {c.courseTitle && c.courseTitle !== c.courseCode ? (
+                    <span className="muted"> · {c.courseTitle}</span>
+                  ) : null}
                 </span>
-                <span className="muted" style={{ flexShrink: 0 }}>
-                  merged
+                <span
+                  className={`tnum${c.newFilesCount === 0 ? ' muted' : ''}`}
+                  style={{ flexShrink: 0, fontWeight: c.newFilesCount > 0 ? 500 : 400 }}
+                >
+                  {c.newFilesCount > 0 ? `${c.newFilesCount} new` : 'Up to date'}
                 </span>
               </li>
             ))}
-            {newScanCount === 0 && mergedScanCount === 0 && <li className="muted">Everything is up to date.</li>}
           </ul>
         </div>
-      )}
-
-      {/* Recent Files */}
-      {!isRunning && progress.recentFiles.length > 0 && (
-        <div className="col" style={{ gap: 5 }}>
-          <span style={{ fontSize: 12, fontWeight: 500 }}>Recent files</span>
-          <ul className="file-list">
-            {progress.recentFiles.slice(0, 5).map((f, idx) => {
-              const { name, context } = shortFileEntry(f.path);
-              return (
-                <li key={idx} title={f.path}>
-                  <span className="truncate">
-                    {context ? <span className="muted">{context} · </span> : null}
-                    {name}
-                  </span>
-                </li>
-              );
-            })}
-          </ul>
+      ) : hasSyncSummary ? (
+        <div className="muted tnum" style={{ fontSize: 11.5 }}>
+          {totalNew > 0
+            ? `${totalNew} new file${totalNew === 1 ? '' : 's'}`
+            : 'Everything is up to date.'}
         </div>
-      )}
+      ) : null}
 
       <footer className="row-between muted popup-footer-bar">
         <span className="tnum">
