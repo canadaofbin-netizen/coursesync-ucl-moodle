@@ -1,53 +1,67 @@
 # CourseSync for UCL Moodle (Unofficial)
 
-> **Disclaimer:** CourseSync is an independent, unofficial student-built Chrome Extension (Manifest V3) for organizing and syncing your enrolled UCL Moodle course materials. It is **not** affiliated with, endorsed by, or officially supported by University College London (UCL) or Moodle Pty Ltd.
+CourseSync is a lightweight Chrome and Microsoft Edge extension that checks your enrolled UCL Moodle modules once a day and saves new lecture slides, readings, labs, and coursework into one tidy folder on your computer or Google Drive.
 
-## Features
-- **Zero-Hardcoding Enrolled Course Discovery:** Automatically discovers your enrolled UCL Moodle courses via Moodle 4.x AJAX (`core_course_get_enrolled_courses_by_timeline_classification`, paginated) with a `GET`-only HTML fallback. Current/in-progress courses are enabled by default while past academic years stay unchecked.
-- **Full UCL Moodle 4.x Format Support:** Authoritatively maps Topics, Weekly, UCL Format (`/course/section.php`), Grid, and Tiles courses via `core_courseformat_get_state`, expands `/mod/folder` (preserving nested subfolders), harvests `/mod/assign` & `/mod/coursework` briefs/rubrics + `/mod/page` + `/mod/book` (multi-chapter) attachments, and filters out peer media dumps via a strict `pluginfile.php` allowlist.
-- **Daily Append-Only Sync (Default):** Scrapes new Moodle materials once per day on your schedule into one organized folder and never overwrites or fights files you edit, move, or delete afterward (optional revision re-checking remains available in Settings).
-- **Blackboard Ally (`A↓`) Tagged PDF Dual-Format Conversion:** Generates searchable Tagged PDFs alongside `.pptx`/`.ppt`/`.docx` decks using a 2-phase per-section pipeline (skips redundant conversion whenever a lecturer already uploaded a native `.pdf`, proactively refreshes expiring JWTs, and retries freshly uploaded slides automatically).
-- **3-Tier Pluggable Streaming Storage (`<= 16 MiB` Peak RAM):**
-  1. **Mode A — Google Drive (`drive.file` scope + Google Picker):** Unattended 8 MiB Resumable Uploads to My Drive or Shared Drives (`supportsAllDrives=true`) with zero CASA audit overhead.
-  2. **Mode B — Chrome `Downloads/` Subfolder:** Zero-OAuth unattended local sync with disk-backed OPFS spooling (`> 10 MiB`) and download bubble suppression (`downloads.ui`).
-  3. **Mode C — Arbitrary Local Folder (`File System Access API`):** Direct disk streaming to Desktop, Documents, or external drives with full-tab 1-click permission recovery.
-- **Flexible Organization Presets:**
-  - **Clean Moodle Mirror (Default):** Preserves original lecturer filenames inside clean ordered section folders.
-  - **UCL Strict Academic Mode (Opt-in Toggle):** Deterministic naming (`01_CODE_Title/02_Lectures/Week_01_.../CODE_Week_01_...`), `Homework/` & `Readings/` isolation, preserved STEM dataset extensions (`.csv`, `.Rmd`, `.RData`, `.py`, `.ipynb`, etc.), dirty-hash-gated `INDEX.md` + SHA-256 Master Manifest, and optional create-once **Candidate Number** anonymous submission copies (strictly never overwritten).
-- **100% On-Device Privacy & Anti-Bot Respect:** Zero relay servers, zero analytics. Immediately pauses and notifies you if UCL SSO sign-in or Cloudflare verification is needed — never attempts bypass.
+- **Install (Microsoft Edge Add-ons):** [CourseSync for UCL Moodle (Unofficial)](https://microsoftedge.microsoft.com/addons/detail/coursesync-for-ucl-moodle/gnglnkmoiheahjhdnfiljgdplmpnlmla)
+- **Try the UI in your browser:** [coursesync.me/demo](https://coursesync.me/demo/)
+- **Homepage & Privacy Policy:** [coursesync.me](https://coursesync.me/) · [Privacy](https://coursesync.me/privacy.html) · [Terms](https://coursesync.me/terms.html)
 
-## Install
-- **Interactive Live Web Demo (No Install Needed):** [Try CourseSync Popup & Settings Live Playground (`https://coursesync.me/demo/`)](https://coursesync.me/demo/)
-- **Microsoft Edge Add-ons Store (Official Live Listing):** [CourseSync for UCL Moodle (Unofficial) on Microsoft Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/coursesync-for-ucl-moodle/gnglnkmoiheahjhdnfiljgdplmpnlmla)
-- **Google Chrome / Brave / Naver Whale (Local Unpacked Load):**
-1. Install dependencies and build:
-   ```bash
-   npm install
-   npm run build:dev
-   ```
-2. Open `chrome://extensions` (or `edge://extensions` / `whale://extensions`), enable **Developer mode**, click **Load unpacked**, and select the `dist/` folder.
-3. Make sure you are signed into `https://moodle.ucl.ac.uk`, then click the **CourseSync** toolbar icon and run **Scan Preview** or **Sync Now**.
+> **Disclaimer:** CourseSync is an independent student project and is not affiliated with, endorsed by, or supported by University College London (UCL), Moodle Pty Ltd, Blackboard Ally, or Google LLC.
 
-## Build & Verification Commands
-```bash
-npm ci                     # Install exact locked dependencies (package-lock.json)
-npm run typecheck          # Strict TypeScript check
-npm run test               # Full Vitest unit, UI, hardening & multi-env suite
-node scripts/test-env-matrix.mjs # Build env-var matrix & CWS/OAuth negative compliance checks
-npm run build:dev          # Development build (optional .env.local CWS key)
-npm run build:cws          # Production Chrome Web Store build (strips "key")
-npm run build:edge         # Production Microsoft Edge Add-ons build (strips "key")
-python3 scripts/package-releases.py --target edge   # Typecheck + tests, then verified Edge release ZIP in release/
+---
+
+## How your files are organized
+
+By default, CourseSync groups courses by academic year and separates lectures, readings, labs, assessments, and past papers:
+
+```text
+UCL_Moodle_Sync/
+├── 2026-27/
+│   └── BASC0047 - Machine Reasoning/
+│       ├── 00 Course Info/Module Syllabus.pdf
+│       ├── 01 Lectures/Week 01 - Foundations/Lecture 01.pdf
+│       ├── 02 Readings/Week 01 - Foundations/Russell Norvig Ch1.pdf
+│       ├── 03 Labs & Data/Week 01 - Foundations/experiment_data.csv
+│       └── 04 Assessments/Coursework 1/CW1 Brief.pdf
+└── 99 Department & Hubs/
+    └── PALS Student Hub/Student Handbook.pdf
 ```
 
-### Build environment checks
-- Copy `.env.example` to `.env.local`; it lists every variable `scripts/build.mjs` reads.
-- `npm run build:cws` with `VITE_ENABLE_GDRIVE=true` **fails** unless `VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID_CWS` is set and differs from the dev `VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID`. `verify-build.mjs --target=cws` applies the same rule to the built manifest.
-- `VITE_HOSTED_PICKER_MATCH_PATTERN` should be `https://coursesync.me/*` (the github.io URL redirects to the custom domain).
-- `test-env-matrix.mjs` builds every cell into a temporary directory with `COURSESYNC_IGNORE_ENV_LOCAL=1` and `COURSESYNC_OUT_DIR`, so it never modifies `.env.local` or `dist/`.
-- `package-releases.py` rebuilds the dev `dist/` at the end even if packaging fails.
+- **One PDF per lecture (default):** Keeps the lecturer's PDF if one is uploaded, or fetches a Blackboard Ally Tagged PDF for `.pptx`/`.docx` decks so you don't get duplicates. Editable templates, code, and datasets always keep their original format.
+- **Tidy file names (default):** Cleans up inconsistent lecturer filenames (e.g., `L3_prop_logic_v2_FINAL.pptx` → `Lecture 03 - Prop Logic.pdf`) while preserving script-referenced code and data names.
+- **Flexible destinations:** Save to your browser's `Downloads/UCL_Moodle_Sync/` folder (default), pick any local folder via the File System Access API, or optionally connect Google Drive (`drive.file` scope).
+- **Leaves your edits alone:** Runs once a day on your schedule (default `08:00`) and only adds new materials. You can also switch to a plain Moodle mirror or numbered strict layout in **Settings → Files**.
 
-## Documentation & Submission Guides
-- [Google Cloud OAuth & Hosted Picker Setup Guide ($0)](./docs/GCP_OAUTH_SETUP_GUIDE.md)
-- [Chrome Web Store & Microsoft Edge Add-ons Submission Pack](./docs/CWS_AND_EDGE_SUBMISSION_PACK.md)
-- [Live Privacy Policy & Hosted Picker (`hosted-pages/`)](https://coursesync.me/)
+## Privacy summary
+
+- Runs strictly in your browser — no CourseSync backend server, no analytics, and no tracking.
+- Uses your existing browser login for `moodle.ucl.ac.uk` (`credentials: 'include'`); never asks for or stores your UCL password.
+- Google Drive is optional and uses only the non-sensitive `drive.file` scope. In *One PDF per document* mode, unmodified temporary originals created by CourseSync may be moved to Drive Trash (or removed from a custom local folder after SHA-256 verification) once a PDF is ready; files in `Downloads/` or edited by you are never deleted. See [coursesync.me/privacy.html](https://coursesync.me/privacy.html) for details.
+
+## FAQ
+
+- **Chrome/Edge asks where to save every file:** In browser settings (`chrome://settings/downloads` or `edge://settings/downloads`), turn off **"Ask where to save each file before downloading"** when using the `Downloads` destination.
+- **Sync paused with "Sign-in required" or "Verify Moodle":** UCL Moodle SSO expired or asked for MFA/Cloudflare verification. Click **Open UCL Moodle** in the popup, sign in normally, then click **Sync Now**. CourseSync never attempts to bypass login or verification screens.
+- **Why did a `.pptx` save as a `.pdf`?** By default, *One PDF per document* is enabled so slides are ready for annotation without duplicates. You can switch to **PDF + original** or **Originals only** under **Settings → Files**.
+
+---
+
+## Local build & development
+
+```bash
+npm ci                                            # Install locked dependencies
+npm run dev                                       # Interactive UI preview on http://localhost:3000/
+npm run typecheck                                 # TypeScript check
+npm test                                          # Vitest unit & integration suite
+node scripts/test-env-matrix.mjs                  # Multi-store manifest & compliance checks
+npm run build:dev                                 # Unpacked build in dist/ (load via chrome://extensions)
+python3 scripts/package-releases.py --target edge # Verified Edge release ZIP in release/
+```
+
+To build with Google Drive enabled, copy `.env.example` to `.env.local` and fill in your OAuth Client IDs. For Chrome Web Store production builds (`npm run build:cws`), `VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID_CWS` must be set and distinct from the dev client ID.
+
+## Documentation & License
+
+- [Store Submission Pack](./docs/CWS_AND_EDGE_SUBMISSION_PACK.md)
+- [Google Cloud OAuth & Picker Setup](./docs/GCP_OAUTH_SETUP_GUIDE.md)
+- [Changelog](./CHANGELOG.md) · [Security](./SECURITY.md) · [MIT License](./LICENSE)

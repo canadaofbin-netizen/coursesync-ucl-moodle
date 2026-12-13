@@ -17,12 +17,6 @@ interface StatePayload {
   nextScheduledAt: number | null;
 }
 
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
 function formatTime(ts: number | null): string {
   if (!ts) return 'Never';
   return new Date(ts).toLocaleString([], {
@@ -33,10 +27,13 @@ function formatTime(ts: number | null): string {
   });
 }
 
-function shortFileName(relPath: string): { name: string; folder: string } {
-  const idx = relPath.lastIndexOf('/');
-  if (idx < 0) return { name: relPath, folder: '' };
-  return { name: relPath.slice(idx + 1), folder: relPath.slice(0, idx) };
+function shortFileEntry(relPath: string): { name: string; context: string } {
+  const parts = relPath.split('/').filter(Boolean);
+  const name = parts.pop() || relPath;
+  const codeMatch = relPath.match(/\b([A-Z]{3,5}\d{3,4}[A-Z]?|PALSTUT\d+)\b/);
+  if (codeMatch) return { name, context: codeMatch[1] };
+  const parent = parts.pop() ?? '';
+  return { name, context: parent };
 }
 
 function getBrandIconUrl(): string | null {
@@ -283,7 +280,8 @@ export const PopupApp: React.FC = () => {
           </div>
         </div>
         <div className="row" style={{ gap: 4, flexShrink: 0 }}>
-          {renderStatusBadge(progress.status)}
+          {!(progress.mode === 'scan' && progress.status === 'up_to_date' && newScanCount > 0) &&
+            renderStatusBadge(progress.status)}
           {canQuickOpenDestination && (
             <button
               type="button"
@@ -451,7 +449,9 @@ export const PopupApp: React.FC = () => {
               disabled={busy || !isOnline}
               onClick={() => void handleSync('sync')}
             >
-              Sync Now
+              {progress.mode === 'scan' && newScanCount > 0
+                ? `Sync Now (${newScanCount} new)`
+                : 'Sync Now'}
             </button>
             <button
               type="button"
@@ -506,22 +506,35 @@ export const PopupApp: React.FC = () => {
 
       {/* Quiet Day-0 Line */}
       {hydrated && !isRunning && progress.status === 'idle' && progress.lastSuccessAt === null && (
-        <div className="muted" style={{ fontSize: 12 }}>
-          {config.scheduleEnabled
-            ? `Scheduled daily at ${config.dailyTime}.`
-            : 'Automatic daily sync is off.'}
+        <div className="col muted" style={{ gap: 2, fontSize: 12 }}>
+          <span>
+            {config.scheduleEnabled
+              ? `Scheduled daily at ${config.dailyTime}.`
+              : 'Automatic daily sync is off.'}
+          </span>
+          {config.destinationMode === 'downloads' && (
+            <span style={{ fontSize: 11 }}>
+              Keep browser &ldquo;Ask where to save each file&rdquo; off for unattended Downloads.
+            </span>
+          )}
         </div>
       )}
 
       {/* Compact Last-Run Summary (only shown after a sync has run) */}
       {hasSyncSummary && (
-        <div className="row-between muted tnum" style={{ fontSize: 11.5 }}>
-          <span>
-            {progress.newFilesCount + progress.updatedFilesCount} new
-            {/* pdf_unified: Ally PDFs replace originals and are already counted as new */}
-            {!pdfUnified && progress.allyPdfsCount > 0 ? ` · ${progress.allyPdfsCount} Ally PDF` : ''}
-          </span>
-          <span>{formatBytes(progress.bytesDownloaded)}</span>
+        <div className="muted tnum" style={{ fontSize: 11.5 }}>
+          {progress.newFilesCount + progress.updatedFilesCount > 0 ? (
+            <>
+              {progress.newFilesCount + progress.updatedFilesCount} new file
+              {progress.newFilesCount + progress.updatedFilesCount === 1 ? '' : 's'}
+              {/* pdf_unified: Ally PDFs replace originals and are already counted as new */}
+              {!pdfUnified && progress.allyPdfsCount > 0
+                ? ` · ${progress.allyPdfsCount} Ally PDF`
+                : ''}
+            </>
+          ) : (
+            'Everything is up to date.'
+          )}
         </div>
       )}
 
@@ -536,9 +549,9 @@ export const PopupApp: React.FC = () => {
           </div>
           <ul className="file-list">
             {scanNewItems.slice(0, 6).map((item, idx) => {
-              // pdf_unified: an Ally-first item is saved as the PDF only, so show the target .pdf name
+              // Always show the final destination filename (respects Tidy file names & PDF unification)
               const asPdf = pdfUnified && item.willGenerateAllyPdf;
-              const shown = asPdf ? (item.relativePath.split('/').pop() || item.filename) : item.filename;
+              const shown = item.relativePath.split('/').pop() || item.filename;
               return (
                 <li key={idx}>
                   <span className="truncate" title={item.relativePath}>
@@ -574,15 +587,12 @@ export const PopupApp: React.FC = () => {
           <span style={{ fontSize: 12, fontWeight: 500 }}>Recent files</span>
           <ul className="file-list">
             {progress.recentFiles.slice(0, 5).map((f, idx) => {
-              const { name, folder } = shortFileName(f.path);
+              const { name, context } = shortFileEntry(f.path);
               return (
                 <li key={idx} title={f.path}>
                   <span className="truncate">
+                    {context ? <span className="muted">{context} · </span> : null}
                     {name}
-                    {folder ? <span className="muted"> — {folder}</span> : null}
-                  </span>
-                  <span className="muted tnum" style={{ flexShrink: 0 }}>
-                    {formatBytes(f.bytes)}
                   </span>
                 </li>
               );
@@ -593,8 +603,8 @@ export const PopupApp: React.FC = () => {
 
       <footer className="row-between muted popup-footer-bar">
         <span className="tnum">
-          Last: {formatTime(progress.lastSuccessAt)} · Next:{' '}
-          {config.scheduleEnabled ? formatTime(nextScheduledAt) : 'Off'}
+          {progress.lastSuccessAt ? `Last: ${formatTime(progress.lastSuccessAt)} · ` : ''}
+          Next: {config.scheduleEnabled ? formatTime(nextScheduledAt) : 'Off'}
         </span>
         <a
           href={PRIVACY_POLICY_URL}

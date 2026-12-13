@@ -11,12 +11,6 @@ const EDGE_STORE_URL =
 let scrollToOptions: () => void = () => {};
 const demo = installDemoChromeMock(() => scrollToOptions());
 
-function formatSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
 const DemoPlayground: React.FC = () => {
   const optionsRef = useRef<HTMLDivElement | null>(null);
   const [files, setFiles] = useState<VirtualFileEntry[]>(demo.getVirtualFiles());
@@ -33,6 +27,7 @@ const DemoPlayground: React.FC = () => {
   return (
     <div style={{ minHeight: '100vh', background: '#f6f7f8', color: '#18181b' }}>
       <header
+        className="demo-topbar"
         style={{
           background: '#ffffff',
           borderBottom: '1px solid #e4e4e7',
@@ -139,8 +134,7 @@ const DemoPlayground: React.FC = () => {
                       wordBreak: 'break-all',
                     }}
                   >
-                    <span>{f.path}</span>{' '}
-                    <span className="muted">({formatSize(f.bytes)})</span>
+                    <span>{f.path}</span>
                   </div>
                 ))}
               </div>

@@ -260,7 +260,10 @@ def main():
             opts.goto(f"chrome-extension://{ext_id}/options/index.html", wait_until="networkidle")
             opts.wait_for_selector("text=Downloads subfolder", timeout=8000)
             opts.wait_for_selector("a:has-text('Privacy Policy')", timeout=5000)
+            # Advanced OAuth / Picker inputs appear only when Google Drive is selected
+            opts.click("text=Google Drive")
             assert opts.locator("input[type='password']").count() == 1
+            opts.click("text=Downloads subfolder")
             opts.click("button:has-text('Schedule')")
             rev_val = opts.locator("select").first.input_value()
             assert rev_val == "manual_only", f"Expected Append-Only manual_only default, got {rev_val}"

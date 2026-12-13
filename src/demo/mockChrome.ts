@@ -612,7 +612,7 @@ export function installDemoChromeMock(onOpenOptions: () => void): DemoController
     runtime: {
       id: 'ihdjdhmhjpcillaemfepegfbgjbpjoef',
       getURL: (relPath: string) => `./${relPath.replace(/^\/+/, '')}`,
-      getManifest: () => ({ version: '0.1.1', name: 'CourseSync for UCL Moodle (Unofficial)' }),
+      getManifest: () => ({ version: '0.2.0', name: 'CourseSync for UCL Moodle (Unofficial)' }),
       openOptionsPage: () => {
         onOpenOptions();
         return Promise.resolve();

@@ -375,7 +375,7 @@ describe('OptionsApp Files & Courses tabs (smart hierarchy, file format, preview
     const tidy = checkboxByLabel('Tidy file names');
     expect(tidy?.disabled).toBe(false);
     expect(tidy?.checked).toBe(true);
-    expect(container.textContent).toContain('L3_prop_logic_v2_FINAL.pptx');
+    expect(container.textContent).toContain('keeps code and data names unchanged');
 
     await act(async () => {
       tidy!.click();
@@ -388,7 +388,7 @@ describe('OptionsApp Files & Courses tabs (smart hierarchy, file format, preview
     const tidyStrict = checkboxByLabel('Tidy file names');
     expect(tidyStrict?.disabled).toBe(true);
     expect(tidyStrict?.checked).toBe(false);
-    expect(container.textContent).toContain('Not available with UCL strict');
+    expect(container.textContent).toContain('uses UCL strict naming');
   });
 
   it('Courses tab term and academic year selects send per-course overrides (smart hierarchy only)', async () => {
@@ -480,6 +480,7 @@ describe('OptionsApp Files & Courses tabs (smart hierarchy, file format, preview
       discoveredCourses: [
         demoCourse({}),
         demoCourse({ id: 2, primaryCode: 'COMP0002', codes: ['COMP0002'], cleanTitle: 'Programming', academicYear: '26/27' }),
+        demoCourse({ id: 3, primaryCode: 'PALSTUT2', codes: ['PALSTUT2'], cleanTitle: 'Support Hub', academicYear: '26/27', categoryType: 'support' }),
       ],
       coursePreferences: { 2: { courseId: 2, enabled: true, academicYearOverride: '24/25' } },
     };
@@ -488,9 +489,10 @@ describe('OptionsApp Files & Courses tabs (smart hierarchy, file format, preview
     expect(Array.from(container.querySelectorAll('th')).some((th) => th.textContent === 'Term')).toBe(false);
     expect(container.textContent).not.toContain('Academic year and term decide');
     expect(container.querySelector('select[aria-label="Academic year for BASC0047"]')).not.toBeNull();
-    // Override moves COMP0002 into its own year group
+    // Override moves COMP0002 into its own year group; Support hubs stay in their own card
     expect(container.textContent).toContain('Academic Year 24/25');
     expect(container.textContent).toContain('Academic Year 26/27');
+    expect(container.textContent).toContain('Department & Hubs');
   });
 
   it('academic year choices never go below 00/01', async () => {
@@ -552,7 +554,7 @@ describe('PopupApp scan preview', () => {
     });
     const scanPreview = [
       item({ filename: 'Deck A.pptx', relativePath: '2026-27/BASC0047/01 Lectures/Deck A.pdf', status: 'new', willGenerateAllyPdf: true }),
-      item({ filename: 'Notes.pdf', relativePath: '2026-27/BASC0047/01 Lectures/Notes.pdf', status: 'new' }),
+      item({ filename: 'Kripke_Semantics_Paper.pdf', relativePath: '2026-27/BASC0047/02 Readings/Kripke Semantics Paper.pdf', status: 'new' }),
       item({ filename: 'data.csv', relativePath: '2026-27/BASC0047/03 Labs & Data/data.csv', status: 'modified' }),
       item({ filename: 'Deck B.pptx', relativePath: '', status: 'unified_pdf' }),
       item({ filename: 'Old.pdf', relativePath: 'x/Old.pdf', status: 'exists' }),
@@ -577,8 +579,13 @@ describe('PopupApp scan preview', () => {
     });
     const text = container.textContent ?? '';
     expect(text).toContain('3 new · 1 merged into PDF');
+    // Do not contradict "3 new" with an "Up to Date" badge
+    expect(text).not.toContain('Up to Date');
     expect(text).toContain('Deck A.pdf');
     expect(text).not.toContain('Deck A.pptx');
+    // Normalized destination basename shown for regular files too
+    expect(text).toContain('Kripke Semantics Paper.pdf');
+    expect(text).not.toContain('Kripke_Semantics_Paper.pdf');
     expect(text).not.toContain('+PDF');
     const deckRow = Array.from(container.querySelectorAll('.file-list li')).find((li) =>
       li.textContent?.includes('Deck A.pdf')

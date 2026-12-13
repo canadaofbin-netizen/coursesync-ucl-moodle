@@ -210,7 +210,7 @@ export function buildCourseRootFolder(
     return sanitizePathSegment(label, { maxLength: 60 });
   }
 
-  // UCL Strict Academic Mode (ucl_format_rules.md)
+  // UCL Strict Academic Mode
   const slugTitle = sanitizePathSegment(course.cleanTitle || course.fullname, {
     strictUnderscore: true,
     maxLength: 48,

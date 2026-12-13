@@ -924,7 +924,7 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
           await chrome.notifications.create(NOTIF_QUOTA_ID, {
             type: 'basic',
             iconUrl: chrome.runtime.getURL('icons/icon128.png'),
-            title: 'Google Drive Storage Full',
+            title: 'Google Drive is full',
             message: 'CourseSync paused because your Google Drive storage quota is full.',
             priority: 2,
           });
@@ -951,7 +951,7 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
           await chrome.notifications.create(NOTIF_DRIVE_AUTH_ID, {
             type: 'basic',
             iconUrl: chrome.runtime.getURL('icons/icon128.png'),
-            title: 'Google Drive Sign-In Needed',
+            title: 'Google Drive sign-in needed',
             message: 'Your Google Drive connection expired. Click to reconnect in CourseSync Settings.',
             priority: 2,
           });
@@ -978,17 +978,17 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
           const text =
             rawMsg.reason === 'needs_verification'
               ? {
-                  title: 'UCL Moodle Verification Needed',
+                  title: 'UCL Moodle verification needed',
                   message: 'Click to open UCL Moodle and complete verification, then resume sync.',
                 }
               : rawMsg.reason === 'needs_action'
                 ? {
-                    title: 'UCL Moodle Needs Your Action',
+                    title: 'UCL Moodle action needed',
                     message:
                       'Moodle needs you to complete an action (policy/MFA) in the browser. Click to open Moodle, then resume sync.',
                   }
                 : {
-                    title: 'UCL Moodle Sign-In Needed',
+                    title: 'UCL Moodle sign-in needed',
                     message: 'Your UCL Moodle session expired. Click to sign in and resume sync.',
                   };
           await chrome.notifications.create(NOTIF_AUTH_ID, {
@@ -1020,7 +1020,7 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
           await chrome.notifications.create(NOTIF_FSAA_ID, {
             type: 'basic',
             iconUrl: chrome.runtime.getURL('icons/icon128.png'),
-            title: 'Local Folder Permission Needed',
+            title: 'Local folder access needed',
             message: 'Click to re-authorize your selected local folder and resume CourseSync.',
             priority: 2,
           });
@@ -1058,7 +1058,7 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
             await chrome.notifications.create(NOTIF_COMPLETE_ID, {
               type: 'basic',
               iconUrl: chrome.runtime.getURL('icons/icon128.png'),
-              title: 'CourseSync Complete',
+              title: 'Sync finished',
               message: buildCompletionMessage(rawMsg.result, config.fileFormatMode),
             });
           }

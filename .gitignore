@@ -8,3 +8,5 @@ release/
 .DS_Store
 coverage/
 hosted-pages/demo/
+__pycache__/
+*.pyc

@@ -83,10 +83,10 @@ function getBrandIconUrl(): string | null {
 function getExtensionVersion(): string {
   try {
     return typeof chrome !== 'undefined' && chrome.runtime?.getManifest
-      ? chrome.runtime.getManifest().version || '0.1.1'
-      : '0.1.1';
+      ? chrome.runtime.getManifest().version || '0.2.0'
+      : '0.2.0';
   } catch {
-    return '0.1.1';
+    return '0.2.0';
   }
 }
 
@@ -670,9 +670,16 @@ export const OptionsApp: React.FC = () => {
   const showTerm = isSmart && config.yearGrouping === 'year_and_term';
   const nowMs = Date.now();
 
-  // Group discovered courses by the academic year their folder uses (override > detected > Moodle)
+  // Group discovered courses by where their folder actually lands (Support hubs separate from academic years)
   const groupedCourses = visibleCourses.reduce<Record<string, DiscoveredCourse[]>>((acc, c) => {
     const pref = config.coursePreferences[c.id];
+    const effectiveCat = pref?.categoryOverride ?? c.categoryType;
+    if ((isSmart || isStrict) && effectiveCat === 'support') {
+      const key = 'Department & Hubs';
+      acc[key] = acc[key] ?? [];
+      acc[key].push(c);
+      return acc;
+    }
     const year = pref?.academicYearOverride ?? safeDetectedYear(c, nowMs) ?? c.academicYear;
     const key = year ? `Academic Year ${year}` : 'Ongoing / Support Modules';
     acc[key] = acc[key] ?? [];
@@ -900,28 +907,29 @@ export const OptionsApp: React.FC = () => {
                 </div>
                 <span className="muted">Default</span>
               </div>
-              <p className="muted" style={{ margin: '6px 0 10px 22px' }}>
-                Saves course files inside your browser&rsquo;s <code>Downloads/</code> folder. Keep
-                &ldquo;Ask where to save each file&rdquo; turned off in browser settings so files
-                save without prompts.
+              <p className="muted" style={{ margin: '6px 0 0 22px' }}>
+                Saves files in <code>Downloads/</code>. Turn off browser &ldquo;Ask where to save
+                each file&rdquo; for automatic downloads.
               </p>
-              <div
-                className="row"
-                onClick={(e) => e.stopPropagation()}
-                onKeyDown={(e) => e.stopPropagation()}
-                style={{ maxWidth: 360, marginLeft: 22 }}
-              >
-                <span className="mono muted">Downloads/</span>
-                <input
-                  className="input"
-                  aria-label="Downloads subfolder name"
-                  value={draftValue('downloadsSubfolder')}
-                  onChange={(e) => setDraft('downloadsSubfolder', e.target.value)}
-                  onBlur={() =>
-                    void commitDraft('downloadsSubfolder', (v) => v.trim() || 'UCL_Moodle_Sync')
-                  }
-                />
-              </div>
+              {config.destinationMode === 'downloads' && (
+                <div
+                  className="row"
+                  onClick={(e) => e.stopPropagation()}
+                  onKeyDown={(e) => e.stopPropagation()}
+                  style={{ maxWidth: 360, margin: '10px 0 0 22px' }}
+                >
+                  <span className="mono muted">Downloads/</span>
+                  <input
+                    className="input"
+                    aria-label="Downloads subfolder name"
+                    value={draftValue('downloadsSubfolder')}
+                    onChange={(e) => setDraft('downloadsSubfolder', e.target.value)}
+                    onBlur={() =>
+                      void commitDraft('downloadsSubfolder', (v) => v.trim() || 'UCL_Moodle_Sync')
+                    }
+                  />
+                </div>
+              )}
             </div>
 
             <div
@@ -946,8 +954,8 @@ export const OptionsApp: React.FC = () => {
                 ) : null}
               </div>
               <p className="muted" style={{ margin: '6px 0 10px 22px' }}>
-                Save directly to any folder on your computer (Desktop, Documents, or external
-                drive). Your browser may ask to re-confirm access after a restart.
+                Save directly to any folder on your computer. Your browser may ask to re-confirm
+                access after a restart.
               </p>
               <div
                 className="row"
@@ -999,9 +1007,8 @@ export const OptionsApp: React.FC = () => {
                   )}
                 </div>
                 <p className="muted" style={{ margin: '6px 0 10px 22px' }}>
-                  Upload new files to a folder in your Google Drive. Uses the{' '}
-                  <code>drive.file</code> scope (only accesses folders and files created or chosen
-                  for CourseSync).
+                  Upload new files to a folder in your Google Drive. CourseSync only accesses
+                  folders and files it creates or that you pick.
                 </p>
                 <div
                   className="col"
@@ -1071,56 +1078,58 @@ export const OptionsApp: React.FC = () => {
                     </div>
                   )}
 
-                  <details style={{ marginTop: 2 }}>
-                    <summary className="muted" style={{ cursor: 'pointer', fontSize: 12 }}>
-                      Advanced (custom OAuth / Picker settings)
-                    </summary>
-                    <div className="col" style={{ gap: 8, marginTop: 8, maxWidth: 460 }}>
-                      <label className="muted">
-                        Hosted Picker URL
-                        <input
-                          className="input"
-                          placeholder="https://coursesync.me/picker.html"
-                          value={draftValue('googlePickerBaseUrl')}
-                          onChange={(e) => setDraft('googlePickerBaseUrl', e.target.value)}
-                          onBlur={() => void commitDraft('googlePickerBaseUrl', (v) => v.trim())}
-                        />
-                      </label>
-                      <label className="muted">
-                        GCP Project Number (<code>appId</code>)
-                        <input
-                          className="input"
-                          placeholder="123456789012"
-                          value={draftValue('googleGcpProjectNumber')}
-                          onChange={(e) => setDraft('googleGcpProjectNumber', e.target.value)}
-                          onBlur={() =>
-                            void commitDraft('googleGcpProjectNumber', (v) => v.trim())
-                          }
-                        />
-                      </label>
-                      <label className="muted">
-                        Google Picker API Key
-                        <input
-                          type="password"
-                          className="input"
-                          placeholder="AIza..."
-                          value={draftValue('googlePickerApiKey')}
-                          onChange={(e) => setDraft('googlePickerApiKey', e.target.value)}
-                          onBlur={() => void commitDraft('googlePickerApiKey', (v) => v.trim())}
-                        />
-                      </label>
-                      <label className="muted">
-                        Web OAuth Client ID (Edge / Brave / Whale)
-                        <input
-                          className="input"
-                          placeholder="xxxx.apps.googleusercontent.com"
-                          value={draftValue('googleWebClientId')}
-                          onChange={(e) => setDraft('googleWebClientId', e.target.value)}
-                          onBlur={() => void commitDraft('googleWebClientId', (v) => v.trim())}
-                        />
-                      </label>
-                    </div>
-                  </details>
+                  {config.destinationMode === 'google_drive' && (
+                    <details style={{ marginTop: 2 }}>
+                      <summary className="muted" style={{ cursor: 'pointer', fontSize: 12 }}>
+                        Advanced (custom OAuth / Picker settings)
+                      </summary>
+                      <div className="col" style={{ gap: 8, marginTop: 8, maxWidth: 460 }}>
+                        <label className="muted">
+                          Hosted Picker URL
+                          <input
+                            className="input"
+                            placeholder="https://coursesync.me/picker.html"
+                            value={draftValue('googlePickerBaseUrl')}
+                            onChange={(e) => setDraft('googlePickerBaseUrl', e.target.value)}
+                            onBlur={() => void commitDraft('googlePickerBaseUrl', (v) => v.trim())}
+                          />
+                        </label>
+                        <label className="muted">
+                          GCP Project Number (<code>appId</code>)
+                          <input
+                            className="input"
+                            placeholder="123456789012"
+                            value={draftValue('googleGcpProjectNumber')}
+                            onChange={(e) => setDraft('googleGcpProjectNumber', e.target.value)}
+                            onBlur={() =>
+                              void commitDraft('googleGcpProjectNumber', (v) => v.trim())
+                            }
+                          />
+                        </label>
+                        <label className="muted">
+                          Google Picker API Key
+                          <input
+                            type="password"
+                            className="input"
+                            placeholder="AIza..."
+                            value={draftValue('googlePickerApiKey')}
+                            onChange={(e) => setDraft('googlePickerApiKey', e.target.value)}
+                            onBlur={() => void commitDraft('googlePickerApiKey', (v) => v.trim())}
+                          />
+                        </label>
+                        <label className="muted">
+                          Web OAuth Client ID (Edge / Brave / Whale)
+                          <input
+                            className="input"
+                            placeholder="xxxx.apps.googleusercontent.com"
+                            value={draftValue('googleWebClientId')}
+                            onChange={(e) => setDraft('googleWebClientId', e.target.value)}
+                            onBlur={() => void commitDraft('googleWebClientId', (v) => v.trim())}
+                          />
+                        </label>
+                      </div>
+                    </details>
+                  )}
                 </div>
               </div>
             )}
@@ -1187,42 +1196,49 @@ export const OptionsApp: React.FC = () => {
           <label className="row" style={{ cursor: 'pointer' }}>
             <input
               type="checkbox"
-              checked={config.catchUpOnWakeOrStartup}
-              onChange={(e) => void updateConfig({ catchUpOnWakeOrStartup: e.target.checked })}
-            />
-            <span>Run missed sync if computer was asleep at {config.dailyTime}</span>
-          </label>
-
-          <label className="row" style={{ cursor: 'pointer' }}>
-            <input
-              type="checkbox"
               checked={config.notificationsEnabled}
               onChange={(e) => void updateConfig({ notificationsEnabled: e.target.checked })}
             />
             <span>Show desktop notifications</span>
           </label>
 
-          <div className="col" style={{ maxWidth: 420 }}>
-            <label htmlFor="revision-window" style={{ fontWeight: 500 }}>
-              Already downloaded files
-            </label>
-            <select
-              id="revision-window"
-              className="select"
-              value={config.revisionCheckWindow}
-              onChange={(e) =>
-                void updateConfig({
-                  revisionCheckWindow: e.target.value as SyncConfig['revisionCheckWindow'],
-                })
-              }
-            >
-              <option value="manual_only">
-                Keep existing files as-is (only download new files)
-              </option>
-              <option value="30d">Check last 30 days for lecturer updates</option>
-              <option value="all_active">Check all files on every sync</option>
-            </select>
-          </div>
+          <details style={{ marginTop: 2 }}>
+            <summary className="muted" style={{ cursor: 'pointer', fontSize: 12 }}>
+              More schedule options
+            </summary>
+            <div className="col" style={{ gap: 12, marginTop: 10 }}>
+              <label className="row" style={{ cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={config.catchUpOnWakeOrStartup}
+                  onChange={(e) => void updateConfig({ catchUpOnWakeOrStartup: e.target.checked })}
+                />
+                <span>Run missed sync if computer was asleep at {config.dailyTime}</span>
+              </label>
+
+              <div className="col" style={{ maxWidth: 420 }}>
+                <label htmlFor="revision-window" style={{ fontWeight: 500 }}>
+                  Already downloaded files
+                </label>
+                <select
+                  id="revision-window"
+                  className="select"
+                  value={config.revisionCheckWindow}
+                  onChange={(e) =>
+                    void updateConfig({
+                      revisionCheckWindow: e.target.value as SyncConfig['revisionCheckWindow'],
+                    })
+                  }
+                >
+                  <option value="manual_only">
+                    Keep existing files as-is (only download new files)
+                  </option>
+                  <option value="30d">Check last 30 days for lecturer updates</option>
+                  <option value="all_active">Check all files on every sync</option>
+                </select>
+              </div>
+            </div>
+          </details>
         </div>
       )}
 
@@ -1278,13 +1294,25 @@ export const OptionsApp: React.FC = () => {
             </div>
           </div>
 
-          {isSmart && config.discoveredCourses.length > 0 && (
-            <span className="muted">
-              {showTerm
-                ? 'Academic year and term decide where each course folder goes.'
-                : 'Academic year decides where each course folder goes.'}{' '}
-              Auto uses the course title and Moodle course dates.
-            </span>
+          {config.discoveredCourses.length > 0 && (
+            <div className="row-between muted" style={{ flexWrap: 'wrap', gap: 6 }}>
+              <span>
+                {isSmart
+                  ? showTerm
+                    ? 'Academic year and term decide where each course folder goes.'
+                    : 'Academic year decides where each course folder goes.'
+                  : 'Choose which courses to include in your daily sync.'}
+              </span>
+              <span className="tnum">
+                {
+                  config.discoveredCourses.filter((c) => {
+                    const p = config.coursePreferences[c.id];
+                    return p ? p.enabled : c.isInProgress;
+                  }).length
+                }{' '}
+                of {config.discoveredCourses.length} selected
+              </span>
+            </div>
           )}
 
           {config.discoveredCourses.length === 0 ? (
@@ -1308,7 +1336,6 @@ export const OptionsApp: React.FC = () => {
                         <th style={{ width: 110 }}>Group</th>
                         {isSmart && <th style={{ width: 120 }}>Academic year</th>}
                         {showTerm && <th style={{ width: 120 }}>Term</th>}
-                        <th style={{ width: 70 }}>Status</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -1332,7 +1359,7 @@ export const OptionsApp: React.FC = () => {
                             <td>{c.cleanTitle}</td>
                             <td>
                               <select
-                                className="select"
+                                className="select select-ghost"
                                 aria-label={`Category for ${c.primaryCode}`}
                                 style={{ padding: '3px 6px', width: 100, fontSize: 12 }}
                                 value={cat}
@@ -1350,7 +1377,7 @@ export const OptionsApp: React.FC = () => {
                                   <span className="muted">Hubs folder</span>
                                 ) : (
                                   <select
-                                    className="select"
+                                    className="select select-ghost"
                                     aria-label={`Academic year for ${c.primaryCode}`}
                                     style={{ padding: '3px 6px', width: 110, fontSize: 12 }}
                                     value={pref?.academicYearOverride ?? ''}
@@ -1384,7 +1411,7 @@ export const OptionsApp: React.FC = () => {
                                   <span className="muted">&mdash;</span>
                                 ) : (
                                   <select
-                                    className="select"
+                                    className="select select-ghost"
                                     aria-label={`Term for ${c.primaryCode}`}
                                     style={{ padding: '3px 6px', width: 110, fontSize: 12 }}
                                     value={pref?.termOverride ?? ''}
@@ -1408,7 +1435,6 @@ export const OptionsApp: React.FC = () => {
                                 )}
                               </td>
                             )}
-                            <td className="muted">{c.isInProgress ? 'Current' : 'Past'}</td>
                           </tr>
                         );
                       })}
@@ -1445,8 +1471,7 @@ export const OptionsApp: React.FC = () => {
                 title="Smart hierarchy"
                 badge="Default"
               >
-                Year → Course → Lectures / Readings / Labs / Assessments / Exams → Week:{' '}
-                <code>2026-27/BASC0047 - Machine Reasoning/01 Lectures/Week 01 - Foundations/</code>
+                Year &rarr; Course &rarr; Lectures / Readings / Labs / Assessments &rarr; Week.
               </RadioCard>
 
               <RadioCard
@@ -1454,8 +1479,7 @@ export const OptionsApp: React.FC = () => {
                 onSelect={() => void selectFolderStyle('clean_mirror')}
                 title="Clean Moodle mirror"
               >
-                Original Moodle section names, one folder per section:{' '}
-                <code>BASC0047 - Machine Reasoning/01_Week 1/Lecture 1.pdf</code>
+                Original Moodle section folders and filenames.
               </RadioCard>
 
               <RadioCard
@@ -1463,9 +1487,7 @@ export const OptionsApp: React.FC = () => {
                 onSelect={() => void selectFolderStyle('ucl_strict')}
                 title="UCL strict"
               >
-                Numbered folders with separate <code>Homework/</code> and <code>Readings/</code>{' '}
-                subfolders plus an <code>INDEX.md</code> file list:{' '}
-                <code>01_BASC0047_.../02_Lectures/Week_01_.../BASC0047_Week_01_...</code>
+                Numbered folders with <code>INDEX.md</code> and <code>CODE_Week_NN_...</code> names.
               </RadioCard>
             </div>
 
@@ -1480,7 +1502,7 @@ export const OptionsApp: React.FC = () => {
 
             {isSmart && (
               <div className="col sub-settings" style={{ gap: 10 }}>
-                <label className="row" style={{ cursor: 'pointer', alignItems: 'flex-start' }}>
+                <label className="row" style={{ cursor: 'pointer' }}>
                   <input
                     type="checkbox"
                     checked={config.yearGrouping === 'year_and_term'}
@@ -1490,14 +1512,7 @@ export const OptionsApp: React.FC = () => {
                       })
                     }
                   />
-                  <span className="col" style={{ gap: 2 }}>
-                    <span>Group by term</span>
-                    <span className="muted">
-                      Adds a <code>Term 1</code> / <code>Term 2</code> / <code>Term 3</code> /{' '}
-                      <code>Full Year</code> folder inside each year. Courses with no detected
-                      term stay directly under the year.
-                    </span>
-                  </span>
+                  <span>Group by term (Term 1 / Term 2 / Full Year)</span>
                 </label>
 
                 <div className="col" style={{ gap: 6 }}>
@@ -1530,18 +1545,6 @@ export const OptionsApp: React.FC = () => {
                 </div>
               </div>
             )}
-
-            <label className="row" style={{ cursor: 'pointer', marginTop: 4 }}>
-              <input
-                type="checkbox"
-                checked={config.generateIndexMd || config.namingPreset === 'ucl_strict'}
-                disabled={config.namingPreset === 'ucl_strict'}
-                onChange={(e) => void updateConfig({ generateIndexMd: e.target.checked })}
-              />
-              <span>
-                Create an <code>INDEX.md</code> summary file in each course folder
-              </span>
-            </label>
           </div>
 
           <div className="card col" style={{ gap: 10 }}>
@@ -1558,35 +1561,31 @@ export const OptionsApp: React.FC = () => {
                 title="One PDF per document"
                 badge="Default"
               >
-                Keeps the lecturer&rsquo;s PDF if there is one, otherwise the Ally PDF. The
-                original <code>.pptx</code>/<code>.docx</code> is kept only when no PDF can be
-                produced. Editable templates, code and data always keep their original format.
+                Keeps one clean PDF per lecture (templates, code and data stay as-is). Unmodified
+                temporary originals may be moved to Drive Trash or removed from a custom local
+                folder once replaced.
               </RadioCard>
               <RadioCard
                 checked={config.fileFormatMode === 'keep_both'}
                 onSelect={() => selectFileFormat('keep_both')}
                 title="PDF + original"
               >
-                Keeps the original slides/document and an Ally copy named{' '}
-                <code>*_Ally.pdf</code> next to it.
+                Keeps the original file plus an Ally PDF (<code>*_Ally.pdf</code>).
               </RadioCard>
               <RadioCard
                 checked={config.fileFormatMode === 'originals_only'}
                 onSelect={() => selectFileFormat('originals_only')}
                 title="Originals only"
               >
-                No Ally conversion. Files are saved exactly as uploaded; if a lecturer posts both
-                a PPT and a PDF, you get both.
+                No Ally conversion — saves files exactly as uploaded.
               </RadioCard>
             </div>
-
-            <hr className="divider" style={{ margin: '4px 0' }} />
 
             <label
               className="row"
               style={{
                 cursor: isStrict ? 'not-allowed' : 'pointer',
-                alignItems: 'flex-start',
+                marginTop: 2,
               }}
             >
               <input
@@ -1596,22 +1595,12 @@ export const OptionsApp: React.FC = () => {
                 disabled={isStrict}
                 onChange={(e) => void updateConfig({ normalizeFilenames: e.target.checked })}
               />
-              <span className="col" style={{ gap: 2 }}>
-                <span>Tidy file names</span>
+              <span>
+                Tidy file names{' '}
                 <span id="tidy-names-help" className="muted">
-                  {isStrict ? (
-                    <>
-                      Not available with UCL strict, which uses its own{' '}
-                      <code>CODE_Week_NN_...</code> file names.
-                    </>
-                  ) : (
-                    <>
-                      Cleans up inconsistent lecturer file names, e.g.{' '}
-                      <code>L3_prop_logic_v2_FINAL.pptx</code> →{' '}
-                      <code>Lecture 03 - Prop Logic.pdf</code>. Code and data files keep their
-                      names so scripts still work.
-                    </>
-                  )}
+                  {isStrict
+                    ? '(uses UCL strict naming)'
+                    : '(keeps code and data names unchanged)'}
                 </span>
               </span>
             </label>
@@ -1620,58 +1609,70 @@ export const OptionsApp: React.FC = () => {
           <div className="card col" style={{ gap: 8 }}>
             <div className="row-between">
               <strong>Folder preview</strong>
-              <span className="muted">Sample courses</span>
+              <span className="muted">Updates live</span>
             </div>
-            <span className="muted">
-              Where files would go with the settings above. Updates as you change them.
-            </span>
             <FolderTreePreview config={config} />
           </div>
 
-          <div className="card col" style={{ gap: 10 }}>
-            <strong>File options</strong>
-            <label className="row" style={{ cursor: 'pointer' }}>
-              <input
-                type="checkbox"
-                checked={config.includeAssignmentFeedback}
-                onChange={(e) =>
-                  void updateConfig({ includeAssignmentFeedback: e.target.checked })
-                }
-              />
-              <span>Include assignment feedback files</span>
-            </label>
+          <div className="card col" style={{ gap: 8 }}>
+            <details>
+              <summary style={{ cursor: 'pointer', fontWeight: 500, fontSize: 13 }}>
+                More file options
+              </summary>
+              <div className="col" style={{ gap: 10, marginTop: 12 }}>
+                <label className="row" style={{ cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={config.generateIndexMd || config.namingPreset === 'ucl_strict'}
+                    disabled={config.namingPreset === 'ucl_strict'}
+                    onChange={(e) => void updateConfig({ generateIndexMd: e.target.checked })}
+                  />
+                  <span>
+                    Create an <code>INDEX.md</code> summary file in each course folder
+                  </span>
+                </label>
 
-            <label className="row" style={{ cursor: 'pointer' }}>
-              <input
-                type="checkbox"
-                checked={config.skipLargeMedia}
-                onChange={(e) => void updateConfig({ skipLargeMedia: e.target.checked })}
-              />
-              <span>
-                Skip video/audio files over{' '}
-                {Math.round(config.maxMediaSizeBytes / (1024 * 1024))} MB
-              </span>
-            </label>
+                <label className="row" style={{ cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={config.includeAssignmentFeedback}
+                    onChange={(e) =>
+                      void updateConfig({ includeAssignmentFeedback: e.target.checked })
+                    }
+                  />
+                  <span>Include assignment feedback files</span>
+                </label>
 
-            <hr className="divider" style={{ margin: '4px 0' }} />
+                <label className="row" style={{ cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={config.skipLargeMedia}
+                    onChange={(e) => void updateConfig({ skipLargeMedia: e.target.checked })}
+                  />
+                  <span>Skip large video and audio files</span>
+                </label>
 
-            <div className="col" style={{ maxWidth: 340 }}>
-              <label htmlFor="candidate-number" style={{ fontWeight: 500 }}>
-                Candidate number for homework templates (optional)
-              </label>
-              <input
-                id="candidate-number"
-                className="input"
-                placeholder="e.g. ABCD1"
-                value={draftValue('candidateNumber')}
-                onChange={(e) => setDraft('candidateNumber', e.target.value)}
-                onBlur={() => void commitDraft('candidateNumber', (v) => v.trim().toUpperCase())}
-              />
-              <span className="muted">
-                Creates a working copy (e.g. <code>ABCD1_Week1_homework.Rmd</code>) once and never
-                overwrites it.
-              </span>
-            </div>
+                <div className="col" style={{ maxWidth: 340, marginTop: 2 }}>
+                  <label htmlFor="candidate-number" style={{ fontWeight: 500 }}>
+                    Candidate number for homework templates (optional)
+                  </label>
+                  <input
+                    id="candidate-number"
+                    className="input"
+                    placeholder="e.g. ABCD1"
+                    value={draftValue('candidateNumber')}
+                    onChange={(e) => setDraft('candidateNumber', e.target.value)}
+                    onBlur={() =>
+                      void commitDraft('candidateNumber', (v) => v.trim().toUpperCase())
+                    }
+                  />
+                  <span className="muted">
+                    Creates a working copy (e.g. <code>ABCD1_Week1_homework.Rmd</code>) once and
+                    never overwrites it.
+                  </span>
+                </div>
+              </div>
+            </details>
           </div>
         </div>
       )}
@@ -1779,18 +1780,6 @@ export const OptionsApp: React.FC = () => {
               <button
                 type="button"
                 className="btn btn-sm"
-                onClick={() =>
-                  void triggerSync(
-                    { mode: 'sync', forceVerify: true, forceRebuildIndex: true },
-                    'Started verification and index rebuild.'
-                  )
-                }
-              >
-                Verify &amp; rebuild index
-              </button>
-              <button
-                type="button"
-                className="btn btn-sm"
                 onClick={() => void handleClearCache()}
               >
                 Clear sync cache
@@ -1805,28 +1794,44 @@ export const OptionsApp: React.FC = () => {
             </div>
             <details style={{ marginTop: 2 }}>
               <summary className="muted" style={{ cursor: 'pointer', fontSize: 12 }}>
-                Import sync history (.json)
+                Advanced tools (rebuild index, import history)
               </summary>
-              <div className="col" style={{ gap: 8, marginTop: 8 }}>
-                <span className="muted">
-                  Paste a resource-ID JSON map to mark existing files as already synced.
-                </span>
-                <textarea
-                  className="textarea"
-                  aria-label="Resource ID JSON map"
-                  placeholder='{"8850997": "Lecture_05.pptx"}'
-                  value={ridJsonInput}
-                  onChange={(e) => setRidJsonInput(e.target.value)}
-                />
+              <div className="col" style={{ gap: 10, marginTop: 10 }}>
                 <div className="row">
                   <button
                     type="button"
                     className="btn btn-sm"
-                    disabled={!ridJsonInput.trim()}
-                    onClick={() => void handleImportRidJson()}
+                    onClick={() =>
+                      void triggerSync(
+                        { mode: 'sync', forceVerify: true, forceRebuildIndex: true },
+                        'Started verification and index rebuild.'
+                      )
+                    }
                   >
-                    Import
+                    Verify &amp; rebuild index
                   </button>
+                </div>
+                <div className="col" style={{ gap: 6 }}>
+                  <span className="muted">
+                    Paste a resource-ID JSON map to mark existing files as already synced.
+                  </span>
+                  <textarea
+                    className="textarea"
+                    aria-label="Resource ID JSON map"
+                    placeholder='{"8850997": "Lecture_05.pptx"}'
+                    value={ridJsonInput}
+                    onChange={(e) => setRidJsonInput(e.target.value)}
+                  />
+                  <div className="row">
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={!ridJsonInput.trim()}
+                      onClick={() => void handleImportRidJson()}
+                    >
+                      Import
+                    </button>
+                  </div>
                 </div>
               </div>
             </details>

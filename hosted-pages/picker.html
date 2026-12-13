@@ -17,19 +17,19 @@
     <style>
       :root {
         color-scheme: light;
-        --bg: #f8fafc;
+        --bg: #f6f7f8;
         --surface: #ffffff;
-        --border: #e2e8f0;
-        --text: #0f172a;
-        --muted: #64748b;
-        --link: #2563eb;
-        --err-text: #b91c1c;
+        --border: #e4e4e7;
+        --text: #18181b;
+        --muted: #52525b;
+        --link: #18181b;
+        --err-text: #991b1b;
         --err-bg: #fef2f2;
         --err-border: #fecaca;
       }
       body {
         margin: 0;
-        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, sans-serif;
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
         background: var(--bg);
         color: var(--text);
         display: flex;
@@ -39,42 +39,41 @@
         padding: 20px;
       }
       .box {
-        max-width: 480px;
+        max-width: 460px;
         width: 100%;
         background: var(--surface);
         border: 1px solid var(--border);
-        border-radius: 12px;
+        border-radius: 8px;
         padding: 24px;
         text-align: center;
-        box-shadow: 0 4px 18px rgba(15, 23, 42, 0.08);
       }
       .muted { color: var(--muted); font-size: 13px; }
-      a { color: var(--link); }
-      .err { color: var(--err-text); background: var(--err-bg); border: 1px solid var(--err-border); border-radius: 8px; padding: 10px; margin-top: 12px; font-size: 13px; }
+      a { color: var(--link); text-underline-offset: 2px; }
+      .err { color: var(--err-text); background: var(--err-bg); border: 1px solid var(--err-border); border-radius: 6px; padding: 10px; margin-top: 12px; font-size: 13px; }
       button {
         margin-top: 14px;
-        padding: 9px 16px;
-        border-radius: 8px;
-        border: none;
-        background: #2563eb;
+        padding: 8px 16px;
+        border-radius: 6px;
+        border: 1px solid var(--text);
+        background: var(--text);
         color: #fff;
-        font-weight: 600;
+        font-weight: 500;
         cursor: pointer;
       }
-      button:focus-visible, a:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+      button:focus-visible, a:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
     </style>
     <script src="https://apis.google.com/js/api.js" async defer></script>
   </head>
   <body>
     <div class="box">
-      <h2 style="margin: 0 0 8px">CourseSync Google Drive Folder Picker</h2>
-      <p id="status" class="muted">Connecting securely to your CourseSync extension...</p>
+      <h2 style="margin: 0 0 8px; font-size: 17px">Select Google Drive Folder</h2>
+      <p id="status" class="muted">Connecting securely to CourseSync...</p>
       <div id="error" class="err" style="display: none"></div>
       <button id="closeBtn" style="display: none">Close Window</button>
-      <p class="muted" style="margin-top: 16px; font-size: 11.5px">
+      <p class="muted" style="margin-top: 16px; font-size: 12px">
         If your browser blocks the Google Picker dialog, close this window and click
-        <strong>Use Default Folder</strong> in CourseSync Settings. &bull;
-        <a href="./privacy.html" target="_blank" rel="noopener noreferrer" style="color: #2563eb">Privacy Policy</a>
+        <strong>Use &ldquo;UCL_Moodle_Sync&rdquo;</strong> in CourseSync Settings &rarr; Storage. &middot;
+        <a href="./privacy.html" target="_blank" rel="noopener noreferrer">Privacy Policy</a>
       </p>
     </div>
 
