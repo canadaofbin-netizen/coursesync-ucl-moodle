@@ -45,7 +45,7 @@
     return;
   }
   if (!appId || !apiKey) {
-    fail('Missing GCP Project Number (appId) or Google Picker API Key. Configure them in CourseSync Settings.');
+    fail('Missing Google Picker configuration. Close this window and use "Use UCL_Moodle_Sync" in Settings.');
     return;
   }
   if (!window.chrome || !chrome.runtime || typeof chrome.runtime.sendMessage !== 'function') {

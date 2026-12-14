@@ -121,7 +121,8 @@ export class MoodleAjaxClient {
         redirect: 'manual',
         headers: {
           'Content-Type': 'application/json',
-          Accept: 'application/json',
+          Accept: 'application/json, text/javascript, */*; q=0.01',
+          'X-Requested-With': 'XMLHttpRequest',
         },
         body: JSON.stringify([{ index: 0, methodname, args }]),
         signal: timeout.signal,

@@ -5,10 +5,12 @@ import {
   GOOGLE_MANAGED_CONFIG_KEYS,
   INITIAL_PROGRESS,
   MOODLE_COURSES_URL,
+  MOODLE_ORIGIN,
   OFFSCREEN_IDLE_CLOSE_MS,
   STORAGE_KEYS,
 } from '../shared/constants';
 import { reconcileEndedCoursePreferences } from '../core/courseDiscovery';
+import { isLoginUrl, isMoodleActionRequiredUrl } from '../core/sessionDetector';
 import {
   applyGoogleConfigPatch,
   mergeCoursePreference,
@@ -22,6 +24,8 @@ import type {
   CoursePreference,
   CoursePreferencePatch,
   FileFormatMode,
+  MoodleBridgeEnsureResponse,
+  MoodleRedirectResolveResponse,
   OffscreenCommand,
   OffscreenStartResponse,
   OffscreenSyncActiveResponse,
@@ -89,6 +93,20 @@ let idleCloseTimer: ReturnType<typeof setTimeout> | null = null;
 let dispatchGeneration = 0;
 /** Number of RPC_DOWNLOAD_BLOB requests queued or running. */
 let inFlightDownloadRpcs = 0;
+/** Ref-counted downloads shelf suppression across DownloadsAdapter and S3 redirect URL resolution. */
+let adapterSuppressDownloadsUi = false;
+let activeRedirectResolves = 0;
+
+interface RedirectResolveEntry {
+  url: string;
+  downloadId: number | null;
+  settled: boolean;
+  timer: ReturnType<typeof setTimeout>;
+  resolve: (res: MoodleRedirectResolveResponse) => void;
+}
+const redirectResolversById = new Map<number, RedirectResolveEntry>();
+const redirectResolversByUrl = new Map<string, RedirectResolveEntry[]>();
+const resolvingDownloadIds = new Set<number>();
 
 // Promise-based serializer queues preventing RMW races on config, progress, and pendingDownloads
 let configQueue: Promise<unknown> = Promise.resolve();
@@ -701,7 +719,21 @@ async function cancelAllPendingDownloads(): Promise<void> {
   });
 }
 
+async function applyDownloadsUiState(): Promise<void> {
+  try {
+    if (chrome.downloads?.setUiOptions) {
+      await chrome.downloads.setUiOptions({
+        enabled: !adapterSuppressDownloadsUi && activeRedirectResolves === 0,
+      });
+    }
+  } catch {
+    // Ignore on browsers without downloads.ui support
+  }
+}
+
 async function forceRestoreDownloadsUi(): Promise<void> {
+  adapterSuppressDownloadsUi = false;
+  activeRedirectResolves = 0;
   try {
     if (chrome.downloads?.setUiOptions) {
       await chrome.downloads.setUiOptions({ enabled: true });
@@ -729,7 +761,8 @@ async function queryOffscreenSyncActive(): Promise<boolean | null> {
 async function restoreDownloadsUiIfIdle(): Promise<void> {
   try {
     const progress = await loadProgress();
-    if (progress.status !== 'running' && chrome.downloads?.setUiOptions) {
+    if (progress.status !== 'running' && activeRedirectResolves === 0 && chrome.downloads?.setUiOptions) {
+      adapterSuppressDownloadsUi = false;
       await chrome.downloads.setUiOptions({ enabled: true });
     }
   } catch {
@@ -737,9 +770,186 @@ async function restoreDownloadsUiIfIdle(): Promise<void> {
   }
 }
 
+interface MoodleBridgePingResponse {
+  ok: boolean;
+  origin?: string;
+  url?: string;
+  title?: string;
+  readyState?: string;
+  hasSesskey?: boolean;
+  mainBridgeReady?: boolean;
+}
+
+const MOODLE_BRIDGE_WAIT_MS = 20_000;
+const MOODLE_BRIDGE_CHALLENGE_GRACE_MS = 8_000;
+const MOODLE_BRIDGE_POLL_MS = 400;
+
+function isCloudflareChallengeTitle(title?: string): boolean {
+  if (!title) return false;
+  return /just a moment|attention required|checking your browser|security check/i.test(title);
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function pingMoodleBridgeTab(tabId: number): Promise<MoodleBridgePingResponse | null> {
+  try {
+    const res = (await chrome.tabs.sendMessage(tabId, {
+      type: 'MOODLE_BRIDGE_PING',
+    })) as MoodleBridgePingResponse | undefined;
+    return res && res.ok ? res : null;
+  } catch {
+    return null;
+  }
+}
+
+async function releaseCreatedMoodleBridgeTab(tabId?: number): Promise<void> {
+  try {
+    const res = await chrome.storage.session.get(STORAGE_KEYS.BRIDGE_TAB_ID);
+    const stored = res[STORAGE_KEYS.BRIDGE_TAB_ID];
+    const storedId = typeof stored === 'number' ? stored : null;
+    if (storedId === null) return;
+    if (tabId !== undefined && tabId !== storedId) return;
+    await chrome.storage.session.remove(STORAGE_KEYS.BRIDGE_TAB_ID).catch(() => {});
+    if (chrome.tabs?.remove) {
+      await chrome.tabs.remove(storedId).catch(() => {});
+    }
+  } catch {
+    // Ignore if tab already closed or session storage unavailable
+  }
+}
+
+async function ensureMoodleBridgeTab(bridgeId: string): Promise<MoodleBridgeEnsureResponse> {
+  // 1. Prefer reusing an existing healthy UCL Moodle tab so we never open unnecessary tabs.
+  if (chrome.tabs?.query) {
+    try {
+      const existing = await chrome.tabs.query({ url: 'https://moodle.ucl.ac.uk/*' });
+      for (const tab of existing) {
+        if (typeof tab.id !== 'number') continue;
+        const ping = await pingMoodleBridgeTab(tab.id);
+        if (!ping || !ping.url) continue;
+        if (ping.mainBridgeReady === false) continue;
+        if (isLoginUrl(ping.url) || isMoodleActionRequiredUrl(ping.url)) continue;
+        if (isCloudflareChallengeTitle(ping.title)) continue;
+        if (!ping.title && tab.status !== 'complete') continue;
+        await chrome.tabs.sendMessage(tab.id, { type: 'MOODLE_BRIDGE_CONNECT', bridgeId });
+        return { ok: true, tabId: tab.id, created: false };
+      }
+    } catch {
+      // Fall through to creating a quiet background Moodle tab
+    }
+  }
+
+  // 2. No ready Moodle tab open: create ONE quiet inactive Moodle tab so Chrome attaches the
+  //    user's legitimate https://ucl.ac.uk CHIPS-partitioned cf_clearance cookie.
+  await releaseCreatedMoodleBridgeTab();
+  if (!chrome.tabs?.create) {
+    return { ok: false, detail: 'Tabs API unavailable for Moodle bridge.' };
+  }
+
+  const created = await chrome.tabs.create({ url: MOODLE_COURSES_URL, active: false });
+  const createdTabId = created?.id;
+  if (typeof createdTabId !== 'number') {
+    return { ok: false, detail: 'Failed to create temporary UCL Moodle tab.' };
+  }
+  await chrome.storage.session.set({ [STORAGE_KEYS.BRIDGE_TAB_ID]: createdTabId }).catch(() => {});
+
+  const deadline = Date.now() + MOODLE_BRIDGE_WAIT_MS;
+  let challengeFirstSeenAt: number | null = null;
+  let offMoodleSeenAt: number | null = null;
+
+  while (Date.now() < deadline) {
+    let tabInfo: chrome.tabs.Tab | null = null;
+    try {
+      tabInfo = await chrome.tabs.get(createdTabId);
+    } catch {
+      await releaseCreatedMoodleBridgeTab(createdTabId);
+      return { ok: false, detail: 'Temporary UCL Moodle tab was closed before sync could connect.' };
+    }
+
+    const ping = await pingMoodleBridgeTab(createdTabId);
+    if (ping) {
+      const pingUrl = ping.url || MOODLE_COURSES_URL;
+      if (isLoginUrl(pingUrl)) {
+        await releaseCreatedMoodleBridgeTab(createdTabId);
+        return {
+          ok: false,
+          reason: 'needs_login',
+          url: pingUrl,
+          detail: 'UCL Moodle redirected to sign-in.',
+        };
+      }
+      if (isMoodleActionRequiredUrl(pingUrl)) {
+        await releaseCreatedMoodleBridgeTab(createdTabId);
+        return {
+          ok: false,
+          reason: 'needs_action',
+          url: pingUrl,
+          detail: 'UCL Moodle requires a user action (policy or MFA).',
+        };
+      }
+      if (isCloudflareChallengeTitle(ping.title)) {
+        challengeFirstSeenAt ??= Date.now();
+        if (Date.now() - challengeFirstSeenAt >= MOODLE_BRIDGE_CHALLENGE_GRACE_MS) {
+          await releaseCreatedMoodleBridgeTab(createdTabId);
+          return {
+            ok: false,
+            reason: 'needs_verification',
+            url: pingUrl,
+            detail: 'UCL Moodle security verification required.',
+          };
+        }
+        await sleepMs(MOODLE_BRIDGE_POLL_MS);
+        continue;
+      }
+      if ((!ping.title || !ping.hasSesskey) && tabInfo.status !== 'complete') {
+        await sleepMs(MOODLE_BRIDGE_POLL_MS);
+        continue;
+      }
+
+      try {
+        await chrome.tabs.sendMessage(createdTabId, { type: 'MOODLE_BRIDGE_CONNECT', bridgeId });
+        return { ok: true, tabId: createdTabId, created: true };
+      } catch {
+        // Tab navigated mid-handshake; retry on next poll
+      }
+    } else if (tabInfo.status === 'complete') {
+      // Without `tabs` permission, `tabInfo.url` is omitted once Chrome navigates to a host
+      // outside host_permissions (e.g. Microsoft Entra ID login.microsoftonline.com SSO).
+      const urlKnown = typeof tabInfo.url === 'string' && tabInfo.url.length > 0;
+      if (!urlKnown || isLoginUrl(tabInfo.url!)) {
+        offMoodleSeenAt ??= Date.now();
+        if (Date.now() - offMoodleSeenAt >= 1_500) {
+          await releaseCreatedMoodleBridgeTab(createdTabId);
+          return {
+            ok: false,
+            reason: 'needs_login',
+            url: MOODLE_COURSES_URL,
+            detail: 'UCL Moodle session expired and redirected to sign-in.',
+          };
+        }
+      }
+    }
+
+    await sleepMs(MOODLE_BRIDGE_POLL_MS);
+  }
+
+  await releaseCreatedMoodleBridgeTab(createdTabId);
+  return {
+    ok: false,
+    reason: 'needs_verification',
+    url: MOODLE_COURSES_URL,
+    detail: 'Timed out waiting for UCL Moodle to load. Open Moodle to verify your session.',
+  };
+}
+
 async function healStuckProgressIfOffscreenGone(): Promise<SyncProgressState> {
   const progress = await loadProgress();
-  if (!isActiveStatus(progress.status)) return progress;
+  if (!isActiveStatus(progress.status)) {
+    await releaseCreatedMoodleBridgeTab();
+    return progress;
+  }
 
   let stuck = !(await hasOffscreenDocument());
   if (!stuck) {
@@ -750,6 +960,7 @@ async function healStuckProgressIfOffscreenGone(): Promise<SyncProgressState> {
 
   await setPendingDownloads({}).catch(() => {});
   await forceRestoreDownloadsUi();
+  await releaseCreatedMoodleBridgeTab();
   // Terminal write tagged with the stuck run's id so its late progress updates are ignored.
   return saveProgress(
     {
@@ -864,8 +1075,229 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
   }
 });
 
+const REDIRECT_RESOLVE_TIMEOUT_MS = 12_000;
+
+function removeResolverFromUrlQueue(entry: RedirectResolveEntry): void {
+  const list = redirectResolversByUrl.get(entry.url);
+  if (!list) return;
+  const idx = list.indexOf(entry);
+  if (idx !== -1) list.splice(idx, 1);
+  if (list.length === 0) redirectResolversByUrl.delete(entry.url);
+}
+
+function cleanupResolvedDownload(downloadId: number, state?: string): void {
+  const finishErase = () => {
+    chrome.downloads.erase({ id: downloadId }, () => {
+      void chrome.runtime.lastError;
+      // Keep id marked briefly so late onChanged events for this probe are ignored
+      setTimeout(() => resolvingDownloadIds.delete(downloadId), 5_000);
+    });
+  };
+  if (state === 'complete') {
+    if (typeof chrome.downloads.removeFile === 'function') {
+      chrome.downloads.removeFile(downloadId, () => {
+        void chrome.runtime.lastError;
+        finishErase();
+      });
+      return;
+    }
+    finishErase();
+    return;
+  }
+  chrome.downloads.cancel(downloadId, () => {
+    void chrome.runtime.lastError;
+    finishErase();
+  });
+}
+
+function settleRedirectResolver(
+  entry: RedirectResolveEntry,
+  res: MoodleRedirectResolveResponse,
+  downloadState?: string
+): void {
+  if (entry.settled) return;
+  entry.settled = true;
+  clearTimeout(entry.timer);
+  removeResolverFromUrlQueue(entry);
+  if (entry.downloadId !== null) {
+    redirectResolversById.delete(entry.downloadId);
+    cleanupResolvedDownload(entry.downloadId, downloadState);
+  }
+  entry.resolve(res);
+}
+
+function inspectRedirectDownloadItem(entry: RedirectResolveEntry, item: chrome.downloads.DownloadItem): void {
+  if (entry.settled) return;
+  const finalUrl = item.finalUrl || '';
+  if (finalUrl) {
+    if (isLoginUrl(finalUrl)) {
+      settleRedirectResolver(entry, { ok: false, reason: 'needs_login', finalUrl }, item.state);
+      return;
+    }
+    if (isMoodleActionRequiredUrl(finalUrl)) {
+      settleRedirectResolver(entry, { ok: false, reason: 'needs_action', finalUrl }, item.state);
+      return;
+    }
+    let finalOrigin = '';
+    try {
+      finalOrigin = new URL(finalUrl).origin;
+    } catch {
+      finalOrigin = '';
+    }
+    if (finalOrigin && finalOrigin !== MOODLE_ORIGIN) {
+      settleRedirectResolver(
+        entry,
+        {
+          ok: true,
+          finalUrl,
+          mime: item.mime || undefined,
+          totalBytes: typeof item.totalBytes === 'number' ? item.totalBytes : undefined,
+        },
+        item.state
+      );
+      return;
+    }
+  }
+
+  // Response headers arrived directly from moodle.ucl.ac.uk without cross-origin redirect:
+  // cancel immediately and let MAIN-world fetch read the same-origin Moodle response directly.
+  if (item.mime) {
+    settleRedirectResolver(
+      entry,
+      {
+        ok: false,
+        finalUrl: finalUrl || item.url,
+        mime: item.mime,
+        error: 'NO_CROSS_ORIGIN_REDIRECT',
+      },
+      item.state
+    );
+    return;
+  }
+
+  if (item.state === 'interrupted' || item.state === 'complete') {
+    settleRedirectResolver(
+      entry,
+      {
+        ok: false,
+        finalUrl: finalUrl || item.url,
+        error: item.error || (item.state === 'complete' ? 'NO_CROSS_ORIGIN_REDIRECT' : 'INTERRUPTED'),
+      },
+      item.state
+    );
+  }
+}
+
+/**
+ * Resolves a Moodle download URL's cross-origin redirect target (e.g. UCL Moodle objectfs ->
+ * AWS S3 presigned URL) with ZERO disk writes.
+ *
+ * Chrome's Download Manager initiates top-level requests to `https://moodle.ucl.ac.uk`, so it
+ * automatically attaches the user's CHIPS-partitioned `cf_clearance` cookie and follows the
+ * 303 -> pluginfile.php -> 303 -> S3 redirect chain without page-level CORS errors. As soon
+ * as `onCreated` reports `finalUrl` (with `bytesReceived === 0`), we immediately cancel and
+ * erase the download entry and return `finalUrl` for offscreen's streaming fetch pipeline.
+ */
+async function resolveMoodleRedirectUrl(url: string): Promise<MoodleRedirectResolveResponse> {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return { ok: false, error: 'Invalid URL' };
+  }
+  if (parsed.origin !== MOODLE_ORIGIN) {
+    return { ok: false, error: 'Refused non-Moodle URL' };
+  }
+  if (!chrome.downloads?.download) {
+    return { ok: false, error: 'Downloads API unavailable' };
+  }
+
+  activeRedirectResolves++;
+  await applyDownloadsUiState();
+
+  try {
+    return await new Promise<MoodleRedirectResolveResponse>((resolve) => {
+      const entry: RedirectResolveEntry = {
+        url,
+        downloadId: null,
+        settled: false,
+        timer: setTimeout(() => {
+          settleRedirectResolver(entry, { ok: false, error: 'TIMEOUT' });
+        }, REDIRECT_RESOLVE_TIMEOUT_MS),
+        resolve,
+      };
+
+      const queue = redirectResolversByUrl.get(url) ?? [];
+      queue.push(entry);
+      redirectResolversByUrl.set(url, queue);
+
+      chrome.downloads.download({ url, conflictAction: 'uniquify' }, (id) => {
+        if (chrome.runtime.lastError || typeof id !== 'number') {
+          settleRedirectResolver(entry, {
+            ok: false,
+            error: chrome.runtime.lastError?.message || 'Failed to start redirect probe',
+          });
+          return;
+        }
+        resolvingDownloadIds.add(id);
+        if (entry.settled) {
+          cleanupResolvedDownload(id);
+          return;
+        }
+        entry.downloadId = id;
+        redirectResolversById.set(id, entry);
+        chrome.downloads.search({ id }, (items) => {
+          void chrome.runtime.lastError;
+          if (items?.[0]) inspectRedirectDownloadItem(entry, items[0]);
+        });
+      });
+    });
+  } finally {
+    activeRedirectResolves = Math.max(0, activeRedirectResolves - 1);
+    await applyDownloadsUiState();
+  }
+}
+
+// Top-level synchronous download created listener for instant zero-byte S3 redirect URL resolution
+chrome.downloads?.onCreated?.addListener((item) => {
+  let entry = redirectResolversById.get(item.id);
+  if (!entry) {
+    const queue = redirectResolversByUrl.get(item.url);
+    if (queue && queue.length > 0) {
+      entry = queue.find((e) => e.downloadId === null && !e.settled);
+      if (entry) {
+        entry.downloadId = item.id;
+        redirectResolversById.set(item.id, entry);
+        resolvingDownloadIds.add(item.id);
+      }
+    }
+  }
+  if (entry) {
+    inspectRedirectDownloadItem(entry, item);
+  }
+});
+
 // Top-level synchronous download completion listener (serialized + race-proof against instant local blobs)
 chrome.downloads.onChanged.addListener((delta) => {
+  const resolver = redirectResolversById.get(delta.id);
+  if (resolver) {
+    if (
+      delta.finalUrl?.current ||
+      delta.mime?.current ||
+      delta.state?.current === 'complete' ||
+      delta.state?.current === 'interrupted'
+    ) {
+      chrome.downloads.search({ id: delta.id }, (items) => {
+        void chrome.runtime.lastError;
+        if (items?.[0]) inspectRedirectDownloadItem(resolver, items[0]);
+      });
+    }
+    return;
+  }
+  if (resolvingDownloadIds.has(delta.id)) {
+    return;
+  }
+
   if (!delta.state || (delta.state.current !== 'complete' && delta.state.current !== 'interrupted')) {
     return;
   }
@@ -993,6 +1425,7 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
         return saveProgress(rawMsg.progress, false, rawMsg.runId);
       }
       case 'RPC_DISCOVERY_FINISHED': {
+        await releaseCreatedMoodleBridgeTab();
         await saveProgress(rawMsg.progress, true, rawMsg.runId);
         if (rawMsg.progress.status === 'idle') {
           await clearBlockingNotifEpisodes(['auth']);
@@ -1001,13 +1434,8 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
         return { ok: true };
       }
       case 'RPC_SET_DOWNLOADS_UI': {
-        try {
-          if (chrome.downloads?.setUiOptions) {
-            await chrome.downloads.setUiOptions({ enabled: rawMsg.enabled });
-          }
-        } catch {
-          // Graceful no-op if unsupported
-        }
+        adapterSuppressDownloadsUi = !rawMsg.enabled;
+        await applyDownloadsUiState();
         return { ok: true };
       }
       case 'RPC_DOWNLOAD_BLOB': {
@@ -1085,6 +1513,16 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
         await invalidateGoogleAccessToken(rawMsg.token);
         return { ok: true };
       }
+      case 'RPC_ENSURE_MOODLE_BRIDGE': {
+        return ensureMoodleBridgeTab(rawMsg.bridgeId);
+      }
+      case 'RPC_RELEASE_MOODLE_BRIDGE': {
+        await releaseCreatedMoodleBridgeTab(rawMsg.tabId);
+        return { ok: true };
+      }
+      case 'RPC_RESOLVE_MOODLE_REDIRECT_URL': {
+        return resolveMoodleRedirectUrl(rawMsg.url);
+      }
       case 'RPC_NOTIFY_DRIVE_QUOTA_FULL': {
         const { accepted } = await saveProgressGuarded(
           {
@@ -1142,6 +1580,7 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
         return { ok: true };
       }
       case 'RPC_NOTIFY_AUTH_REQUIRED': {
+        await releaseCreatedMoodleBridgeTab();
         const { accepted } = await saveProgressGuarded(
           {
             status: rawMsg.reason,
@@ -1273,6 +1712,7 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
         return { ok: true };
       }
       case 'RPC_SYNC_FINISHED': {
+        await releaseCreatedMoodleBridgeTab();
         const { accepted } = await saveProgressGuarded(rawMsg.result, true, rawMsg.runId);
         if (!accepted) {
           // Duplicate/late terminal from a run that already finished (e.g. healed): no side effects
@@ -1366,6 +1806,7 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
       case 'UI_CANCEL_SYNC': {
         // Cancel any in-flight Chrome downloads cleanly and clear pending records
         await cancelAllPendingDownloads();
+        await releaseCreatedMoodleBridgeTab();
         if (await hasOffscreenDocument()) {
           await chrome.runtime.sendMessage({ type: 'OFFSCREEN_CANCEL_SYNC' } satisfies OffscreenCommand).catch(() => {});
         } else {
@@ -1494,7 +1935,7 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
           return {
             ok: false,
             error:
-              'Hosted Picker URL is not configured yet. Use "Create Default Folder" or set your Hosted Picker URL below.',
+              'Hosted Picker URL is unavailable in this build. Use "Use UCL_Moodle_Sync" instead.',
           };
         }
         const pickerPageUrl = baseUrl.endsWith('.html')
@@ -1526,6 +1967,7 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
         // Same cleanup as UI_CANCEL_SYNC: closing the document below means the engine's own
         // finally (pending download cleanup, setDownloadsUi(true)) never runs.
         await cancelAllPendingDownloads().catch(() => {});
+        await releaseCreatedMoodleBridgeTab();
         if (await hasOffscreenDocument()) {
           await chrome.runtime.sendMessage({ type: 'OFFSCREEN_CANCEL_SYNC' } satisfies OffscreenCommand).catch(() => {});
           await chrome.offscreen.closeDocument().catch(() => {});

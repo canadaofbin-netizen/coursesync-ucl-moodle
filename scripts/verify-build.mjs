@@ -110,6 +110,7 @@ const referenced = [
   manifest.action?.default_popup,
   manifest.options_ui?.page,
   ...Object.values(manifest.icons || {}),
+  ...(manifest.content_scripts || []).flatMap((cs) => cs.js || []),
   'offscreen/offscreen.html',
 ].filter(Boolean);
 

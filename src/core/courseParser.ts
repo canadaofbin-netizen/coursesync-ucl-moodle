@@ -701,6 +701,7 @@ export async function parseCourse(options: ParseCourseOptions): Promise<ParsedCo
     }
 
     for (const sec of state?.section ?? []) {
+      if (sec.visible === false) continue;
       // AJAX strings are format_string() output (HTML-entity escaped); URLs may carry `&amp;`
       const secTitle = decodeHtmlEntities(sec.title || sec.name || `Section ${sec.number}`)
         .replace(/\s+/g, ' ')
@@ -746,6 +747,9 @@ export async function parseCourse(options: ParseCourseOptions): Promise<ParsedCo
               isLocked: cm.uservisible === false,
             },
           ]);
+        } else if (cm.uservisible === false) {
+          // Skip restricted/locked folder/assign/page/book containers before issuing wasted GETs
+          continue;
         } else if (modName === 'folder' || absUrl.includes('/mod/folder/view.php')) {
           folderQueue.set(absUrl, {
             url: absUrl,

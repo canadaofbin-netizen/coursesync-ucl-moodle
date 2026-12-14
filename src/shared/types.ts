@@ -305,6 +305,24 @@ export interface PendingDownloadRecord {
   createdAt: number;
 }
 
+export interface MoodleBridgeEnsureResponse {
+  ok: boolean;
+  tabId?: number;
+  created?: boolean;
+  reason?: AuthRequiredReason;
+  url?: string;
+  detail?: string;
+}
+
+export interface MoodleRedirectResolveResponse {
+  ok: boolean;
+  finalUrl?: string;
+  mime?: string;
+  totalBytes?: number;
+  reason?: AuthRequiredReason;
+  error?: string;
+}
+
 // --- Typed Messaging & SW RPC Protocol ---
 
 export type SwRpcRequest =
@@ -335,6 +353,9 @@ export type SwRpcRequest =
     }
   | { type: 'RPC_GOOGLE_GET_TOKEN'; interactive: boolean }
   | { type: 'RPC_GOOGLE_INVALIDATE_TOKEN'; token: string }
+  | { type: 'RPC_ENSURE_MOODLE_BRIDGE'; bridgeId: string }
+  | { type: 'RPC_RELEASE_MOODLE_BRIDGE'; tabId?: number }
+  | { type: 'RPC_RESOLVE_MOODLE_REDIRECT_URL'; url: string }
   | { type: 'RPC_NOTIFY_AUTH_REQUIRED'; reason: AuthRequiredReason; url: string; runId?: string }
   | { type: 'RPC_NOTIFY_FSAA_PERMISSION_REQUIRED'; runId?: string }
   | { type: 'RPC_NOTIFY_FOLDER_SELECTION_REQUIRED'; detail?: string; runId?: string }

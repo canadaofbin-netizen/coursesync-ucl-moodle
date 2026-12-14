@@ -98,10 +98,15 @@ function safeDetectedYear(course: DiscoveredCourse, nowMs: number): string | nul
   }
 }
 
+const RUNNING_HEAL_POLL_MS = 5000;
+
 export const OptionsApp: React.FC = () => {
   const [activeTab, setActiveTab] = useState<TabId>('destination');
   const [config, setConfig] = useState<SyncConfig>(DEFAULT_CONFIG);
   const [progress, setProgress] = useState<SyncProgressState | null>(null);
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator === 'undefined' ? true : navigator.onLine
+  );
   const [fsaaPerm, setFsaaPerm] = useState<'none' | PermissionState>('none');
   const [logs, setLogs] = useState<SyncLogEntry[]>([]);
   const [logFilter, setLogFilter] = useState<'all' | 'warn' | 'error'>('all');
@@ -232,13 +237,27 @@ export const OptionsApp: React.FC = () => {
       }
     };
     chrome.storage?.onChanged?.addListener(onStorageChange);
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
     const throttle = logsThrottleRef.current;
     return () => {
       chrome.storage?.onChanged?.removeListener(onStorageChange);
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
       if (throttle.timer) clearTimeout(throttle.timer);
       throttle.timer = null;
     };
   }, [refreshState, scheduleLogsRefresh]);
+
+  useEffect(() => {
+    if (!isRunning) return;
+    const id = window.setInterval(() => {
+      void refreshState();
+    }, RUNNING_HEAL_POLL_MS);
+    return () => window.clearInterval(id);
+  }, [isRunning, refreshState]);
 
   const updateConfig = async (
     patch: Partial<SyncConfig>,
@@ -658,7 +677,11 @@ export const OptionsApp: React.FC = () => {
   }, {});
 
   const filteredLogs = logs.filter((l) =>
-    logFilter === 'all' ? true : logFilter === 'error' ? l.level === 'error' : l.level !== 'info'
+    logFilter === 'all'
+      ? true
+      : logFilter === 'error'
+        ? l.level === 'error'
+        : l.level === 'warn' || l.level === 'error'
   );
 
   return (
@@ -691,6 +714,7 @@ export const OptionsApp: React.FC = () => {
           <button
             type="button"
             className="btn btn-primary"
+            disabled={!isOnline}
             onClick={() => void triggerSync({ mode: 'sync' }, 'Sync started.')}
           >
             Sync Now
@@ -721,6 +745,101 @@ export const OptionsApp: React.FC = () => {
           </button>
         </div>
       )}
+
+      {!isOnline && (
+        <div className="alert alert-warn" role="alert" style={{ marginBottom: 16 }}>
+          <div>
+            <strong>You&rsquo;re offline</strong>
+            <div>Reconnect to the internet to scan courses or sync files from UCL Moodle.</div>
+          </div>
+        </div>
+      )}
+
+      {progress?.status === 'needs_login' && (
+        <div className="alert alert-warn" role="alert" style={{ marginBottom: 16 }}>
+          <div className="row-between" style={{ flexWrap: 'wrap' }}>
+            <div>
+              <strong>UCL Moodle sign-in required</strong>
+              <div>Sign in on Moodle in a normal browser tab, then try again.</div>
+            </div>
+            <button
+              type="button"
+              className="btn btn-warn btn-sm"
+              onClick={() =>
+                void sendUiMessage({ type: 'UI_OPEN_RECOVERY_TAB', action: 'moodle-login' })
+              }
+            >
+              Open UCL Moodle
+            </button>
+          </div>
+        </div>
+      )}
+
+      {progress?.status === 'needs_verification' && (
+        <div className="alert alert-verify" role="alert" style={{ marginBottom: 16 }}>
+          <div className="row-between" style={{ flexWrap: 'wrap' }}>
+            <div>
+              <strong>UCL Moodle verification required</strong>
+              <div>Complete the security check on Moodle, then try again.</div>
+            </div>
+            <button
+              type="button"
+              className="btn btn-verify btn-sm"
+              onClick={() =>
+                void sendUiMessage({ type: 'UI_OPEN_RECOVERY_TAB', action: 'moodle-login' })
+              }
+            >
+              Open UCL Moodle
+            </button>
+          </div>
+        </div>
+      )}
+
+      {progress?.status === 'needs_google_auth' && (
+        <div className="alert alert-danger" role="alert" style={{ marginBottom: 16 }}>
+          <div className="row-between" style={{ flexWrap: 'wrap' }}>
+            <div>
+              <strong>Google Drive sign-in expired</strong>
+              <div>Reconnect Google Drive in Storage to resume uploading files.</div>
+            </div>
+            <button
+              type="button"
+              className="btn btn-danger btn-sm"
+              onClick={() => {
+                setActiveTab('destination');
+                void handleGoogleAction('UI_GOOGLE_CONNECT', 'Connected to Google Drive.');
+              }}
+            >
+              Reconnect Google Drive
+            </button>
+          </div>
+        </div>
+      )}
+
+      {progress?.status === 'drive_quota_full' && (
+        <div className="alert alert-danger" role="alert" style={{ marginBottom: 16 }}>
+          <div>
+            <strong>Google Drive storage is full</strong>
+            <div>Free up space in Google Drive or switch to local storage, then sync again.</div>
+          </div>
+        </div>
+      )}
+
+      {(progress?.status === 'error' || progress?.status === 'partial_error') &&
+        progress.errorMessage && (
+          <div
+            className={`alert ${progress.status === 'error' ? 'alert-danger' : 'alert-warn'}`}
+            role="alert"
+            style={{ marginBottom: 16 }}
+          >
+            <div>
+              <strong>
+                {progress.status === 'error' ? 'Sync failed' : 'Sync finished with some errors'}
+              </strong>
+              <div>{progress.errorMessage}</div>
+            </div>
+          </div>
+        )}
 
       {progress?.status === 'needs_action' && (
         <div className="alert alert-warn" role="alert" style={{ marginBottom: 16 }}>

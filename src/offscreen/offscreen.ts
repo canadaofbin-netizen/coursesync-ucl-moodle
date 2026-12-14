@@ -11,6 +11,7 @@ import type {
 } from '../shared/types';
 import { SyncAuthError, SyncNetworkError } from '../core/sessionDetector';
 import { SyncEngine } from '../core/syncEngine';
+import { createMoodleBridgeSession } from './moodleBridgeClient';
 import { type StorageAdapter, isLocalDiskFullError } from '../storage/adapter';
 import {
   DownloadsAdapter,
@@ -189,6 +190,7 @@ async function handleStartSync(
       terminalSent = true;
     };
     let engine: SyncEngine | null = null;
+    const moodleBridge = createMoodleBridgeSession();
 
     try {
       await requestPersistentStorage().catch(() => false);
@@ -204,6 +206,7 @@ async function handleStartSync(
       engine = new SyncEngine({
         config,
         adapter,
+        fetchImpl: moodleBridge.fetch,
         onCoursesDiscovered: async (courses) => {
           await callSwRpc({ type: 'RPC_SAVE_COURSES', courses });
         },
@@ -307,6 +310,7 @@ async function handleStartSync(
         runId,
       });
     } finally {
+      await moodleBridge.close().catch(() => {});
       if (!terminalSent) {
         // A terminal RPC was never delivered (e.g. the catch path itself threw). Never leave the
         // SW stuck in `running`: send a generic failure so the UI can recover.
@@ -338,6 +342,8 @@ async function handleDiscoverCourses(onLockDecision?: (acquired: boolean) => voi
       terminalSent = true;
     };
 
+    const moodleBridge = createMoodleBridgeSession();
+
     try {
       await requestPersistentStorage().catch(() => false);
       if (pendingDownloadResolvers.size === 0) {
@@ -351,6 +357,7 @@ async function handleDiscoverCourses(onLockDecision?: (acquired: boolean) => voi
       const engine = new SyncEngine({
         config,
         adapter,
+        fetchImpl: moodleBridge.fetch,
         onCoursesDiscovered: async (courses) => {
           await callSwRpc({ type: 'RPC_SAVE_COURSES', courses });
         },
@@ -390,6 +397,7 @@ async function handleDiscoverCourses(onLockDecision?: (acquired: boolean) => voi
       }
 
       if (err instanceof SyncAuthError) {
+        await safeAppendSyncLog({ timestamp: Date.now(), level: 'warn', message: err.message });
         await sendTerminal({
           type: 'RPC_NOTIFY_AUTH_REQUIRED',
           reason: err.reason,
@@ -412,6 +420,7 @@ async function handleDiscoverCourses(onLockDecision?: (acquired: boolean) => voi
         runId,
       });
     } finally {
+      await moodleBridge.close().catch(() => {});
       if (!terminalSent) {
         try {
           await callSwRpc({

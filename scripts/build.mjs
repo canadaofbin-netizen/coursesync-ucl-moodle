@@ -148,6 +148,46 @@ async function run() {
     },
   });
 
+  // Pass 2B: Build self-contained passive content script bridge for https://moodle.ucl.ac.uk/*
+  await build({
+    root: rootDir,
+    publicDir: false,
+    build: {
+      outDir: distDir,
+      emptyOutDir: false,
+      sourcemap: !isProd,
+      target: 'chrome120',
+      rollupOptions: {
+        input: path.join(rootDir, 'src/content/moodleBridge.ts'),
+        output: {
+          format: 'iife',
+          entryFileNames: 'content/moodleBridge.js',
+          inlineDynamicImports: true,
+        },
+      },
+    },
+  });
+
+  // Pass 2C: Build MAIN-world same-origin fetch relay for https://moodle.ucl.ac.uk/*
+  await build({
+    root: rootDir,
+    publicDir: false,
+    build: {
+      outDir: distDir,
+      emptyOutDir: false,
+      sourcemap: !isProd,
+      target: 'chrome120',
+      rollupOptions: {
+        input: path.join(rootDir, 'src/content/moodleMainFetch.ts'),
+        output: {
+          format: 'iife',
+          entryFileNames: 'content/moodleMainFetch.js',
+          inlineDynamicImports: true,
+        },
+      },
+    },
+  });
+
   // Pass 3: Compile manifest.json per target
   const templatePath = path.join(rootDir, 'manifest.template.json');
   const manifest = JSON.parse(fs.readFileSync(templatePath, 'utf8'));

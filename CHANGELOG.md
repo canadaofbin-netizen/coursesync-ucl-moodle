@@ -2,6 +2,15 @@
 
 All notable changes to **CourseSync for UCL Moodle (Unofficial)** are documented here.
 
+## [0.2.2] - 2026-12-14
+
+### Fixed
+- **Same-site UCL Moodle sync compatibility (CHIPS cookies):** Added passive `https://moodle.ucl.ac.uk/*` content-script relay (`moodleBridge.js` + MAIN-world `moodleMainFetch.js`, zero new permissions) and zero-disk-write S3 redirect URL resolution so Chrome/Edge attach the user's existing `https://ucl.ac.uk`-partitioned (`CHIPS`) session cookies cleanly during course discovery and file sync.
+- **Settings status & recovery banners:** Added actionable status banners inside Options (`Sign in to Moodle`, `Verify Moodle`, `Reconnect Google Drive`, `Offline`, `Drive quota full`), disabled `Sync Now` while offline, and added stuck-sync polling recovery.
+- **Activity Log filter:** Fixed the `Warnings & errors` filter so `success` entries no longer appear under warnings/errors.
+- **Locked/hidden resource pre-filtering:** Skipped hidden sections and `uservisible === false` containers (`folder`, `assign`, `coursework`, `page`, `book`) before issuing unnecessary Moodle requests.
+- **Copy consistency:** Updated Chrome Web Store & Microsoft Edge Add-ons references across the website, Google Drive reconnect prompts, and picker status messages.
+
 ## [0.2.1] - 2026-12-13
 
 ### Added

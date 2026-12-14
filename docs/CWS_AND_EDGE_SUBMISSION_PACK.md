@@ -1,8 +1,8 @@
 # Chrome Web Store & Microsoft Edge Add-ons Submission Pack
 
 Release packages are built and verified in `release/`:
-- **Chrome Web Store (published live):** `release/coursesync-ucl-moodle-cws-v0.2.1.zip` (`"key"` stripped, live at https://chromewebstore.google.com/detail/coursesync-for-ucl-moodle/hdkdmgioloffoldbloohehfjdjbdghoo)
-- **Microsoft Edge Add-ons Store (published live):** `release/coursesync-ucl-moodle-edge-v0.2.1.zip` (`"key"` stripped, live at https://microsoftedge.microsoft.com/addons/detail/coursesync-for-ucl-moodle/gnglnkmoiheahjhdnfiljgdplmpnlmla)
+- **Chrome Web Store:** `release/coursesync-ucl-moodle-cws-v0.2.2.zip` (`"key"` stripped, live at https://chromewebstore.google.com/detail/coursesync-for-ucl-moodle/hdkdmgioloffoldbloohehfjdjbdghoo)
+- **Microsoft Edge Add-ons Store:** `release/coursesync-ucl-moodle-edge-v0.2.2.zip` (`"key"` stripped, live at https://microsoftedge.microsoft.com/addons/detail/coursesync-for-ucl-moodle/gnglnkmoiheahjhdnfiljgdplmpnlmla)
 
 ---
 
@@ -10,7 +10,7 @@ Release packages are built and verified in `release/`:
 
 - **Extension Name:** `CourseSync for UCL Moodle (Unofficial)`
 - **Short Name:** `CourseSync`
-- **Version:** `0.2.1`
+- **Version:** `0.2.2`
 - **Category:** `Productivity` (or `Education`)
 - **Language:** `English (UK)`
 - **Homepage URL:** `https://coursesync.me/`
@@ -49,7 +49,7 @@ Release packages are built and verified in `release/`:
 | `storage` | Stores user preferences locally in `chrome.storage.local` and transient sync progress in `chrome.storage.session`. |
 | `unlimitedStorage` | Protects the local IndexedDB sync journal and temporary OPFS spool from eviction under disk pressure. |
 | `identity` *(Drive-enabled builds)* | Authenticates Google Drive strictly under the non-sensitive `https://www.googleapis.com/auth/drive.file` scope. |
-| `https://moodle.ucl.ac.uk/*` | Reads enrolled UCL Moodle course pages and downloads course files using the user's existing browser login session. |
+| `https://moodle.ucl.ac.uk/*` | Reads enrolled UCL Moodle course pages and downloads course files using the user's existing browser login session via passive same-site content scripts (`moodleBridge.js` + `moodleMainFetch.js`, zero DOM mutations, active only during user-initiated or scheduled sync). |
 | `https://*.ally.ac/*` | Requests Blackboard Ally Tagged PDF formats for `.pptx`/`.ppt`/`.docx` files when enabled. |
 | `https://*.s3.eu-west-2.amazonaws.com/*`, `https://*.s3-eu-west-2.amazonaws.com/*`, `https://*.s3.eu-central-1.amazonaws.com/*`, `https://*.s3-eu-central-1.amazonaws.com/*`, `https://*.s3.amazonaws.com/*` | Read-only `GET` downloads of presigned AWS S3 URLs redirected by UCL Moodle and Blackboard Ally. No data is uploaded to AWS. |
 | `https://www.googleapis.com/*` *(Drive-enabled builds)* | Uploads and manages CourseSync-created course files inside the user's chosen Google Drive folder via Google Drive API v3 (`drive.file` scope only). |
@@ -66,10 +66,10 @@ Release packages are built and verified in `release/`:
 ---
 
 ## 5. Store Listing Status
-- **Chrome Web Store** ([chrome.google.com/webstore/devconsole](https://chrome.google.com/webstore/devconsole)) — **Live (`v0.2.1`):**
+- **Chrome Web Store** ([chrome.google.com/webstore/devconsole](https://chrome.google.com/webstore/devconsole)) — **Live (submitting `v0.2.2`):**
   - Listing: https://chromewebstore.google.com/detail/coursesync-for-ucl-moodle/hdkdmgioloffoldbloohehfjdjbdghoo
-  - Item ID: `hdkdmgioloffoldbloohehfjdjbdghoo` | Package: `release/coursesync-ucl-moodle-cws-v0.2.1.zip`
-- **Microsoft Edge Add-ons** ([partner.microsoft.com/dashboard/microsoftedge](https://partner.microsoft.com/dashboard/microsoftedge)) — **Live (`v0.2.1`):**
+  - Item ID: `hdkdmgioloffoldbloohehfjdjbdghoo` | Package: `release/coursesync-ucl-moodle-cws-v0.2.2.zip`
+- **Microsoft Edge Add-ons** ([partner.microsoft.com/dashboard/microsoftedge](https://partner.microsoft.com/dashboard/microsoftedge)) — **Live (submitting `v0.2.2`):**
   - Listing: https://microsoftedge.microsoft.com/addons/detail/coursesync-for-ucl-moodle/gnglnkmoiheahjhdnfiljgdplmpnlmla
-  - CRX ID: `gnglnkmoiheahjhdnfiljgdplmpnlmla` | Package: `release/coursesync-ucl-moodle-edge-v0.2.1.zip`
+  - CRX ID: `gnglnkmoiheahjhdnfiljgdplmpnlmla` | Package: `release/coursesync-ucl-moodle-edge-v0.2.2.zip`
 - **Google OAuth Brand Verification:** **Approved (`In production`)** for `coursesync.me` (`drive.file` scope).

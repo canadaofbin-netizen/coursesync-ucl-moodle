@@ -63,6 +63,7 @@ export const STORAGE_KEYS = {
   NOTIF_EPISODE_STATE: 'coursesync_notif_episode_v1',
   WEB_AUTH_TOKEN: 'coursesync_web_auth_token_v1',
   PICKER_NONCES: 'coursesync_picker_nonces_v1',
+  BRIDGE_TAB_ID: 'coursesync_bridge_tab_id_v1',
 } as const;
 
 export const GOOGLE_MANAGED_CONFIG_KEYS: readonly GoogleManagedConfigKey[] = [
