@@ -2,6 +2,7 @@
 
 CourseSync is a lightweight Chrome and Microsoft Edge extension that quietly checks your enrolled UCL Moodle modules when you open your browser and saves new lecture slides, readings, labs, and coursework into one tidy folder on your computer or Google Drive.
 
+- **Install (Chrome Web Store):** [CourseSync for UCL Moodle (Unofficial)](https://chromewebstore.google.com/detail/coursesync-for-ucl-moodle/hdkdmgioloffoldbloohehfjdjbdghoo)
 - **Install (Microsoft Edge Add-ons):** [CourseSync for UCL Moodle (Unofficial)](https://microsoftedge.microsoft.com/addons/detail/coursesync-for-ucl-moodle/gnglnkmoiheahjhdnfiljgdplmpnlmla)
 - **Homepage & Legal:** [coursesync.me](https://coursesync.me/) · [Privacy](https://coursesync.me/privacy.html) · [Terms](https://coursesync.me/terms.html)
 

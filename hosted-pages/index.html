@@ -85,9 +85,13 @@
         margin: 0 0 22px;
       }
       .actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px;
         margin-bottom: 34px;
       }
-      .btn-primary {
+      .btn-primary,
+      .btn-secondary {
         display: inline-flex;
         align-items: center;
         padding: 9px 16px;
@@ -95,12 +99,22 @@
         font-size: 14px;
         font-weight: 500;
         text-decoration: none;
+      }
+      .btn-primary {
         background: #18181b;
         color: #ffffff;
         border: 1px solid #18181b;
       }
       .btn-primary:hover {
         background: #27272a;
+      }
+      .btn-secondary {
+        background: #ffffff;
+        color: #18181b;
+        border: 1px solid #d4d4d8;
+      }
+      .btn-secondary:hover {
+        background: #f4f4f5;
       }
       p {
         margin: 0 0 14px;
@@ -245,6 +259,12 @@
       <div class="actions">
         <a
           class="btn-primary"
+          href="https://chromewebstore.google.com/detail/coursesync-for-ucl-moodle/hdkdmgioloffoldbloohehfjdjbdghoo"
+          target="_blank"
+          rel="noopener noreferrer"
+        >Install for Chrome</a>
+        <a
+          class="btn-secondary"
           href="https://microsoftedge.microsoft.com/addons/detail/coursesync-for-ucl-moodle/gnglnkmoiheahjhdnfiljgdplmpnlmla"
           target="_blank"
           rel="noopener noreferrer"

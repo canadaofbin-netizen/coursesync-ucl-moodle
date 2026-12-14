@@ -1,8 +1,8 @@
 # Chrome Web Store & Microsoft Edge Add-ons Submission Pack
 
 Release packages are built and verified in `release/`:
+- **Chrome Web Store (published live):** `release/coursesync-ucl-moodle-cws-v0.2.1.zip` (`"key"` stripped, live at https://chromewebstore.google.com/detail/coursesync-for-ucl-moodle/hdkdmgioloffoldbloohehfjdjbdghoo)
 - **Microsoft Edge Add-ons Store (published live):** `release/coursesync-ucl-moodle-edge-v0.2.1.zip` (`"key"` stripped, live at https://microsoftedge.microsoft.com/addons/detail/coursesync-for-ucl-moodle/gnglnkmoiheahjhdnfiljgdplmpnlmla)
-- **Chrome Web Store:** `release/coursesync-ucl-moodle-cws-v0.2.1.zip` (build with `VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID_CWS` configured once the CWS item ID is assigned; `"key"` stripped, no remote code)
 
 ---
 
@@ -66,9 +66,10 @@ Release packages are built and verified in `release/`:
 ---
 
 ## 5. Store Listing Status
-- **Microsoft Edge Add-ons** ([partner.microsoft.com/dashboard/microsoftedge](https://partner.microsoft.com/dashboard/microsoftedge)) — **Live:**
+- **Chrome Web Store** ([chrome.google.com/webstore/devconsole](https://chrome.google.com/webstore/devconsole)) — **Live (`v0.2.1`):**
+  - Listing: https://chromewebstore.google.com/detail/coursesync-for-ucl-moodle/hdkdmgioloffoldbloohehfjdjbdghoo
+  - Item ID: `hdkdmgioloffoldbloohehfjdjbdghoo` | Package: `release/coursesync-ucl-moodle-cws-v0.2.1.zip`
+- **Microsoft Edge Add-ons** ([partner.microsoft.com/dashboard/microsoftedge](https://partner.microsoft.com/dashboard/microsoftedge)) — **Live (`v0.2.1`):**
   - Listing: https://microsoftedge.microsoft.com/addons/detail/coursesync-for-ucl-moodle/gnglnkmoiheahjhdnfiljgdplmpnlmla
-  - Live version: `v0.1.0` | Submitted update package: `release/coursesync-ucl-moodle-edge-v0.2.1.zip`
-- **Google OAuth Brand Verification:** **Approved** for `coursesync.me` (`drive.file` scope).
-- **Chrome Web Store** ([chrome.google.com/webstore/devconsole](https://chrome.google.com/webstore/devconsole)):
-  - Ready to submit once developer registration is completed and `VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID_CWS` is configured in `.env.local`.
+  - CRX ID: `gnglnkmoiheahjhdnfiljgdplmpnlmla` | Package: `release/coursesync-ucl-moodle-edge-v0.2.1.zip`
+- **Google OAuth Brand Verification:** **Approved (`In production`)** for `coursesync.me` (`drive.file` scope).
