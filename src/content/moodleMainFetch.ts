@@ -5,10 +5,11 @@
  * 1. In Chrome MV3, requests from an isolated-world content script send
  *    `Origin: chrome-extension://<id>` on POST, which Cloudflare rejects with HTTP 403.
  * 2. Running in the page's MAIN world uses the user's existing same-origin Moodle session,
- *    sending `Origin: https://moodle.ucl.ac.uk`, `Sec-Fetch-Site: same-origin`, and Chrome's
- *    CHIPS-partitioned `cf_clearance` cookie.
- * 3. Same-origin POST AJAX calls (`/lib/ajax/service.php`) run through `XMLHttpRequest` just
- *    like Moodle's own `core/ajax` client, preserving canonical header casing and page hooks.
+ *    sending `Origin: https://moodle.ucl.ac.uk`, `Sec-Fetch-Site: same-origin`, canonicalized
+ *    headers, and Chrome's CHIPS-partitioned `cf_clearance` cookie.
+ * 3. Same-origin POST AJAX calls (`/lib/ajax/service.php`) run via `XMLHttpRequest` just like
+ *    Moodle's own `core/ajax` client (preserving browser/page hooks and canonical headers),
+ *    avoiding intermittent Cloudflare 403 challenges on raw `window.fetch` POSTs.
  *
  * Security & privacy invariants:
  * - Exposes ZERO properties on `window` and performs ZERO DOM mutations or background work.
@@ -108,6 +109,23 @@
           if (done) return;
           finish();
           const finalUrl = xhr.responseURL || msg.url;
+          const redirected = Boolean(xhr.responseURL && xhr.responseURL !== msg.url);
+          // Preserve `redirect: 'manual'` semantics when Moodle redirected (e.g. session expiry -> /login/)
+          if (msg.redirect === 'manual' && redirected) {
+            port.postMessage({
+              type: 'HEAD',
+              reqId,
+              status: 0,
+              statusText: '',
+              url: finalUrl,
+              responseType: 'opaqueredirect',
+              redirected: false,
+              headers: [],
+            });
+            port.postMessage({ type: 'END', reqId });
+            return;
+          }
+
           port.postMessage({
             type: 'HEAD',
             reqId,
@@ -115,7 +133,7 @@
             statusText: xhr.statusText || '',
             url: finalUrl,
             responseType: 'basic',
-            redirected: finalUrl !== msg.url,
+            redirected,
             headers: parseXhrHeaders(xhr.getAllResponseHeaders()),
           });
 
@@ -178,7 +196,7 @@
       }
 
       const method = (msg.method ?? 'GET').toUpperCase();
-      if (method === 'POST' && (msg.redirect ?? 'follow') !== 'manual') {
+      if (method === 'POST') {
         handlePostViaXhr(msg);
         return;
       }

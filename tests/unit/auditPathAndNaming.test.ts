@@ -193,7 +193,7 @@ describe('course root / week folder never split by truncation (P1-9)', () => {
     ).relativePath;
     const nested2 = lab({ kind: 'folder_file', folderName: 'Lab 1 practical materials' }, 'readme.txt').relativePath;
     const weekOf = (p: string) => p.split('/')[3];
-    expect(direct.split('/')[2]).toBe('03 Labs & Data');
+    expect(direct.split('/')[2]).toBe('02 Seminars & Labs');
     expect(weekOf(nested)).toBe(weekOf(direct));
     expect(weekOf(nested2)).toBe(weekOf(direct));
     for (const p of [direct, nested, nested2]) expect(p.length).toBeLessThanOrEqual(114);
@@ -213,18 +213,18 @@ describe('course root / week folder never split by truncation (P1-9)', () => {
 // ---------------------------------------------------------------------------
 
 describe('smart bucket classification (P1)', () => {
-  it('lab-like section titles and code/data folders go to 03 Labs & Data', () => {
+  it('lab-like section titles and code/data folders go to 02 Seminars & Labs', () => {
     expect(classifySmartBucket(item({ sectionTitle: 'Practical 2', activityName: 'Instructions' }), 'Instructions.pdf')).toBe(
-      '03 Labs & Data'
+      '02 Seminars & Labs'
     );
     expect(
       classifySmartBucket(item({ kind: 'folder_file', folderName: 'R scripts', activityName: 'R scripts' }), 'notes.txt')
-    ).toBe('03 Labs & Data');
+    ).toBe('02 Seminars & Labs');
     expect(classifySmartBucket(item({ kind: 'folder_file', folderName: 'Data', activityName: 'Data' }), 'readme.pdf')).toBe(
-      '03 Labs & Data'
+      '02 Seminars & Labs'
     );
-    expect(classifySmartBucket(item({ activityName: 'Datasets for week 3' }), 'datasets.pdf')).toBe('03 Labs & Data');
-    expect(classifySmartBucket(item({ activityName: 'Code of Conduct' }), 'conduct.pdf')).not.toBe('03 Labs & Data');
+    expect(classifySmartBucket(item({ activityName: 'Datasets for week 3' }), 'datasets.pdf')).toBe('02 Seminars & Labs');
+    expect(classifySmartBucket(item({ activityName: 'Code of Conduct' }), 'conduct.pdf')).not.toBe('02 Seminars & Labs');
   });
 
   it('an exam-named section only drives the bucket when it does not also name lectures', () => {
@@ -300,10 +300,16 @@ describe('fileOrganizer fixes (P1)', () => {
       readingsLayout,
     });
 
-  it('`Quiz 1 (Solutions)` unit folder has no empty brackets', () => {
-    const p = smart({ sectionTitle: 'Week 3: Logic', activityName: 'Problem set 1 (Solutions)' }, 'ps1_sol.pdf');
-    expect(p.relativePath).toContain('/04 Assessments/Problem set 1/');
-    expect(p.relativePath).not.toContain('()');
+  it('`Problem set 1 (Solutions)` container folder has no empty brackets, and single-file solutions avoid wrapper folders', () => {
+    const folderSol = smart(
+      { kind: 'folder_file', folderName: 'Problem set 1 (Solutions)', sectionTitle: 'Week 3: Logic', activityName: 'ps1_sol.pdf' },
+      'ps1_sol.pdf'
+    );
+    expect(folderSol.relativePath).toContain('/04 Assessments/Problem set 1/Solutions/');
+    expect(folderSol.relativePath).not.toContain('()');
+    const singleSol = smart({ sectionTitle: 'Week 3: Logic', activityName: 'Problem set 1 (Solutions)' }, 'ps1_sol.pdf');
+    expect(singleSol.relativePath).toContain('/04 Assessments/Solutions/ps1_sol.pdf');
+    expect(singleSol.relativePath).not.toContain('()');
   });
 
   it('flat_tagged readings never prefix a preserved filename', () => {
@@ -389,9 +395,9 @@ describe('Downloads path budget keeps the smart_hierarchy structure (E2E-5)', ()
       normalizeFilenames: true,
     });
 
-  it('budget derives from MAX_LOCAL_RELATIVE_PATH_LENGTH (200)', () => {
-    expect(MAX_LOCAL_RELATIVE_PATH_LENGTH).toBe(200);
-    expect(maxRel).toBe(200 - 'UCL_Moodle_Sync/'.length);
+  it('budget derives from MAX_LOCAL_RELATIVE_PATH_LENGTH (160)', () => {
+    expect(MAX_LOCAL_RELATIVE_PATH_LENGTH).toBe(160);
+    expect(maxRel).toBe(160 - 'UCL_Moodle_Sync/'.length);
     expect(root).toBe('2026-27/BASC0047 - Machine Reasoning');
   });
 
@@ -401,19 +407,19 @@ describe('Downloads path budget keeps the smart_hierarchy structure (E2E-5)', ()
       'notes.pdf'
     ).relativePath;
     expect(p).toMatch(
-      /^2026-27\/BASC0047 - Machine Reasoning\/03 Labs & Data\/Week 01 - Foundations\/Nested Lab Folder\/Lab1\/SubA\/(?:notes|Notes)\.pdf$/
+      /^2026-27\/BASC0047 - Machine Reasoning\/02 Seminars & Labs\/Week 01 - Foundations\/Nested Lab Folder\/Lab1\/SubA\/(?:notes|Notes)\.pdf$/
     );
   });
 
-  it('homework template unit folder is kept whole', () => {
+  it('single-file homework template sits cleanly in 04 Assessments without a wrapper folder', () => {
     const p = plan({ activityName: 'Week 1 Homework Blank Template' }, 'Week1_homework_blank.Rmd');
     expect(p.relativePath).toBe(
-      '2026-27/BASC0047 - Machine Reasoning/04 Assessments/Week 1 Homework Blank Template/Week1_homework_blank.Rmd'
+      '2026-27/BASC0047 - Machine Reasoning/04 Assessments/Week1_homework_blank.Rmd'
     );
   });
 
   it('under a very tight budget folders are cut at word boundaries and subfolders shortened, not dropped', () => {
-    const tight = 130; // the old default budget
+    const tight = 134; // tight budget (matching slack for `02 Seminars & Labs`)
     const nested = plan(
       { kind: 'folder_file', folderName: 'Nested Lab Folder', activityName: 'Nested Lab Folder', subfolderSegments: ['Lab1', 'SubA'] },
       'notes.pdf',
@@ -425,7 +431,11 @@ describe('Downloads path budget keeps the smart_hierarchy structure (E2E-5)', ()
       .relativePath;
     // Parents identical regardless of depth
     expect(nested.split('/').slice(0, 5)).toEqual(direct.split('/').slice(0, 5));
-    const hw = plan({ activityName: 'Week 1 Homework Blank Template Extended Version' }, 'hw.Rmd', 90).relativePath;
+    const hw = plan(
+      { kind: 'assign_intro', folderName: 'Week 1 Homework Blank Template Extended Version', activityName: 'Week 1 Homework Blank Template Extended Version' },
+      'hw.Rmd',
+      90
+    ).relativePath;
     const unit = hw.split('/')[3];
     expect(unit).not.toMatch(/\s\S{1,3}$/); // no mid-word stub like `Blan`
     expect('Week 1 Homework Blank Template Extended Version'.startsWith(unit)).toBe(true);

@@ -12,7 +12,11 @@ import type {
 import { SyncAuthError, SyncNetworkError } from '../core/sessionDetector';
 import { SyncEngine } from '../core/syncEngine';
 import { createMoodleBridgeSession } from './moodleBridgeClient';
-import { type StorageAdapter, isLocalDiskFullError } from '../storage/adapter';
+import {
+  type StorageAdapter,
+  isFsaaPermissionError,
+  isLocalDiskFullError,
+} from '../storage/adapter';
 import {
   DownloadsAdapter,
   createOffscreenDownloadsTransport,
@@ -173,7 +177,10 @@ function buildFailedState(mode: 'sync' | 'scan', errMsg: string, isAbort: boolea
     errorCount: isAbort ? 0 : 1,
     bytesDownloaded: 0,
     recentFiles: [],
-    errorMessage: isAbort ? undefined : errMsg,
+    courseSummaries: [],
+    authUrl: null,
+    errorMessage: isAbort ? null : errMsg,
+    scanPreview: null,
   };
 }
 
@@ -238,7 +245,7 @@ async function handleStartSync(
       if (result.status === 'needs_folder_selection') {
         await sendTerminal({
           type: 'RPC_NOTIFY_FOLDER_SELECTION_REQUIRED',
-          detail: result.errorMessage,
+          detail: result.errorMessage ?? undefined,
           runId,
         });
         return;
@@ -272,6 +279,13 @@ async function handleStartSync(
         const msg = err instanceof Error ? err.message : 'Disk full — free up storage space and retry.';
         await safeAppendSyncLog({ timestamp: Date.now(), level: 'error', message: msg });
         await sendTerminal({ type: 'RPC_NOTIFY_DISK_FULL', detail: msg, runId });
+        return;
+      }
+
+      if (isFsaaPermissionError(err)) {
+        const msg = 'Local folder write permission was revoked. Re-authorize your folder in Settings.';
+        await safeAppendSyncLog({ timestamp: Date.now(), level: 'warn', message: msg });
+        await sendTerminal({ type: 'RPC_NOTIFY_FSAA_PERMISSION_REQUIRED', runId });
         return;
       }
 
@@ -369,6 +383,10 @@ async function handleDiscoverCourses(onLockDecision?: (acquired: boolean) => voi
           status: 'scanning',
           mode: 'discover',
           currentStep: 'Refreshing enrolled courses from UCL Moodle...',
+          errorMessage: null,
+          authUrl: null,
+          scanPreview: null,
+          courseSummaries: [],
         },
         runId,
       });
@@ -385,6 +403,9 @@ async function handleDiscoverCourses(onLockDecision?: (acquired: boolean) => voi
           status: 'idle',
           mode: null,
           currentStep: `Found ${courses.length} courses`,
+          errorMessage: null,
+          authUrl: null,
+          scanPreview: null,
           finishedAt: Date.now(),
         },
         runId,
@@ -410,11 +431,21 @@ async function handleDiscoverCourses(onLockDecision?: (acquired: boolean) => voi
       await sendTerminal({
         type: 'RPC_DISCOVERY_FINISHED',
         progress: isAbort
-          ? { status: 'idle', mode: null, currentStep: 'Course refresh cancelled', finishedAt: Date.now() }
+          ? {
+              status: 'idle',
+              mode: null,
+              currentStep: 'Course refresh cancelled',
+              errorMessage: null,
+              authUrl: null,
+              scanPreview: null,
+              finishedAt: Date.now(),
+            }
           : {
               status: 'error',
               mode: null,
               errorMessage: err instanceof Error ? err.message : String(err),
+              authUrl: null,
+              scanPreview: null,
               finishedAt: Date.now(),
             },
         runId,
@@ -429,6 +460,8 @@ async function handleDiscoverCourses(onLockDecision?: (acquired: boolean) => voi
               status: 'error',
               mode: null,
               errorMessage: 'Course refresh stopped unexpectedly. Please try again.',
+              authUrl: null,
+              scanPreview: null,
               finishedAt: Date.now(),
             },
             runId,

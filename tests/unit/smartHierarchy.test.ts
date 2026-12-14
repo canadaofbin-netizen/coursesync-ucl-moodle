@@ -178,19 +178,20 @@ describe('classifySmartBucket', () => {
     expect(classifySmartBucket(item({ activityName: 'Week3_homework_blank' }), 'Week3_homework_blank.Rmd')).toBe('04 Assessments');
     expect(classifySmartBucket(item({ activityName: '2025 Past Paper' }), 'exam2025.pdf')).toBe('05 Exams & Revision');
     expect(classifySmartBucket(item({ sectionTitle: 'Revision', activityName: 'Summary' }), 'summary.pdf')).toBe('05 Exams & Revision');
-    expect(classifySmartBucket(item({ activityName: 'Lab 1 instructions' }), 'lab1.pdf')).toBe('03 Labs & Data');
-    expect(classifySmartBucket(item({ activityName: 'Dataset' }), 'survey.csv')).toBe('03 Labs & Data');
-    expect(classifySmartBucket(item({ activityName: 'Analysis script' }), 'analysis.R')).toBe('03 Labs & Data');
-    expect(classifySmartBucket(item({ activityName: 'Essential reading: Pearl (2018)' }), 'pearl.pdf')).toBe('02 Readings');
-    expect(classifySmartBucket(item({ sectionNumber: 12, sectionTitle: 'Further Readings', activityName: 'Pearl 2018' }), 'pearl.pdf')).toBe('02 Readings');
+    expect(classifySmartBucket(item({ activityName: 'Lab 1 instructions' }), 'lab1.pdf')).toBe('02 Seminars & Labs');
+    expect(classifySmartBucket(item({ activityName: 'Dataset' }), 'survey.csv')).toBe('02 Seminars & Labs');
+    expect(classifySmartBucket(item({ activityName: 'Analysis script' }), 'analysis.R')).toBe('02 Seminars & Labs');
+    expect(classifySmartBucket(item({ activityName: 'Essential reading: Pearl (2018)' }), 'pearl.pdf')).toBe('03 Readings');
+    expect(classifySmartBucket(item({ sectionNumber: 12, sectionTitle: 'Further Readings', activityName: 'Pearl 2018' }), 'pearl.pdf')).toBe('03 Readings');
     expect(classifySmartBucket(item({ sectionNumber: 0, sectionTitle: 'General', activityName: 'Module Syllabus' }), 'syllabus.pdf')).toBe('00 Course Info');
   });
 
-  it('defaults to 01 Lectures when ambiguous', () => {
+  it('defaults to 01 Lectures when ambiguous and recognizes course info across all sections', () => {
     expect(classifySmartBucket(item(), 'L3.pdf')).toBe('01 Lectures');
-    expect(classifySmartBucket(item({ sectionNumber: 0, sectionTitle: 'General', activityName: 'Welcome' }), 'welcome.pdf')).toBe('01 Lectures');
-    // Syllabus outside section 0 is not course info
-    expect(classifySmartBucket(item({ activityName: 'Syllabus' }), 'syllabus.pdf')).toBe('01 Lectures');
+    expect(classifySmartBucket(item({ sectionNumber: 0, sectionTitle: 'General', activityName: 'Overview slides' }), 'overview.pdf')).toBe('01 Lectures');
+    // Course info keywords (welcome, syllabus, handbook, schedule) match across ALL sections in v0.2.3
+    expect(classifySmartBucket(item({ sectionNumber: 0, sectionTitle: 'General', activityName: 'Welcome' }), 'welcome.pdf')).toBe('00 Course Info');
+    expect(classifySmartBucket(item({ activityName: 'Syllabus' }), 'syllabus.pdf')).toBe('00 Course Info');
   });
 
   it('ignores mixed section titles that also name lectures', () => {
@@ -204,17 +205,17 @@ describe('classifySmartBucket', () => {
     expect(classifySmartBucket(item({ sectionTitle: 'Assessment', activityName: 'Essay guidelines' }), 'guide.pdf')).toBe('04 Assessments');
   });
 
-  it('Parent Context Lock: a Moodle folder lands in one bucket', () => {
+  it('Parent Context Lock: explicit semantic folders keep all children together, while generic folders route code/data & papers cleanly', () => {
     const lab = { kind: 'folder_file' as const, folderName: 'Lab 01', activityName: '' };
-    expect(classifySmartBucket(item({ ...lab, activityName: 'Instructions.pdf' }), 'Instructions.pdf')).toBe('03 Labs & Data');
-    expect(classifySmartBucket(item({ ...lab, activityName: 'script.R' }), 'script.R')).toBe('03 Labs & Data');
+    expect(classifySmartBucket(item({ ...lab, activityName: 'Instructions.pdf' }), 'Instructions.pdf')).toBe('02 Seminars & Labs');
+    expect(classifySmartBucket(item({ ...lab, activityName: 'script.R' }), 'script.R')).toBe('02 Seminars & Labs');
     const cw = { kind: 'folder_file' as const, folderName: 'Coursework 1 materials' };
     expect(classifySmartBucket(item({ ...cw, activityName: 'cw1_dataset.csv' }), 'cw1_dataset.csv')).toBe('04 Assessments');
     const plain = { kind: 'folder_file' as const, folderName: 'Week 3 materials' };
     expect(classifySmartBucket(item({ ...plain, activityName: 'slides.pdf' }), 'slides.pdf')).toBe('01 Lectures');
-    // Extension alone does not split a plain folder
-    expect(classifySmartBucket(item({ ...plain, activityName: 'data.csv' }), 'data.csv')).toBe('01 Lectures');
-    // File-level words do not pull a single file out of its folder
-    expect(classifySmartBucket(item({ ...plain, activityName: 'reading.pdf' }), 'reading.pdf')).toBe('01 Lectures');
+    // Code/data extensions inside a generic folder route to 02 Seminars & Labs in v0.2.3
+    expect(classifySmartBucket(item({ ...plain, activityName: 'data.csv' }), 'data.csv')).toBe('02 Seminars & Labs');
+    // Reading files inside a generic folder route to 03 Readings in v0.2.3
+    expect(classifySmartBucket(item({ ...plain, activityName: 'reading.pdf' }), 'reading.pdf')).toBe('03 Readings');
   });
 });

@@ -44,9 +44,10 @@ describe('isSameContentPair', () => {
     expect(isSameContentPair(f('a.pptx', 'Lecture 3 - PowerPoint version'), f('b.pdf', 'Lecture 3 - PDF version'))).toBe(true);
   });
 
-  it('never pairs companion PDFs, other containers, or generic names', () => {
+  it('never pairs asymmetric companion PDFs, other containers, or generic names (while matching identical companion stems)', () => {
     expect(isSameContentPair(f('Lecture 3.pptx'), f('Lecture 3 notes.pdf'))).toBe(false);
-    expect(isSameContentPair(f('Week1_questions.pptx'), f('Week1_questions.pdf'))).toBe(false);
+    expect(isSameContentPair(f('Lecture 3 Notes.docx'), f('Lecture 3 Notes.pdf'))).toBe(true);
+    expect(isSameContentPair(f('Week1_questions.pptx'), f('Week1_questions.pdf'))).toBe(true);
     expect(isSameContentPair(f('x.pptx', 'Lecture 3 (PPT)'), f('y.pdf', 'Lecture 3 solutions (PDF)'))).toBe(false);
     expect(isSameContentPair(f('Deck.pptx', 'Deck', 'Folder A'), f('Deck.pdf', 'Deck', null))).toBe(false);
     expect(isSameContentPair(f('x.pptx', 'Slides File'), f('y.pdf', 'PDF File'))).toBe(false);
@@ -499,11 +500,11 @@ describe('smart_hierarchy wiring', () => {
     const firstLec = (await getJournalEntry('rid:102'))!.relativePath;
     const firstLab = (await getJournalEntry('rid:104'))!.relativePath;
     expect(firstLec.startsWith('2026-27/')).toBe(true);
-    expect(firstLec).toContain('/01 Lectures/W01 - Lecture1.pdf');
+    expect(firstLec).toContain('/01 Lectures/Week 01 - PALS0045 - Lecture1.pdf');
     expect(patches).toHaveLength(1);
     const pinned = patches[0][COURSE.id]?.sectionFolderNames?.['id:1001'];
     expect(pinned).toBe('Week 01 - Intro');
-    expect(firstLab).toContain(`/03 Labs & Data/${pinned}/`);
+    expect(firstLab).toContain(`/02 Seminars & Labs/${pinned}/`);
     expect(patches[0][COURSE.id]?.pinnedSmartRoot).toBe('2026-27/PALS0045 - Intermediate Statistical Methods');
     expect(prefs[COURSE.id]).toMatchObject({ courseId: COURSE.id });
     expect(patches[0][COURSE.id]).not.toHaveProperty('enabled');
@@ -515,8 +516,8 @@ describe('smart_hierarchy wiring', () => {
     await engine(cfg(), adapter, moodle, onPrefs).run({ mode: 'sync' });
     const secondLec = (await getJournalEntry('rid:103'))!.relativePath;
     const secondLab = (await getJournalEntry('rid:105'))!.relativePath;
-    expect(secondLec).toContain('/01 Lectures/W01 - Lecture1b.pdf');
-    expect(secondLab).toContain(`/03 Labs & Data/${pinned}/`);
+    expect(secondLec).toContain('/01 Lectures/Week 01 - PALS0045 - Lecture1b.pdf');
+    expect(secondLab).toContain(`/02 Seminars & Labs/${pinned}/`);
     expect(patches).toHaveLength(1); // nothing new to pin
     const entries = await getJournalByCourse(COURSE.id);
     expect(entries).toHaveLength(4);

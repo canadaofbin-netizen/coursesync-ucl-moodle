@@ -268,42 +268,9 @@ function neutralizeDangerousTail(segment: string): string {
 
 const PRESERVED_SUFFIX_RE = /(_(?:rid\d+|v\d+|Ally\d*))$/i;
 
-/**
- * Fits `stem + ext` into `maxLen` UTF-16 units, shortening only the stem while preserving the
- * extension and any trailing `_ridN` / `_vN` / `_Ally` suffix. Truncates at code-point boundaries.
- */
-function fitFileName(stem: string, ext: string, maxLen: number): string {
-  const budget = Math.max(1, maxLen);
-  if (stem.length + ext.length <= budget) return `${stem}${ext}`;
-
-  const stemBudget = budget - ext.length;
-  if (stemBudget < 1) {
-    // Pathological: the extension alone does not fit. Keep a truncated whole name.
-    const whole = trimTail(truncateCodePoints(`${stem}${ext}`, budget));
-    return guardReservedWithin(whole || truncateCodePoints('file', budget), '_file', budget);
-  }
-
-  const preservedSuffix = stem.match(PRESERVED_SUFFIX_RE)?.[1] ?? '';
-  let newStem: string;
-  if (preservedSuffix && stemBudget - preservedSuffix.length >= 1) {
-    const coreBudget = stemBudget - preservedSuffix.length;
-    const core = trimTail(truncateCodePoints(stem.slice(0, -preservedSuffix.length), coreBudget));
-    newStem = `${core || truncateCodePoints('file', coreBudget)}${preservedSuffix}`;
-  } else {
-    newStem = trimTail(truncateCodePoints(stem, stemBudget)) || truncateCodePoints('file', stemBudget);
-  }
-  return `${guardReservedWithin(newStem, '_file', stemBudget)}${ext}`;
-}
-
-/** Shortens an already-sanitized filename segment to `maxLen` (see `fitFileName`). */
-function fitFileSegment(fileSegment: string, maxLen: number): string {
-  const { stem, ext } = splitFilenameExt(fileSegment);
-  return neutralizeDangerousTail(fitFileName(stem, ext, maxLen));
-}
-
-/** Shortens an already-sanitized directory segment to `maxLen` (never longer). */
+/** Shortens an already-sanitized directory/file stem to `maxLen` at a word boundary when reasonable. */
 const WORD_BOUNDARY_CHARS = /[\s_\-.,;:&+]/;
-const TRAILING_SEPARATORS_RE = /[\s_\-.,;:&+]+$/;
+const TRAILING_SEPARATORS_RE = /[\s_\-.,;:&+(\[]+$/;
 
 /**
  * Cuts `segment` to at most `maxLen` at a word boundary (`Week 1 Homework Blank` rather than
@@ -321,6 +288,40 @@ function cutAtWordBoundary(segment: string, maxLen: number): string {
     }
   }
   return cut.replace(TRAILING_SEPARATORS_RE, '') || cut;
+}
+
+/**
+ * Fits `stem + ext` into `maxLen` UTF-16 units, shortening only the stem at a word boundary when
+ * reasonable while preserving the extension and any trailing `_ridN` / `_vN` / `_Ally` suffix.
+ */
+function fitFileName(stem: string, ext: string, maxLen: number): string {
+  const budget = Math.max(1, maxLen);
+  if (stem.length + ext.length <= budget) return `${stem}${ext}`;
+
+  const stemBudget = budget - ext.length;
+  if (stemBudget < 1) {
+    // Pathological: the extension alone does not fit. Keep a truncated whole name.
+    const whole = trimTail(truncateCodePoints(`${stem}${ext}`, budget));
+    return guardReservedWithin(whole || truncateCodePoints('file', budget), '_file', budget);
+  }
+
+  const preservedSuffix = stem.match(PRESERVED_SUFFIX_RE)?.[1] ?? '';
+  let newStem: string;
+  if (preservedSuffix && stemBudget - preservedSuffix.length >= 1) {
+    const coreBudget = stemBudget - preservedSuffix.length;
+    const rawCore = stem.slice(0, -preservedSuffix.length);
+    const core = trimTail(cutAtWordBoundary(rawCore, coreBudget));
+    newStem = `${core || truncateCodePoints('file', coreBudget)}${preservedSuffix}`;
+  } else {
+    newStem = trimTail(cutAtWordBoundary(stem, stemBudget)) || truncateCodePoints('file', stemBudget);
+  }
+  return `${guardReservedWithin(newStem, '_file', stemBudget)}${ext}`;
+}
+
+/** Shortens an already-sanitized filename segment to `maxLen` (see `fitFileName`). */
+function fitFileSegment(fileSegment: string, maxLen: number): string {
+  const { stem, ext } = splitFilenameExt(fileSegment);
+  return neutralizeDangerousTail(fitFileName(stem, ext, maxLen));
 }
 
 function trimDirSegment(segment: string, maxLen: number): string {
@@ -528,7 +529,7 @@ export function appendCourseRootSuffix(
 
 /**
  * Clamps an entire relative path (`dir1/dir2/filename.ext`) to stay strictly within
- * `maxTotalLength` (Windows `MAX_PATH` protection: `<= 130` for local adapters minus rootSubfolder)
+ * `maxTotalLength` (Windows `MAX_PATH` protection: `<= 160` for local adapters minus rootSubfolder)
  * while ALWAYS preserving the file extension and any trailing collision suffix (`_rid123` / `_v2`).
  *
  * Directory truncation is deterministic per directory: directories are clamped against a fixed

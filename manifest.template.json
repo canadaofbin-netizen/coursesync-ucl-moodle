@@ -3,7 +3,7 @@
   "minimum_chrome_version": "120",
   "name": "CourseSync for UCL Moodle (Unofficial)",
   "short_name": "CourseSync",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Unofficial. Automatically saves your UCL Moodle files into tidy course and week folders on your computer or Google Drive.",
   "homepage_url": "https://coursesync.me/",
   "author": "CourseSync Contributors",

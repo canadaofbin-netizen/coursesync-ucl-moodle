@@ -3,13 +3,14 @@ import { bytesToHex } from '@noble/hashes/utils';
 import {
   FETCH_TIMEOUT_MS,
   HTML_STREAM_HEADER_BYTES,
+  LARGE_MEDIA_EXTENSIONS,
   STREAM_HEADER_BYTES,
   STREAM_STALL_TIMEOUT_MS,
   resolveFetch,
 } from '../shared/constants';
 import type { SyncJournalEntry } from '../shared/types';
 import type { StreamSource } from '../storage/adapter';
-import { extractS3ObjectKey, resolveFilenameFromResponse } from './filenameResolver';
+import { extractS3ObjectKey, resolveFilenameFromResponse, splitFilenameExt } from './filenameResolver';
 import { validateHeaderBytes } from './magicByteValidator';
 import {
   SyncAuthError,
@@ -539,7 +540,7 @@ export async function openValidatedDownloadStream(options: {
   stallTimeoutMs?: number;
 }): Promise<
   | (OpenedDownloadStream & { source: CancellableStreamSource })
-  | { skipped: 'external_redirect' | 'invalid_header' | 'http_error'; reason: string }
+  | { skipped: 'external_redirect' | 'invalid_header' | 'http_error' | 'media'; reason: string }
 > {
   const fetchImpl = resolveFetch(options.fetchImpl);
   const stallTimeoutMs = options.stallTimeoutMs ?? STREAM_STALL_TIMEOUT_MS;
@@ -558,7 +559,7 @@ export async function openValidatedDownloadStream(options: {
   } catch (err) {
     requestCtl.cleanup();
     if (options.signal?.aborted) throw err;
-    if (err instanceof SyncNetworkError) throw err;
+    if (err instanceof SyncAuthError || err instanceof SyncNetworkError) throw err;
     if ((options.credentials ?? 'include') === 'include') {
       const disambig = await disambiguateFetchError(options.url, fetchImpl, options.signal);
       if (disambig.status === 'NEEDS_LOGIN' || disambig.status === 'NEEDS_ACTION') {
@@ -598,7 +599,7 @@ async function validateOpenedResponse(
   markHandedOff: () => void
 ): Promise<
   | (OpenedDownloadStream & { source: CancellableStreamSource })
-  | { skipped: 'external_redirect' | 'invalid_header' | 'http_error'; reason: string }
+  | { skipped: 'external_redirect' | 'invalid_header' | 'http_error' | 'media'; reason: string }
 > {
   const bodySignal = requestCtl.signal;
   const finalUrl = resp.url || options.url;
@@ -652,6 +653,16 @@ async function validateOpenedResponse(
 
   const contentType = (resp.headers.get('content-type') || '').toLowerCase();
   const lowerName = resolvedFilename.toLowerCase();
+
+  // Skip video/audio files unconditionally right after resolving headers (before reading any body bytes),
+  // matching either extension OR Content-Type (`video/*`, `audio/*`) when no media extension is present.
+  const resolvedExt = splitFilenameExt(resolvedFilename).ext.toLowerCase();
+  const isMediaMime = /^(?:video|audio)\//i.test(contentType);
+  if (!contentType.includes('text/html') && ((resolvedExt && LARGE_MEDIA_EXTENSIONS.has(resolvedExt)) || isMediaMime)) {
+    await resp.body?.cancel().catch(() => {});
+    return { skipped: 'media', reason: `Skipped video/audio file (${resolvedFilename})` };
+  }
+
   const needsLargeHeaderScan =
     contentType.includes('text/html') ||
     lowerName.endsWith('.html') ||

@@ -241,7 +241,11 @@ export function createMoodleBridgeSession(deps: MoodleBridgeDeps = {}): MoodleBr
       setCachedRedirectUrl(url, resolved.finalUrl);
       return fetchResolvedTarget(url, resolved.finalUrl, method, redirect, signal);
     }
-    if (resolved.reason === 'needs_login' || resolved.reason === 'needs_action') {
+    if (
+      resolved.reason === 'needs_login' ||
+      resolved.reason === 'needs_action' ||
+      resolved.reason === 'needs_verification'
+    ) {
       throw new SyncAuthError(
         resolved.reason,
         resolved.finalUrl || url,
@@ -276,6 +280,13 @@ export function createMoodleBridgeSession(deps: MoodleBridgeDeps = {}): MoodleBr
 
       if (msg.responseType === 'opaqueredirect') {
         entry.resolveHead(createOpaqueRedirectResponse(msg.url));
+        return;
+      }
+
+      if (!Number.isInteger(msg.status) || msg.status < 200 || msg.status > 599) {
+        pending.delete(msg.reqId);
+        entry.cleanupAbort?.();
+        entry.rejectHead(new TypeError(`Invalid HTTP status ${msg.status} from Moodle bridge`));
         return;
       }
 
@@ -547,7 +558,7 @@ export function createMoodleBridgeSession(deps: MoodleBridgeDeps = {}): MoodleBr
     const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
     const redirect = init?.redirect ?? 'follow';
     const credentials = init?.credentials ?? 'include';
-    const canResolveRedirect = (method === 'GET' || method === 'HEAD') && redirect !== 'manual';
+    const canResolveRedirect = method === 'GET' && redirect !== 'manual';
 
     if (canResolveRedirect) {
       const cachedTarget = getCachedRedirectUrl(url);

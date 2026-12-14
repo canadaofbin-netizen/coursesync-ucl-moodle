@@ -231,16 +231,16 @@ describe('organizeItemPath: smart_hierarchy', () => {
       preset: 'smart_hierarchy',
       candidateNumber: '',
       allyAlwaysKeepCopy: false,
-      maxRelativePathLength: 130,
+      maxRelativePathLength: 160,
       maxSegmentLength: 65,
       ...extra,
     });
 
-  it('numbered-week lectures stay flat in 01 Lectures/ with WNN prefix and still report the section folder for pinning', () => {
+  it('numbered-week lectures stay flat in 01 Lectures/ with Week NN - CODE prefix and still report the section folder for pinning', () => {
     const p = plan(mk({}), 'L3_prop_logic_v2_FINAL.pptx', { normalizeFilenames: true });
-    expect(p.relativePath).toBe(`${ROOT}/01 Lectures/W03 - Lecture 03.pptx`);
+    expect(p.relativePath).toBe(`${ROOT}/01 Lectures/Week 03 - BASC0047 - Lecture 03.pptx`);
     expect(p.sectionFolderName).toBe('Week 03 - Propositional Logic');
-    expect(p.allyPdfRelativePath).toBe(`${ROOT}/01 Lectures/W03 - Lecture 03.pdf`);
+    expect(p.allyPdfRelativePath).toBe(`${ROOT}/01 Lectures/Week 03 - BASC0047 - Lecture 03.pdf`);
 
     // Unnumbered topical lecture sections keep their section folder cleanly
     const topical = plan(mk({ sectionTitle: 'Formal Logic Foundations' }), 'slides.pdf');
@@ -251,13 +251,15 @@ describe('organizeItemPath: smart_hierarchy', () => {
   it('uses the activity title when normalizing a resource and the raw name otherwise', () => {
     const item = mk({ activityName: 'L3 Propositional logic File' });
     expect(plan(item, 'L3_prop_logic_v2_FINAL.pptx', { normalizeFilenames: true }).filename).toBe(
-      'W03 - Lecture 03 - Propositional logic.pptx'
+      'Week 03 - BASC0047 - Lecture 03 - Propositional logic.pptx'
     );
-    expect(plan(item, 'L3_prop_logic_v2_FINAL.pptx').filename).toBe('W03 - L3_prop_logic_v2_FINAL.pptx');
+    expect(plan(item, 'L3_prop_logic_v2_FINAL.pptx').filename).toBe(
+      'Week 03 - BASC0047 - L3_prop_logic_v2_FINAL.pptx'
+    );
   });
 
   it('a pinned section folder wins over a renamed Moodle section title (grouped labs & flat lectures)', () => {
-    // Grouped week folder (03 Labs & Data) stays in the pinned week subfolder
+    // Grouped week folder (02 Seminars & Labs) stays in the pinned week subfolder
     const lab = mk({
       kind: 'folder_file',
       folderName: 'Lab 03',
@@ -266,40 +268,40 @@ describe('organizeItemPath: smart_hierarchy', () => {
     const pLab = plan(lab, 'guide.pdf', {
       pinnedSectionFolderName: 'Week 03 - Propositional Logic',
     });
-    expect(pLab.directoryPath).toBe(`${ROOT}/03 Labs & Data/Week 03 - Propositional Logic/Lab 03`);
+    expect(pLab.directoryPath).toBe(`${ROOT}/02 Seminars & Labs/Week 03 - Propositional Logic/Lab 03`);
     expect(pLab.sectionFolderName).toBe('Week 03 - Propositional Logic');
 
-    // Flat week-prefixed lecture keeps W03 even when the lecturer drops "Week 3" from the section title
+    // Flat week-prefixed lecture keeps Week 03 even when the lecturer drops "Week 3" from the section title
     const pLec = plan(mk({ sectionTitle: 'Propositional Logic (UPDATED PLEASE READ!!!)' }), 'slides.pdf', {
       pinnedSectionFolderName: 'Week 03 - Propositional Logic',
     });
-    expect(pLec.relativePath).toBe(`${ROOT}/01 Lectures/W03 - slides.pdf`);
+    expect(pLec.relativePath).toBe(`${ROOT}/01 Lectures/Week 03 - BASC0047 - slides.pdf`);
     expect(pLec.sectionFolderName).toBe('Week 03 - Propositional Logic');
   });
 
-  it('keeps a Moodle lab folder together under 03 Labs & Data with its subfolders', () => {
+  it('keeps a Moodle lab folder together under 02 Seminars & Labs with its subfolders', () => {
     const lab = mk({ kind: 'folder_file', folderName: 'Lab 01', sectionNumber: 1, sectionTitle: 'Week 1: Foundations' });
     expect(plan({ ...lab, activityName: 'Guide.pdf' }, 'Guide.pdf').relativePath).toBe(
-      `${ROOT}/03 Labs & Data/Week 01 - Foundations/Lab 01/Guide.pdf`
+      `${ROOT}/02 Seminars & Labs/Week 01 - Foundations/Lab 01/Guide.pdf`
     );
     expect(
       plan({ ...lab, activityName: 'raw.csv', subfolderSegments: ['data', 'raw'] }, 'raw.csv', { normalizeFilenames: true })
         .relativePath
-    ).toBe(`${ROOT}/03 Labs & Data/Week 01 - Foundations/Lab 01/data/raw/raw.csv`);
+    ).toBe(`${ROOT}/02 Seminars & Labs/Week 01 - Foundations/Lab 01/data/raw/raw.csv`);
   });
 
   it('readings: by_week uses the section folder, flat_tagged prefixes the week', () => {
     const r = mk({ activityName: 'Essential reading: Pearl 2018' });
-    expect(plan(r, 'pearl.pdf').relativePath).toBe(`${ROOT}/02 Readings/Week 03 - Propositional Logic/pearl.pdf`);
+    expect(plan(r, 'pearl.pdf').relativePath).toBe(`${ROOT}/03 Readings/Week 03 - Propositional Logic/pearl.pdf`);
     const flat = plan(r, 'pearl.pdf', { readingsLayout: 'flat_tagged' });
-    expect(flat.relativePath).toBe(`${ROOT}/02 Readings/W03 - pearl.pdf`);
+    expect(flat.relativePath).toBe(`${ROOT}/03 Readings/W03 - pearl.pdf`);
     expect(flat.sectionFolderName).toBe('Week 03 - Propositional Logic');
     const general = mk({ kind: 'folder_file', sectionNumber: 0, sectionTitle: 'General', folderName: 'Reading List', activityName: 'a.pdf' });
-    expect(plan(general, 'a.pdf').relativePath).toBe(`${ROOT}/02 Readings/Reading List/a.pdf`);
-    expect(plan(general, 'a.pdf', { readingsLayout: 'flat_tagged' }).relativePath).toBe(`${ROOT}/02 Readings/a.pdf`);
+    expect(plan(general, 'a.pdf').relativePath).toBe(`${ROOT}/03 Readings/Reading List/a.pdf`);
+    expect(plan(general, 'a.pdf', { readingsLayout: 'flat_tagged' }).relativePath).toBe(`${ROOT}/03 Readings/a.pdf`);
   });
 
-  it('assessments: assignment folder, Feedback/ and Solutions/ children, candidate copy', () => {
+  it('assessments: assignment folder, Feedback/ and Solutions/ children, candidate copy, no single-file wrapper folders', () => {
     const intro = mk({ kind: 'assign_intro', folderName: 'Coursework 1', activityName: 'Coursework 1 - Week1_homework_blank.Rmd' });
     const p = plan(intro, 'Week1_homework_blank.Rmd', { candidateNumber: 'ABCD1', normalizeFilenames: true });
     expect(p.relativePath).toBe(`${ROOT}/04 Assessments/Coursework 1/Week1_homework_blank.Rmd`);
@@ -310,10 +312,12 @@ describe('organizeItemPath: smart_hierarchy', () => {
     const fb = mk({ kind: 'assign_feedback', folderName: 'Coursework 1', activityName: 'Coursework 1 - Marked_CW1.pdf' });
     expect(plan(fb, 'Marked_CW1.pdf').relativePath).toBe(`${ROOT}/04 Assessments/Coursework 1/Feedback/Marked_CW1.pdf`);
 
-    const sol = mk({ sectionNumber: 2, sectionTitle: 'Week 2', activityName: 'Problem Set 2 Solutions File' });
-    expect(plan(sol, 'ps2_solutions.pdf').relativePath).toBe(`${ROOT}/04 Assessments/Problem Set 2/Solutions/ps2_solutions.pdf`);
+    const solFolder = mk({ kind: 'folder_file', folderName: 'Problem Set 2 Solutions', sectionNumber: 2, sectionTitle: 'Week 2', activityName: 'ps2_solutions.pdf' });
+    expect(plan(solFolder, 'ps2_solutions.pdf').relativePath).toBe(`${ROOT}/04 Assessments/Problem Set 2/Solutions/ps2_solutions.pdf`);
+    const singleSol = mk({ sectionNumber: 2, sectionTitle: 'Week 2', activityName: 'Problem Set 2 Solutions File' });
+    expect(plan(singleSol, 'ps2_solutions.pdf').relativePath).toBe(`${ROOT}/04 Assessments/Solutions/ps2_solutions.pdf`);
     const ps = mk({ sectionNumber: 2, sectionTitle: 'Week 2', activityName: 'Problem Set 2 File' });
-    expect(plan(ps, 'ps2.pdf').relativePath).toBe(`${ROOT}/04 Assessments/Problem Set 2/ps2.pdf`);
+    expect(plan(ps, 'ps2.pdf').relativePath).toBe(`${ROOT}/04 Assessments/ps2.pdf`);
   });
 
   it('assessment sections keep their resources in one unit folder', () => {
@@ -334,9 +338,12 @@ describe('organizeItemPath: smart_hierarchy', () => {
     expect(p.sectionFolderName).toBeNull();
   });
 
-  it('section 0 lectures skip the L4 level', () => {
+  it('section 0 lectures skip the L4 level while welcome goes to 00 Course Info', () => {
+    expect(plan(mk({ sectionNumber: 0, sectionTitle: 'General', activityName: 'Intro Slides' }), 'intro.pdf').relativePath).toBe(
+      `${ROOT}/01 Lectures/intro.pdf`
+    );
     expect(plan(mk({ sectionNumber: 0, sectionTitle: 'General', activityName: 'Welcome' }), 'welcome.pdf').relativePath).toBe(
-      `${ROOT}/01 Lectures/welcome.pdf`
+      `${ROOT}/00 Course Info/welcome.pdf`
     );
   });
 
@@ -361,8 +368,8 @@ describe('organizeItemPath: smart_hierarchy', () => {
       maxSegmentLength: 65,
     });
     expect(p.relativePath.length).toBeLessThanOrEqual(114);
-    expect(p.relativePath.startsWith(`${root}/03 Labs & Data/Week 03`)).toBe(true);
-    expect(p.directoryPath.split('/').slice(0, 4)).toEqual(['2026-27', 'Term 1', 'BASC0047 - Machine Reasoning', '03 Labs & Data']);
+    expect(p.relativePath.startsWith(`${root}/02 Seminars & Labs/Week 03`)).toBe(true);
+    expect(p.directoryPath.split('/').slice(0, 4)).toEqual(['2026-27', 'Term 1', 'BASC0047 - Machine Reasoning', '02 Seminars & Labs']);
     expect(p.relativePath.endsWith('.pdf')).toBe(true);
   });
 

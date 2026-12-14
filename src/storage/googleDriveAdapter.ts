@@ -54,6 +54,17 @@ class DriveResumableFatalError extends Error {
   }
 }
 
+/** Transient 5xx response on a non-idempotent POST create (retried only after re-checking existence). */
+class DriveServerError extends Error {
+  constructor(
+    message: string,
+    public readonly status: number
+  ) {
+    super(message);
+    this.name = 'DriveServerError';
+  }
+}
+
 export class DriveAuthExpiredError extends Error {
   constructor(message = 'Google Drive authorization expired. Please reconnect in Settings.') {
     super(message);
@@ -318,13 +329,16 @@ export async function createDefaultDriveRootFolder(
         signal
       );
       if (!createResp.ok) {
-        throw new Error(`Failed to create default Google Drive folder (HTTP ${createResp.status})`);
+        const msg = `Failed to create default Google Drive folder (HTTP ${createResp.status})`;
+        if (createResp.status >= 500) throw new DriveServerError(msg, createResp.status);
+        throw new Error(msg);
       }
       return (await createResp.json()) as { id: string; name: string };
     } catch (err) {
-      if (attempt >= MAX_DRIVE_RETRIES || !isTransientDriveNetworkError(err, signal)) throw err;
+      const retryable = err instanceof DriveServerError || isTransientDriveNetworkError(err, signal);
+      if (attempt >= MAX_DRIVE_RETRIES || !retryable) throw err;
       await sleep(computeBackoffMs(attempt), signal);
-      // The lost POST may have succeeded server-side: re-check before creating again
+      // The lost/5xx POST may have succeeded server-side: re-check before creating again
       const afterDrop = await findExisting();
       if (afterDrop) return afterDrop;
     }
@@ -384,12 +398,17 @@ export class GoogleDriveAdapter implements StorageAdapter {
           headers: { Authorization: `Bearer ${tok}` },
         })
       );
-      if (metaResp.status === 404) {
-        await clearDriveCacheStore().catch(() => {});
+      if (metaResp.status === 404 || metaResp.status === 403) {
+        if (metaResp.status === 404) {
+          await clearDriveCacheStore().catch(() => {});
+        }
         return {
           ready: false,
           reason: 'NO_FOLDER',
-          detail: 'Selected Google Drive folder was deleted or is no longer accessible. Pick a folder in Settings.',
+          detail:
+            metaResp.status === 403
+              ? 'Selected Google Drive folder is no longer accessible (permission denied). Pick a folder in Settings.'
+              : 'Selected Google Drive folder was deleted or is no longer accessible. Pick a folder in Settings.',
         };
       }
       if (metaResp.ok) {
@@ -540,12 +559,15 @@ export class GoogleDriveAdapter implements StorageAdapter {
           signal
         );
         if (!createResp.ok) {
-          throw new Error(`Google Drive folder creation failed for "${name}" (HTTP ${createResp.status})`);
+          const msg = `Google Drive folder creation failed for "${name}" (HTTP ${createResp.status})`;
+          if (createResp.status >= 500) throw new DriveServerError(msg, createResp.status);
+          throw new Error(msg);
         }
         const created = (await createResp.json()) as { id: string };
         return created.id;
       } catch (err) {
-        if (attempt >= MAX_DRIVE_RETRIES || !isTransientDriveNetworkError(err, signal)) throw err;
+        const retryable = err instanceof DriveServerError || isTransientDriveNetworkError(err, signal);
+        if (attempt >= MAX_DRIVE_RETRIES || !retryable) throw err;
         await sleep(computeBackoffMs(attempt), signal);
         const existing = await this.findChildInFolder(parentId, name, DRIVE_FOLDER_MIME, signal);
         if (existing) return existing.id;
@@ -754,14 +776,17 @@ export class GoogleDriveAdapter implements StorageAdapter {
           signal
         );
         if (!resp.ok) {
-          throw new Error(`Google Drive multipart POST failed for ${filename} (HTTP ${resp.status})`);
+          const msg = `Google Drive multipart POST failed for ${filename} (HTTP ${resp.status})`;
+          if (resp.status >= 500) throw new DriveServerError(msg, resp.status);
+          throw new Error(msg);
         }
         const data = (await resp.json()) as { id: string };
         return data.id;
       } catch (err) {
-        if (attempt >= MAX_DRIVE_RETRIES || !isTransientDriveNetworkError(err, signal)) throw err;
+        const retryable = err instanceof DriveServerError || isTransientDriveNetworkError(err, signal);
+        if (attempt >= MAX_DRIVE_RETRIES || !retryable) throw err;
         await sleep(computeBackoffMs(attempt), signal);
-        // Multipart create is atomic: if the dropped POST landed, the complete file now exists.
+        // Multipart create is atomic: if the dropped/5xx POST landed, the complete file now exists.
         // Callers only reach this branch after confirming no same-named file existed beforehand.
         const landed = await this.findChildInFolder(parentId, filename, undefined, signal);
         if (landed) return landed.id;

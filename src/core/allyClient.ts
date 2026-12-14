@@ -400,9 +400,6 @@ export function isSameContentPair(office: SameContentFile, pdf: SameContentFile)
   if ((office.subfolderPath ?? '') !== (pdf.subfolderPath ?? '')) return false;
   if (!/\.pdf$/i.test(pdf.filename)) return false;
   if (hasUnsharedCompanionWord(office, pdf)) return false;
-  // PDFs named like companion material never stand in for a deck, even when the Office name shares the word
-  const pdfStemText = companionWordsText(pdf.filename.replace(/\.pdf$/i, ''));
-  if (COMPANION_PDF_WORDS_RE.test(pdfStemText)) return false;
 
   const officeStem = normalizeStemForNativePdfMatch(office.filename);
   if (officeStem && officeStem === normalizeStemForNativePdfMatch(pdf.filename)) return true;
@@ -410,7 +407,6 @@ export function isSameContentPair(office: SameContentFile, pdf: SameContentFile)
   const bothResources =
     (office.kind === undefined || office.kind === 'resource') && (pdf.kind === undefined || pdf.kind === 'resource');
   if (!bothResources) return false;
-  if (COMPANION_PDF_WORDS_RE.test(companionWordsText(pdf.activityName))) return false;
   const a = normalizeActivityNameForPdfMatch(office.activityName);
   const b = normalizeActivityNameForPdfMatch(pdf.activityName);
   // Require a non-trivial name: generic labels (`Slides`, `File`) normalize to nothing
@@ -466,7 +462,17 @@ export async function requestAllyTaggedPdfUrl(options: {
   let ctx = options.ctx;
   if (isJwtExpiringSoon(ctx.jwt)) {
     const staleJwt = ctx.jwt;
-    ctx = await refreshCourseContext();
+    const staleExp = decodeJwtExp(staleJwt);
+    const stillUsable = Boolean(staleJwt && (staleExp === null || staleExp * 1000 > Date.now()));
+    try {
+      ctx = await refreshCourseContext();
+    } catch (err) {
+      if (err instanceof SyncNetworkError && stillUsable) {
+        // Keep using the still-valid JWT when a proactive refresh hits transient 5xx/network errors
+      } else {
+        throw err;
+      }
+    }
     // A refresh that yields nothing, or the same already-expired token, is a failed refresh.
     const exp = decodeJwtExp(ctx.jwt);
     if (ctx.jwt && ctx.jwt === staleJwt && exp !== null && exp * 1000 <= Date.now()) {
@@ -653,7 +659,20 @@ export async function refreshAllyCourseContext(
     if (check.status === 'NEEDS_VERIFICATION') {
       throw new SyncAuthError('needs_verification', check.url, check.detail ?? 'Verification required');
     }
+    if (check.status === 'OFFLINE_OR_NETWORK_ERROR' || !resp.ok) {
+      throw new SyncNetworkError(
+        check.detail ?? `Failed to refresh Ally context (HTTP ${resp.status})`,
+        resp.status
+      );
+    }
     return extractAllyContextFromHtml(html, courseId);
+  } catch (err) {
+    if (err instanceof SyncAuthError || err instanceof SyncNetworkError || signal?.aborted) {
+      throw err;
+    }
+    throw new SyncNetworkError(
+      `Failed to refresh Ally context: ${err instanceof Error ? err.message : String(err)}`
+    );
   } finally {
     timeout.cleanup();
   }

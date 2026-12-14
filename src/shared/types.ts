@@ -13,7 +13,7 @@ export type FileFormatMode = 'pdf_unified' | 'keep_both' | 'originals_only';
 /** `smart_hierarchy` L1 grouping: academic year only, or academic year + term. */
 export type YearGrouping = 'academic_year' | 'year_and_term';
 
-/** `smart_hierarchy` layout inside `02 Readings/`. */
+/** `smart_hierarchy` layout inside `03 Readings/`. */
 export type ReadingsLayout = 'by_week' | 'flat_tagged';
 
 export type CourseTerm = 'term_1' | 'term_2' | 'term_3' | 'full_year';
@@ -153,6 +153,7 @@ export interface SyncConfig {
   maxMediaSizeBytes: number; // default 100 MiB
   skipLargeMedia: boolean;
 
+  courseSelectionConfirmed: boolean;
   coursePreferences: Record<number, CoursePreference>;
   discoveredCourses: DiscoveredCourse[];
   lastCourseDiscoveryAt: number | null;
@@ -187,6 +188,8 @@ export interface DiscoveredItem {
   folderName: string | null;
   subfolderSegments: string[];
   url: string;
+  /** Optional filename hint extracted from URL/path before probing (used for media pre-skip). */
+  filenameHint?: string | null;
   allyContentHash: string | null;
   isLocked?: boolean;
 }
@@ -286,9 +289,9 @@ export interface SyncProgressState {
     timestamp: number;
   }>;
   courseSummaries?: CourseSyncSummary[];
-  authUrl?: string;
-  errorMessage?: string;
-  scanPreview?: ScanPreviewItem[];
+  authUrl?: string | null;
+  errorMessage?: string | null;
+  scanPreview?: ScanPreviewItem[] | null;
   /** Per-run id of the offscreen run that last wrote this state (guards late progress updates). */
   runId?: string | null;
 }

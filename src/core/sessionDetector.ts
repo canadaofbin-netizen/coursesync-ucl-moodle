@@ -390,6 +390,20 @@ export function inspectMoodleHtmlResponse(
   };
 }
 
+function sessionCheckResultFromAuthError(err: SyncAuthError): SessionCheckResult {
+  const status: SessionCheckStatus =
+    err.reason === 'needs_verification'
+      ? 'NEEDS_VERIFICATION'
+      : err.reason === 'needs_action'
+        ? 'NEEDS_ACTION'
+        : 'NEEDS_LOGIN';
+  return {
+    status,
+    url: err.authUrl || MOODLE_COURSES_URL,
+    detail: err.message,
+  };
+}
+
 function isPreflightTargetUrl(url: string): boolean {
   const parsed = parseUrlLoose(url);
   if (!parsed) return true;
@@ -420,6 +434,9 @@ export async function preflightMoodleSession(
         signal: timeout.signal,
       });
     } catch (err) {
+      if (err instanceof SyncAuthError) {
+        return sessionCheckResultFromAuthError(err);
+      }
       if (signal?.aborted) throw err;
       if (timeout.signal.aborted) {
         return {
@@ -472,6 +489,9 @@ export async function preflightMoodleSession(
     }
     return inspected;
   } catch (err) {
+    if (err instanceof SyncAuthError) {
+      return sessionCheckResultFromAuthError(err);
+    }
     if (signal?.aborted) throw err;
     return {
       status: 'OFFLINE_OR_NETWORK_ERROR',
@@ -527,6 +547,9 @@ async function confirmLoginRedirectAfterFetchError(
       detail: originalErr instanceof Error ? originalErr.message : String(originalErr),
     };
   } catch (err) {
+    if (err instanceof SyncAuthError) {
+      return sessionCheckResultFromAuthError(err);
+    }
     if (signal?.aborted) throw err;
     return {
       status: 'OFFLINE_OR_NETWORK_ERROR',

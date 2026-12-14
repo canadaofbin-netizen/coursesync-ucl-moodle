@@ -129,7 +129,7 @@ export class MoodleAjaxClient {
       });
     } catch (err) {
       timeout.cleanup();
-      if (signal?.aborted) throw err;
+      if (err instanceof SyncAuthError || signal?.aborted) throw err;
       const disambig = await disambiguateFetchError(url, this.fetchImpl, signal);
       if (disambig.status === 'NEEDS_LOGIN' || disambig.status === 'NEEDS_ACTION') {
         throw new SyncAuthError(disambig.status === 'NEEDS_ACTION' ? 'needs_action' : 'needs_login', disambig.url, disambig.detail ?? 'Session expired');

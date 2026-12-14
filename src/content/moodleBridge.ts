@@ -21,6 +21,8 @@ const CHUNK_SIZE_BYTES = 512 * 1024; // 512 KiB chunks keep Port messages fast &
 const FRESH_DOC_MAX_AGE_MS = 60_000;
 const MAIN_PING_TIMEOUT_MS = 1_000;
 const PAGE_LOADED_AT_MS = Date.now();
+/** Consume-once guard: freshly navigated DOM fast-path can be served at most ONCE per page load. */
+let freshDocConsumed = false;
 
 function normalizeUrlNoHash(rawUrl: string): string {
   try {
@@ -36,9 +38,36 @@ function isCloudflareTitle(title: string): boolean {
   return /just a moment|attention required|checking your browser|security check/i.test(title);
 }
 
+/**
+ * Lightweight sesskey & logged-in check (avoids serializing full `documentElement.innerHTML` on
+ * every 400ms ping, and rejects logged-out pages with `"userid":0` or login forms).
+ */
 function pageHasSesskey(): boolean {
   try {
-    return /"sesskey"\s*:\s*"[^"]+"/.test(document.documentElement?.innerHTML ?? '');
+    if (document.body?.id === 'page-login-index') return false;
+    if (document.querySelector('form[action*="/login/"]')) return false;
+
+    let foundSesskey = false;
+    const scripts = document.scripts;
+    if (scripts && scripts.length > 0) {
+      for (let i = 0; i < scripts.length; i++) {
+        const txt = scripts[i].textContent ?? '';
+        if (!txt || !txt.includes('sesskey')) continue;
+        if (/"userid"\s*:\s*0(?:\s*,|\s*})/.test(txt)) return false;
+        if (/"sesskey"\s*:\s*"[^"]+"/.test(txt)) {
+          foundSesskey = true;
+        }
+      }
+      if (foundSesskey) return true;
+    }
+
+    // Minimal fallback for test DOMs without <script> tags
+    const bodyText = document.body?.textContent ?? '';
+    if (bodyText.includes('sesskey')) {
+      if (/"userid"\s*:\s*0(?:\s*,|\s*})/.test(bodyText)) return false;
+      return /"sesskey"\s*:\s*"[^"]+"/.test(bodyText);
+    }
+    return false;
   } catch {
     return false;
   }
@@ -146,6 +175,16 @@ async function pingMainBridge(): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
     const timer = setTimeout(() => {
       ch.listeners.delete(reqId);
+      // Reset unready channel on timeout so the next retry creates a fresh MessageChannel
+      // after `moodleMainFetch.js` has bound its window message listener.
+      if (!ch.ready && cachedMainChannel === ch) {
+        cachedMainChannel = null;
+        try {
+          ch.port.close();
+        } catch {
+          // Ignore
+        }
+      }
       resolve(false);
     }, MAIN_PING_TIMEOUT_MS);
 
@@ -212,16 +251,20 @@ async function handlePortFetch(
 
   const method = (msg.method ?? 'GET').toUpperCase();
 
-  // Fast-path for freshly navigated Moodle document (e.g. preflight GET /my/courses.php on the
-  // tab we just loaded): avoids an extra round-trip when the live DOM already has fresh HTML + sesskey.
+  // Consume-once fast-path for freshly navigated Moodle document (e.g. initial preflight GET
+  // /my/courses.php on the tab we just loaded). Always bypassed for `redirect: 'manual'` and
+  // consumed after first use so offline/session-expiry/invalidsesskey re-probes hit the network.
   if (
+    !freshDocConsumed &&
     method === 'GET' &&
+    (msg.redirect ?? 'follow') !== 'manual' &&
     normalizeUrlNoHash(msg.url) === normalizeUrlNoHash(location.href) &&
     Date.now() - PAGE_LOADED_AT_MS <= FRESH_DOC_MAX_AGE_MS &&
     document.readyState !== 'loading' &&
     !isCloudflareTitle(document.title) &&
     pageHasSesskey()
   ) {
+    freshDocConsumed = true;
     const htmlBytes = new TextEncoder().encode('<!DOCTYPE html>\n' + document.documentElement.outerHTML);
     if (
       safePost(port, {

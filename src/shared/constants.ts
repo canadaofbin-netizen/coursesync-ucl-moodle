@@ -23,10 +23,10 @@ export const OPFS_TEMP_PREFIX = 'opfs-spool-';
 export const MAX_LOCAL_SEGMENT_LENGTH = 65;
 /**
  * Relative-path budget for local destinations (Downloads subfolder included). Windows MAX_PATH is 260 and a
- * typical `C:\Users\<name>\Downloads\` prefix is 25-45 chars, so 200 stays safe while leaving room for the
- * 5-level smart_hierarchy layout (year / course / bucket / week / Moodle folder + subfolders).
+ * typical `C:\Users\<name>\Downloads\` prefix plus `.crdownload` suffix uses 45-85 chars, so 160 stays safely
+ * inside Windows MAX_PATH across all machines while leaving room for the smart_hierarchy folder layout.
  */
-export const MAX_LOCAL_RELATIVE_PATH_LENGTH = 200;
+export const MAX_LOCAL_RELATIVE_PATH_LENGTH = 160;
 export const MAX_DRIVE_SEGMENT_LENGTH = 90;
 export const MAX_DRIVE_RELATIVE_PATH_LENGTH = 170;
 
@@ -64,6 +64,7 @@ export const STORAGE_KEYS = {
   WEB_AUTH_TOKEN: 'coursesync_web_auth_token_v1',
   PICKER_NONCES: 'coursesync_picker_nonces_v1',
   BRIDGE_TAB_ID: 'coursesync_bridge_tab_id_v1',
+  DOWNLOADS_UI_SUPPRESSED: 'coursesync_downloads_ui_suppressed_v1',
 } as const;
 
 export const GOOGLE_MANAGED_CONFIG_KEYS: readonly GoogleManagedConfigKey[] = [
@@ -132,6 +133,68 @@ export const PRESERVED_DATASET_EXTENSIONS = new Set([
   '.rproj',
   '.ipynb',
   '.m',
+  '.qsf',
+]);
+
+/**
+ * Code, dataset, notebook, spreadsheet, archive, LaTeX, config, and markup extensions that keep
+ * their exact original filename AND route to `02 Seminars & Labs` unless inside an explicit
+ * Assessment / Exam / Reading / Course Info container.
+ */
+export const KEEP_ORIGINAL_EXTENSIONS = new Set<string>([
+  ...PRESERVED_DATASET_EXTENSIONS,
+  '.py',
+  '.r',
+  '.rmd',
+  '.qmd',
+  '.ipynb',
+  '.m',
+  '.jl',
+  '.sql',
+  '.do',
+  '.sas',
+  '.dta',
+  '.js',
+  '.ts',
+  '.java',
+  '.c',
+  '.cpp',
+  '.h',
+  '.hpp',
+  '.zip',
+  '.tar',
+  '.gz',
+  '.tgz',
+  '.7z',
+  '.rar',
+  '.bz2',
+  '.xz',
+  '.xls',
+  '.xlsm',
+  '.ods',
+  '.rda',
+  '.pkl',
+  '.pickle',
+  '.feather',
+  '.geojson',
+  '.tex',
+  '.bib',
+  '.cls',
+  '.sty',
+  '.yaml',
+  '.yml',
+  '.toml',
+  '.xml',
+  '.sh',
+  '.bash',
+  '.bat',
+  '.ps1',
+  '.html',
+  '.htm',
+  '.css',
+  '.jsx',
+  '.tsx',
+  '.qsf',
 ]);
 
 /** Extensions eligible for Blackboard Ally Tagged PDF dual-format conversion. */
@@ -143,19 +206,28 @@ export const ALLY_CONVERTIBLE_EXTENSIONS = new Set([
   '.docm',
 ]);
 
-/** Media extensions subject to the large-media guardrail. */
+/** Video & audio extensions that are ALWAYS skipped automatically (regardless of size). */
 export const LARGE_MEDIA_EXTENSIONS = new Set([
   '.mp4',
   '.mov',
-  '.m4v',
-  '.avi',
   '.mkv',
+  '.avi',
   '.webm',
+  '.m4v',
+  '.wmv',
+  '.flv',
+  '.mpeg',
+  '.mpg',
+  '.ogv',
+  '.3gp',
   '.mp3',
-  '.wav',
   '.m4a',
+  '.wav',
   '.aac',
   '.flac',
+  '.ogg',
+  '.opus',
+  '.wma',
 ]);
 
 export const WINDOWS_RESERVED_NAMES = new Set([
@@ -261,6 +333,7 @@ export const DEFAULT_CONFIG: SyncConfig = {
   maxMediaSizeBytes: 100 * 1024 * 1024,
   skipLargeMedia: true,
 
+  courseSelectionConfirmed: false,
   coursePreferences: {},
   discoveredCourses: [],
   lastCourseDiscoveryAt: null,
@@ -284,6 +357,9 @@ export const INITIAL_PROGRESS: SyncProgressState = {
   bytesDownloaded: 0,
   recentFiles: [],
   courseSummaries: [],
+  authUrl: null,
+  errorMessage: null,
+  scanPreview: null,
 };
 
 /**

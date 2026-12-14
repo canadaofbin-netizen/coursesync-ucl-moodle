@@ -73,10 +73,30 @@ export class LocalDiskFullError extends Error {
   }
 }
 
+/**
+ * Dedicated non-AbortError thrown when Chrome reports `USER_CANCELED` on a download
+ * (typically because "Ask where to save each file" is turned on and the user dismissed the dialog).
+ * Keeping it distinct from `AbortError` lets Offscreen preserve the actionable settings hint.
+ */
+export class DownloadUserCanceledError extends Error {
+  constructor(
+    message = 'Download cancelled by browser (turn off "Ask where to save each file" in browser Downloads settings).'
+  ) {
+    super(message);
+    this.name = 'DownloadUserCanceledError';
+  }
+}
+
 export function isLocalDiskFullError(err: unknown): boolean {
   if (err instanceof LocalDiskFullError) return true;
   const name = (err as { name?: string } | null)?.name ?? '';
   if (name === 'QuotaExceededError') return true;
   const msg = err instanceof Error ? err.message : String(err ?? '');
   return /FILE_NO_SPACE|\bENOSPC\b|no space left on device|\bdisk full\b/i.test(msg);
+}
+
+/** True when a File System Access API operation failed because folder permission was revoked (`NotAllowedError`). */
+export function isFsaaPermissionError(err: unknown): boolean {
+  const name = (err as { name?: string } | null)?.name ?? '';
+  return name === 'NotAllowedError';
 }

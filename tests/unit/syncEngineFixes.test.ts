@@ -219,7 +219,11 @@ describe('SyncEngine regression fixes', () => {
       allyPdfs: { h201: '%PDF-1.7 Ally tagged questions' },
     });
 
-    const run = await makeEngine(baseConfig({ allyEnabled: true }), adapter, fetchImpl).run({ mode: 'sync' });
+    const run = await makeEngine(
+      baseConfig({ fileFormatMode: 'keep_both', allyEnabled: true, allyAlwaysKeepCopy: true }),
+      adapter,
+      fetchImpl
+    ).run({ mode: 'sync' });
     expect(run.allyPdfsCount).toBe(1);
 
     const native = await getJournalEntry('rid:202');

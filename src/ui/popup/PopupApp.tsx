@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, Loader2 } from 'lucide-react';
+import { ChevronDown, ChevronRight, ExternalLink, Loader2 } from 'lucide-react';
 import {
   DEFAULT_CONFIG,
   INITIAL_PROGRESS,
@@ -7,11 +7,23 @@ import {
 } from '../../shared/constants';
 import { sendUiMessage } from '../../shared/messaging';
 import type {
+  CoursePreference,
   CourseSyncSummary,
+  DiscoveredCourse,
   SyncConfig,
   SyncProgressState,
   UiTriggerResponse,
 } from '../../shared/types';
+
+function isLocalStorageError(msg: string | null | undefined): boolean {
+  return Boolean(
+    msg && /disk space|disk full|storage is full|local folder|FILE_NO_SPACE|ENOSPC/i.test(msg)
+  );
+}
+
+function isActiveCreditCourse(course: DiscoveredCourse): boolean {
+  return course.isInProgress && course.categoryType === 'credit';
+}
 
 const RUNNING_HEAL_POLL_MS = 5000;
 
@@ -156,6 +168,8 @@ export const PopupApp: React.FC = () => {
   const [busy, setBusy] = useState(false);
   const [expandedCourseId, setExpandedCourseId] = useState<number | null>(null);
   const [notice, setNotice] = useState<{ kind: 'warn' | 'danger'; text: string } | null>(null);
+  const [selectedCourseIds, setSelectedCourseIds] = useState<Set<number>>(() => new Set());
+  const initializedCoursesKeyRef = useRef<string>('');
   const configReqRef = useRef(0);
   const progressReqRef = useRef(0);
   const [isOnline, setIsOnline] = useState<boolean>(
@@ -222,6 +236,23 @@ export const PopupApp: React.FC = () => {
     return () => clearInterval(timer);
   }, [isRunning, refresh]);
 
+  const discoveredKey = config.discoveredCourses.map((c) => c.id).join(',');
+  useEffect(() => {
+    if (config.courseSelectionConfirmed || config.discoveredCourses.length === 0) {
+      if (config.discoveredCourses.length === 0) {
+        initializedCoursesKeyRef.current = '';
+      }
+      return;
+    }
+    if (initializedCoursesKeyRef.current === discoveredKey) return;
+    initializedCoursesKeyRef.current = discoveredKey;
+    const initial = new Set<number>();
+    for (const c of config.discoveredCourses) {
+      if (isActiveCreditCourse(c)) initial.add(c.id);
+    }
+    setSelectedCourseIds(initial);
+  }, [config.courseSelectionConfirmed, config.discoveredCourses, discoveredKey]);
+
   const pct =
     progress.totalItems > 0
       ? Math.min(100, Math.round((progress.completedItems / progress.totalItems) * 100))
@@ -232,6 +263,87 @@ export const PopupApp: React.FC = () => {
     setBusy(true);
     setNotice(null);
     try {
+      const res = await sendUiMessage<UiTriggerResponse>({ type: 'UI_TRIGGER_SYNC', mode: 'sync' });
+      if (res?.alreadyRunning) {
+        setNotice({ kind: 'warn', text: res.error ?? 'A sync is already running.' });
+      } else if (!res?.ok) {
+        setNotice({ kind: 'danger', text: res?.error ?? 'Failed to start sync.' });
+      }
+      await refresh();
+    } catch (err) {
+      setNotice({ kind: 'danger', text: `Failed to start sync: ${String(err)}` });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleScanCourses = async () => {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await sendUiMessage<UiTriggerResponse>({ type: 'UI_DISCOVER_COURSES' });
+      if (res?.alreadyRunning) {
+        setNotice({ kind: 'warn', text: res.error ?? 'A sync is already running.' });
+      } else if (!res?.ok) {
+        setNotice({ kind: 'danger', text: res?.error ?? 'Failed to scan courses.' });
+      }
+      await refresh();
+    } catch (err) {
+      setNotice({ kind: 'danger', text: `Failed to scan courses: ${String(err)}` });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggleDraftCourse = (courseId: number, checked: boolean) => {
+    setSelectedCourseIds((prev) => {
+      const next = new Set(prev);
+      if (checked) next.add(courseId);
+      else next.delete(courseId);
+      return next;
+    });
+  };
+
+  const selectActiveDraftCourses = () => {
+    const next = new Set<number>();
+    for (const c of config.discoveredCourses) {
+      if (isActiveCreditCourse(c)) next.add(c.id);
+    }
+    setSelectedCourseIds(next);
+  };
+
+  const clearDraftCourses = () => {
+    setSelectedCourseIds(new Set());
+  };
+
+  const handleSyncSelected = async () => {
+    if (selectedCourseIds.size === 0) return;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const nextPrefs: Record<number, CoursePreference> = { ...config.coursePreferences };
+      for (const c of config.discoveredCourses) {
+        nextPrefs[c.id] = {
+          ...(nextPrefs[c.id] ?? {}),
+          courseId: c.id,
+          enabled: selectedCourseIds.has(c.id),
+        };
+      }
+      const saveRes = await sendUiMessage<{ ok?: boolean; config?: SyncConfig; error?: string }>({
+        type: 'UI_SAVE_CONFIG',
+        patch: {
+          coursePreferences: nextPrefs,
+          courseSelectionConfirmed: true,
+        },
+      });
+      if (!saveRes?.ok) {
+        setNotice({ kind: 'danger', text: saveRes?.error ?? 'Failed to save course selection.' });
+        return;
+      }
+      if (saveRes.config) {
+        configReqRef.current++;
+        setConfig(saveRes.config);
+      }
       const res = await sendUiMessage<UiTriggerResponse>({ type: 'UI_TRIGGER_SYNC', mode: 'sync' });
       if (res?.alreadyRunning) {
         setNotice({ kind: 'warn', text: res.error ?? 'A sync is already running.' });
@@ -280,10 +392,30 @@ export const PopupApp: React.FC = () => {
     (config.destinationMode === 'google_drive' && Boolean(config.googleDriveFolderId));
 
   const courseRows = !isRunning ? deriveCourseSummaries(progress) : [];
-  const totalNew = progress.newFilesCount + progress.updatedFilesCount;
+  const primaryNew = progress.newFilesCount + progress.updatedFilesCount;
+  const totalNew = primaryNew > 0 ? primaryNew : progress.allyPdfsCount;
+
+  const isAuthError =
+    progress.status === 'needs_login' ||
+    progress.status === 'needs_verification' ||
+    progress.status === 'needs_action';
+  const showScanOnboarding =
+    !isRunning && !config.courseSelectionConfirmed && config.discoveredCourses.length === 0;
+  const showCourseChecklist =
+    !isRunning && !config.courseSelectionConfirmed && config.discoveredCourses.length > 0;
+  const activeCreditCourses = showCourseChecklist
+    ? config.discoveredCourses.filter(isActiveCreditCourse)
+    : [];
+  const secondaryCourses = showCourseChecklist
+    ? config.discoveredCourses.filter((c) => !isActiveCreditCourse(c))
+    : [];
+  const selectedCount = showCourseChecklist
+    ? config.discoveredCourses.reduce((n, c) => n + (selectedCourseIds.has(c.id) ? 1 : 0), 0)
+    : 0;
 
   const hasSyncSummary =
     !isRunning &&
+    !showCourseChecklist &&
     (progress.lastSuccessAt !== null ||
       totalNew > 0 ||
       progress.bytesDownloaded > 0);
@@ -356,7 +488,7 @@ export const PopupApp: React.FC = () => {
             className="btn btn-warn btn-sm"
             onClick={() => void openRecoveryTab('moodle-login')}
           >
-            Open UCL Moodle
+            Open UCL Moodle <ExternalLink size={12} aria-hidden="true" />
           </button>
         </div>
       )}
@@ -366,7 +498,9 @@ export const PopupApp: React.FC = () => {
           <div>
             <strong>UCL Moodle sign-in required</strong>
             <div style={{ marginTop: 2 }}>
-              Sign in on Moodle, then click Sync Now.
+              {showScanOnboarding
+                ? 'Sign in on Moodle, then click Scan My Courses.'
+                : 'Sign in on Moodle, then click Sync Now.'}
             </div>
           </div>
           <button
@@ -374,7 +508,7 @@ export const PopupApp: React.FC = () => {
             className="btn btn-warn btn-sm"
             onClick={() => void openRecoveryTab('moodle-login')}
           >
-            Open UCL Moodle
+            Open UCL Moodle <ExternalLink size={12} aria-hidden="true" />
           </button>
         </div>
       )}
@@ -384,7 +518,9 @@ export const PopupApp: React.FC = () => {
           <div>
             <strong>UCL Moodle verification required</strong>
             <div style={{ marginTop: 2 }}>
-              Complete the security check on Moodle, then click Sync Now.
+              {showScanOnboarding
+                ? 'Complete the security check on Moodle, then click Scan My Courses.'
+                : 'Complete the security check on Moodle, then click Sync Now.'}
             </div>
           </div>
           <button
@@ -392,7 +528,7 @@ export const PopupApp: React.FC = () => {
             className="btn btn-verify btn-sm"
             onClick={() => void openRecoveryTab('moodle-login')}
           >
-            Open UCL Moodle
+            Open UCL Moodle <ExternalLink size={12} aria-hidden="true" />
           </button>
         </div>
       )}
@@ -471,14 +607,143 @@ export const PopupApp: React.FC = () => {
 
       {progress.status === 'error' && progress.errorMessage && (
         <div className="alert alert-danger" role="alert">
-          <strong>Sync failed</strong>
-          <span>{progress.errorMessage}</span>
+          <div>
+            <strong>Sync failed</strong>
+            <div style={{ marginTop: 2 }}>{progress.errorMessage}</div>
+          </div>
+          {!isLocalStorageError(progress.errorMessage) && (
+            <button
+              type="button"
+              className="alert-action-link"
+              onClick={() => void openRecoveryTab('moodle-login')}
+            >
+              Open UCL Moodle <ExternalLink size={12} aria-hidden="true" />
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* First-Run Course Checklist (shown after scanning, before first sync confirmation) */}
+      {showCourseChecklist && (
+        <div className="col" style={{ gap: 8 }} aria-label="Course selection">
+          <div className="row-between">
+            <span style={{ fontSize: 12, fontWeight: 600 }}>Choose courses to sync</span>
+            <div className="row" style={{ gap: 4 }}>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                style={{ padding: '2px 6px', fontSize: 11 }}
+                onClick={selectActiveDraftCourses}
+              >
+                Select active
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                style={{ padding: '2px 6px', fontSize: 11 }}
+                onClick={clearDraftCourses}
+              >
+                Clear
+              </button>
+            </div>
+          </div>
+          <div className="onboarding-checklist">
+            {activeCreditCourses.length > 0 && (
+              <div className="col" style={{ gap: 0 }}>
+                <div className="onboarding-group-label">Active courses</div>
+                <ul className="onboarding-course-list">
+                  {activeCreditCourses.map((c) => (
+                    <li key={c.id}>
+                      <label className="onboarding-course-row" title={`${c.primaryCode} — ${c.cleanTitle}`}>
+                        <input
+                          type="checkbox"
+                          checked={selectedCourseIds.has(c.id)}
+                          onChange={(e) => toggleDraftCourse(c.id, e.target.checked)}
+                        />
+                        <span className="truncate">
+                          <span className="mono" style={{ fontWeight: 500 }}>
+                            {c.primaryCode}
+                          </span>
+                          {c.cleanTitle && c.cleanTitle !== c.primaryCode ? (
+                            <span className="muted"> · {c.cleanTitle}</span>
+                          ) : null}
+                        </span>
+                      </label>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {secondaryCourses.length > 0 && (
+              <details
+                className="onboarding-secondary"
+                open={activeCreditCourses.length === 0}
+              >
+                <summary className="onboarding-group-label" style={{ cursor: 'pointer' }}>
+                  Hubs &amp; past courses ({secondaryCourses.length})
+                </summary>
+                <ul className="onboarding-course-list">
+                  {secondaryCourses.map((c) => (
+                    <li key={c.id}>
+                      <label className="onboarding-course-row" title={`${c.primaryCode} — ${c.cleanTitle}`}>
+                        <input
+                          type="checkbox"
+                          checked={selectedCourseIds.has(c.id)}
+                          onChange={(e) => toggleDraftCourse(c.id, e.target.checked)}
+                        />
+                        <span className="truncate" style={{ flex: 1, minWidth: 0 }}>
+                          <span className="mono" style={{ fontWeight: 500 }}>
+                            {c.primaryCode}
+                          </span>
+                          {c.cleanTitle && c.cleanTitle !== c.primaryCode ? (
+                            <span className="muted"> · {c.cleanTitle}</span>
+                          ) : null}
+                        </span>
+                        <span className="muted" style={{ fontSize: 10.5, flexShrink: 0 }}>
+                          {c.categoryType !== 'credit' ? 'Hub' : c.academicYear || 'Past'}
+                        </span>
+                      </label>
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
+          </div>
         </div>
       )}
 
       {/* Primary Action */}
       <div className="row">
-        {!isRunning ? (
+        {isRunning ? (
+          <button
+            type="button"
+            className="btn btn-danger"
+            style={{ flex: 1 }}
+            onClick={() => void handleCancel()}
+          >
+            Cancel Sync
+          </button>
+        ) : showScanOnboarding ? (
+          <button
+            type="button"
+            className="btn btn-primary"
+            style={{ flex: 1 }}
+            disabled={busy || !isOnline}
+            onClick={() => void handleScanCourses()}
+          >
+            Scan My Courses
+          </button>
+        ) : showCourseChecklist ? (
+          <button
+            type="button"
+            className="btn btn-primary"
+            style={{ flex: 1 }}
+            disabled={busy || !isOnline || selectedCount === 0}
+            onClick={() => void handleSyncSelected()}
+          >
+            Sync Selected ({selectedCount})
+          </button>
+        ) : (
           <button
             type="button"
             className="btn btn-primary"
@@ -487,15 +752,6 @@ export const PopupApp: React.FC = () => {
             onClick={() => void handleSync()}
           >
             Sync Now
-          </button>
-        ) : (
-          <button
-            type="button"
-            className="btn btn-danger"
-            style={{ flex: 1 }}
-            onClick={() => void handleCancel()}
-          >
-            Cancel Sync
           </button>
         )}
       </div>
@@ -531,25 +787,32 @@ export const PopupApp: React.FC = () => {
       )}
 
       {/* Quiet Day-0 Line */}
-      {hydrated && !isRunning && progress.status === 'idle' && progress.lastSuccessAt === null && (
-        <div className="col muted" style={{ gap: 2, fontSize: 12 }}>
-          <span>
-            {!config.scheduleEnabled
-              ? 'Automatic sync is off.'
-              : config.scheduleMode === 'auto'
-                ? `Syncs automatically every ${config.autoCooldownHours} hours while your browser is open.`
-                : `Scheduled daily at ${config.dailyTime}.`}
-          </span>
-          {config.destinationMode === 'downloads' && (
-            <span style={{ fontSize: 11 }}>
-              Keep browser &ldquo;Ask where to save each file&rdquo; off for unattended Downloads.
+      {hydrated &&
+        !isRunning &&
+        !showCourseChecklist &&
+        !isAuthError &&
+        progress.status === 'idle' &&
+        progress.lastSuccessAt === null && (
+          <div className="col muted" style={{ gap: 2, fontSize: 12 }}>
+            <span>
+              {showScanOnboarding
+                ? 'Scans your enrolled UCL Moodle courses first (0 downloads) so you can choose which ones to sync.'
+                : !config.scheduleEnabled
+                  ? 'Automatic sync is off.'
+                  : config.scheduleMode === 'auto'
+                    ? `Syncs automatically every ${config.autoCooldownHours} hours while your browser is open.`
+                    : `Scheduled daily at ${config.dailyTime}.`}
             </span>
-          )}
-        </div>
-      )}
+            {config.destinationMode === 'downloads' && (
+              <span style={{ fontSize: 11 }}>
+                Keep browser &ldquo;Ask where to save each file&rdquo; off for unattended Downloads.
+              </span>
+            )}
+          </div>
+        )}
 
       {/* Synced Courses Summary (1 crisp row per course, expandable for courses with new files) */}
-      {!isRunning && courseRows.length > 0 ? (
+      {!isRunning && !showCourseChecklist && courseRows.length > 0 ? (
         <div className="col" style={{ gap: 5 }}>
           <div className="row-between">
             <span style={{ fontSize: 12, fontWeight: 500 }}>Synced courses</span>

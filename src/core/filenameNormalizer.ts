@@ -3,7 +3,7 @@
  * `<Canonical token(s)> - <Title>.<ext>`, e.g. `L2_core_concepts_v2_FINAL.pptx` -> `Lecture 02 - Core Concepts.pptx`.
  * Pure and deterministic.
  */
-import { PRESERVED_DATASET_EXTENSIONS } from '../shared/constants';
+import { KEEP_ORIGINAL_EXTENSIONS } from '../shared/constants';
 import type { MoodleItemKind } from '../shared/types';
 import { splitFilenameExt } from './filenameResolver';
 
@@ -18,64 +18,6 @@ export interface NormalizeFilenameInput {
   /** Week number of the enclosing section, if any. */
   sectionWeek: number | null;
 }
-
-const KEEP_ORIGINAL_EXTENSIONS = new Set<string>([
-  ...PRESERVED_DATASET_EXTENSIONS,
-  '.py',
-  '.r',
-  '.rmd',
-  '.qmd',
-  '.ipynb',
-  '.m',
-  '.jl',
-  '.sql',
-  '.do',
-  '.sas',
-  '.dta',
-  '.js',
-  '.ts',
-  '.java',
-  '.c',
-  '.cpp',
-  '.h',
-  '.hpp',
-  '.zip',
-  '.tar',
-  '.gz',
-  '.tgz',
-  '.7z',
-  '.rar',
-  '.bz2',
-  '.xz',
-  // Spreadsheets / data files often referenced by scripts or assignment instructions
-  '.xls',
-  '.xlsm',
-  '.ods',
-  '.rda',
-  '.pkl',
-  '.pickle',
-  '.feather',
-  '.geojson',
-  // LaTeX sources
-  '.tex',
-  '.bib',
-  '.cls',
-  '.sty',
-  // Config / markup / scripts
-  '.yaml',
-  '.yml',
-  '.toml',
-  '.xml',
-  '.sh',
-  '.bash',
-  '.bat',
-  '.ps1',
-  '.html',
-  '.htm',
-  '.css',
-  '.jsx',
-  '.tsx',
-]);
 
 const TEMPLATE_RE = /\b(blank|template|starter|worksheet|form)\b/i;
 
@@ -103,10 +45,11 @@ interface TokenRule {
 }
 
 /**
- * Number (group 1) with an optional range end (group 2). Ranges need a tight separator (`1-3`, `1–3`, `1&2`;
- * `Lecture 1 - 3D Vision` is lecture 1), and the number must not run into a letter/digit (`W3C`, `10a`).
+ * Number (group 1) with an optional decimal sub-number (group 2, e.g. `CW1.1`) or range end (group 3).
+ * Ranges need a tight separator (`1-3`, `1–3`, `1&2`; `Lecture 1 - 3D Vision` is lecture 1), and the
+ * number must not run into a letter/digit (`W3C`, `10a`) or further decimal digits.
  */
-const NUM = '0*(\\d{1,3})(?:[-–&]0*(\\d{1,3}))?(?![A-Za-z0-9])';
+const NUM = '0*(\\d{1,3})(?:(\\.\\d{1,2})|[-–&]0*(\\d{1,3}))?(?![A-Za-z0-9]|\\.\\d)';
 /** Largest span still read as a range (`Weeks 1-4`); `Lecture 1-30` is not a lecture range. */
 const MAX_RANGE_SPAN = 6;
 
@@ -124,8 +67,8 @@ function isFalseToken(label: string, matched: string, text: string): boolean {
 function rule(label: string, alternatives: string, startOnly?: string): TokenRule {
   return {
     label,
-    re: new RegExp(`\\b(?:${alternatives})\\s*[#.]?\\s*${NUM}`, 'i'),
-    startRe: startOnly ? new RegExp(`^\\s*(?:${startOnly})\\s*[#.]?\\s*${NUM}`, 'i') : undefined,
+    re: new RegExp(`\\b(?:${alternatives})(?:\\s*[#.]?\\s*|[-–])${NUM}`, 'i'),
+    startRe: startOnly ? new RegExp(`^\\s*(?:${startOnly})(?:\\s*[#.]?\\s*|[-–])${NUM}`, 'i') : undefined,
   };
 }
 
@@ -160,11 +103,13 @@ const DOC_TYPE_TOKENS = new Set(['Lecture', 'Seminar', 'Tutorial', 'Lab']);
 interface CanonicalToken {
   label: string;
   num: number;
+  decimal: string | null;
   end: number | null;
   pos: number;
 }
 
 function formatToken(t: CanonicalToken): string {
+  if (t.decimal) return `${t.label} ${t.num}${t.decimal}`;
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${t.label} ${pad(t.num)}${t.end !== null ? `-${pad(t.end)}` : ''}`;
 }
@@ -181,15 +126,16 @@ function extractTokens(text: string): { tokens: CanonicalToken[]; rest: string }
         if (!m || m.index === undefined) break;
         if (isFalseToken(r.label, m[0], text)) break;
         const num = Number(m[1]);
-        let end = m[2] !== undefined ? Number(m[2]) : null;
+        const decimal = m[2] ?? null;
+        let end = m[3] !== undefined ? Number(m[3]) : null;
         let matchLen = m[0].length;
         if (end !== null && (end <= num || end - num > MAX_RANGE_SPAN)) {
           // Not an ascending, small range (`Week 3-1`, `Lecture 1-30`): keep only the first number
           matchLen = m[0].replace(/[-–&]0*\d{1,3}$/, '').length;
           end = null;
         }
-        if (!tokens.some((t) => t.label === r.label && t.num === num && t.end === end)) {
-          tokens.push({ label: r.label, num, end, pos: m.index });
+        if (!tokens.some((t) => t.label === r.label && t.num === num && t.decimal === decimal && t.end === end)) {
+          tokens.push({ label: r.label, num, decimal, end, pos: m.index });
         }
         rest = `${rest.slice(0, m.index)} - ${rest.slice(m.index + matchLen)}`;
         if (pattern === r.startRe) break; // start-only pattern applies once
@@ -219,16 +165,69 @@ function stripAcademicYears(text: string): string {
     });
 }
 
-const FORMAT_WORDS = 'pdf|pptx?|ppsx?|docx?|powerpoint';
+/**
+ * Strips full date tokens (`06/10/2026`, `13/10/26`, `27_10_2026`, `2026-10-06`, `10/27/2026`) BEFORE
+ * separator replacement and lecture-number extraction so `Week 1 - Lecture 06/10/2026`
+ * never becomes `Lecture 06`, while preserving dotted version numbers like `v1.2.24`.
+ */
+function stripFullDates(text: string): string {
+  return text
+    .replace(/(^|[^0-9])(?:19|20)\d{2}([-/._])(?:0?[1-9]|1[0-2])\2(?:0?[1-9]|[12]\d|3[01])(?![0-9])/g, '$1 ')
+    .replace(/(^|[^0-9])(?:0?[1-9]|[12]\d|3[01])([-/._])(?:0?[1-9]|1[0-2])\2(?:19|20)\d{2}(?![0-9])/g, '$1 ')
+    .replace(/(^|[^0-9])(?:0?[1-9]|1[0-2])([-/._])(?:1[3-9]|2\d|3[01])\2(?:19|20)\d{2}(?![0-9])/g, '$1 ')
+    .replace(/(^|[^0-9])(?:0?[1-9]|[12]\d|3[01])([-/_])(?:0?[1-9]|1[0-2])\2(?:1[89]|[23]\d)(?![0-9])/g, '$1 ');
+}
+
+const OFFICE_FORMAT_WORDS = 'pptx?|ppsx?|docx?|powerpoint';
+const ALL_FORMAT_WORDS = `pdf|${OFFICE_FORMAT_WORDS}`;
+const MATH_PDF_PRECEDING_RE =
+  /\b(?:normal|joint|marginal|conditional|gaussian|prior|posterior|binomial|poisson|exponential|cumulative|empirical|continuous|discrete|probability|density|distributions?|functions?|curves?|estimates?|estimation|estimators?|kernels?|cdfs?|pmfs?|univariate|multivariate|beta|gamma|chi|student|uniform|and|or)\s*$/i;
+const MATH_PDF_CONTEXT_RE =
+  /\b(?:probability|density|distributions?|cdfs?|pmfs?|gaussian|normal|binomial|poisson|exponential|cumulative|random\s+variable)\b/i;
 
 function stripNoise(text: string): string {
   const hasLower = /[a-z]/.test(text);
   let t = text;
   t = t.replace(/\s*[([]\s*\d{1,2}\s*[)\]]\s*$/, ' '); // browser duplicate markers `(1)`, `[2]` (end of stem only)
-  t = t.replace(new RegExp(`[([]\\s*(?:${FORMAT_WORDS}|final|new|updated|revised|draft|copy)\\s*[)\\]]`, 'gi'), ' ');
+  // Strip entire parenthetical/bracketed format phrases (`(pdf version)`, `(pptx format)`, `(powerpoint slides)`, `(PDF)`)
+  t = t.replace(
+    new RegExp(
+      `[([]\\s*(?:(?:as|in)\\s+)?(?:${ALL_FORMAT_WORDS})(?:\\s+(?:version|format|file|slides?|copy|only))?\\s*[)\\]]`,
+      'gi'
+    ),
+    ' '
+  );
+  // Also strip unclosed trailing format parentheticals (`Lecture 1 (pdf version`)
+  t = t.replace(
+    new RegExp(
+      `[([]\\s*(?:(?:as|in)\\s+)?(?:${ALL_FORMAT_WORDS})(?:\\s+(?:version|format|file|slides?|copy|only))?\\s*$`,
+      'gi'
+    ),
+    ' '
+  );
+  // Parenthetical noise / version markers (`(final)`, `(v2)`, `(version 2)`, `(updated)`)
+  t = t.replace(
+    /[([]\s*(?:final|new|updated|revised|draft|copy|v\d+(?:\.\d+)?|ver(?:sion)?\s*\d+(?:\.\d+)?)\s*[)\]]/gi,
+    ' '
+  );
   t = t.replace(/\bcopy\s+of\b/gi, ' ');
-  t = t.replace(/\b(?:updated|revised|uploaded|upload|copy)\b/gi, ' ');
-  t = t.replace(new RegExp(`\\b(?:${FORMAT_WORDS})\\b`, 'gi'), ' ');
+  // Do NOT strip words directly following a possessive (`Catherine Barrows' copy`, `Author's revised`)
+  t = t.replace(/((?:['\u2019]s?)\s+)?\b(?:updated|revised|uploaded|upload|copy)\b/gi, (m, poss?: string) =>
+    poss ? m : ' '
+  );
+  // Strip explicit inline format phrases (`pdf version`, `pptx format`, `as pdf`) and non-PDF office format words
+  // (never stripping a format noun owned by a possessive like `Catherine Barrows' PowerPoint, October 2019`).
+  t = t.replace(new RegExp(`\\b(?:${ALL_FORMAT_WORDS})\\s+(?:version|format|file|copy)\\b`, 'gi'), ' ');
+  t = t.replace(new RegExp(`\\b(?:as|in)\\s+(?:${ALL_FORMAT_WORDS})\\b`, 'gi'), ' ');
+  t = t.replace(
+    new RegExp(`((?:['\u2019]s?)\\s+(?:(?:updated|revised|new|final)\\s+)?)?\\b(?:${OFFICE_FORMAT_WORDS})\\b`, 'gi'),
+    (m, poss?: string) => (poss ? m : ' ')
+  );
+  // Strip trailing standalone `pdf` ONLY when not part of a mathematical/statistical phrase (`Normal PDF and CDF`, `Probability Distribution PDF`)
+  t = t.replace(/([\s\-]+)\bpdf\s*$/i, (match, _sep: string, offset: number, whole: string) => {
+    const before = whole.slice(0, offset);
+    return MATH_PDF_PRECEDING_RE.test(before) || MATH_PDF_CONTEXT_RE.test(before) ? match : '';
+  });
   // `final` / `new` are real words (`Final Exam`, `New Keynesian`): only drop shouted or trailing ones
   if (hasLower) t = t.replace(/\b(?:FINAL|NEW)\b/g, ' ');
   // Trailing `final` / `new` and trailing version markers (`_v2`, `v1.3`, `version 2`). Only a lowercase
@@ -244,10 +243,15 @@ function stripNoise(text: string): string {
   return t;
 }
 
-/** Collapses whitespace and separator runs, turns `:`/`|`/en-dash into ` - `, trims edge separators. */
+/** Collapses whitespace and separator runs, turns `:`/`|`/en-dash into ` - `, trims edge separators & inner paren spaces. */
 function tidy(input: string): string {
   return input
     .replace(/[([][\s\-–—:|]*[)\]]/g, ' ')
+    .replace(/\(\s+/g, '(')
+    .replace(/\s+\)/g, ')')
+    .replace(/\[\s+/g, '[')
+    .replace(/\s+\]/g, ']')
+    .replace(/\s+([,;!?])/g, '$1')
     .replace(/\s*[:|–—]\s*/g, ' - ')
     .replace(/\s+-\s+/g, ' - ')
     .replace(/(?:\s*-\s*){2,}/g, ' - ')
@@ -272,6 +276,7 @@ const SMALL_WORDS = new Set(['and', 'or', 'of', 'the', 'in', 'on', 'for', 'to', 
 const KNOWN_ACRONYMS = new Set([
   'AI', 'ML', 'NLP', 'UCL', 'PCA', 'ANOVA', 'SQL', 'API', 'GDP', 'UK', 'EU', 'USA', 'DNA', 'RNA', 'LLM', 'LLMS',
   'R', 'CPU', 'GPU', 'OLS', 'MCMC', 'HTML', 'CSS', 'NHS', 'UN', 'WHO', 'SPSS', 'GLM', 'SEM', 'FAQ', 'PhD', 'MSc', 'BSc',
+  'PDF', 'CDF', 'PMF',
 ]);
 
 function titleCaseWord(word: string, isFirst: boolean): string {
@@ -308,7 +313,8 @@ function fixCase(title: string): string {
  * `Lecture 3 Slides` / `Lecture 3 Notes` / `Lecture 3 Handout` are different documents.
  */
 const GENERIC_TITLE_WORDS = new Set(['lecture', 'lectures', 'slides', 'slide', 'deck', 'presentation', 'week', 'file', 'document']);
-const REDUNDANT_SLIDES_RE = /\b(?:slide\s+deck|slides?|presentation)\b/gi;
+const REDUNDANT_SLIDES_RE =
+  /((?:['\u2019]s?)\s+(?:(?:updated|revised|new|final)\s+)?)?\b(?:slide\s+deck|slides?|presentation)\b/gi;
 
 function isMeaningfulTitle(title: string): boolean {
   return title
@@ -341,7 +347,7 @@ function stripCourseCodes(text: string, codes: string[]): string {
 }
 
 function normalizeStem(source: string, input: NormalizeFilenameInput): string {
-  let text = stripAcademicYears(source);
+  let text = stripFullDates(stripAcademicYears(source));
   text = separatorsToSpaces(text);
   text = stripCourseCodes(text, input.courseCodes);
   text = stripNoise(text);
@@ -357,8 +363,11 @@ function normalizeStem(source: string, input: NormalizeFilenameInput): string {
     if (bare) title = tidy(title.replace(bare, ' '));
   }
 
-  // Trailing/inline `slides` only when the title still says something without it
-  const withoutSlides = tidy(title.replace(REDUNDANT_SLIDES_RE, ' '));
+  // Trailing/inline `slides` / `presentation` only when the title still says something without it
+  // AND never when owned by a possessive (`Catherine Barrows' Presentation, October 2019`, `Dr Smith's updated slides`)
+  const withoutSlides = tidy(
+    title.replace(REDUNDANT_SLIDES_RE, (m, poss?: string) => (poss ? m : ' '))
+  );
   if (withoutSlides && isMeaningfulTitle(withoutSlides)) title = withoutSlides;
   // Generic-only title (`slides`) adds nothing next to a document-type token (`Lecture 03`)
   if (title && !isMeaningfulTitle(title) && tokens.some((t) => DOC_TYPE_TOKENS.has(t.label))) title = '';
@@ -418,5 +427,5 @@ export function normalizeLectureFilename(input: NormalizeFilenameInput): string 
 
 /** Moodle appends an accesshide type label to activity link text (`Week 3 slides File`). */
 function stripActivitySuffix(name: string): string {
-  return name.replace(/\s+/g, ' ').trim().replace(/\s+(?:File|URL|Folder|Page)$/, '').trim();
+  return name.replace(/\s+/g, ' ').trim().replace(/\s+(?:File|URL|Folder|Page|Assignment)$/, '').trim();
 }

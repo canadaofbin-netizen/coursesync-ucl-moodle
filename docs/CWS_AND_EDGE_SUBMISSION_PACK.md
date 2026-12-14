@@ -1,8 +1,8 @@
 # Chrome Web Store & Microsoft Edge Add-ons Submission Pack
 
 Release packages are built and verified in `release/`:
-- **Chrome Web Store:** `release/coursesync-ucl-moodle-cws-v0.2.2.zip` (`"key"` stripped, live at https://chromewebstore.google.com/detail/coursesync-for-ucl-moodle/hdkdmgioloffoldbloohehfjdjbdghoo)
-- **Microsoft Edge Add-ons Store:** `release/coursesync-ucl-moodle-edge-v0.2.2.zip` (`"key"` stripped, live at https://microsoftedge.microsoft.com/addons/detail/coursesync-for-ucl-moodle/gnglnkmoiheahjhdnfiljgdplmpnlmla)
+- **Chrome Web Store:** `release/coursesync-ucl-moodle-cws-v0.2.3.zip` (`"key"` stripped, live at https://chromewebstore.google.com/detail/coursesync-for-ucl-moodle/hdkdmgioloffoldbloohehfjdjbdghoo)
+- **Microsoft Edge Add-ons Store:** `release/coursesync-ucl-moodle-edge-v0.2.3.zip` (`"key"` stripped, live at https://microsoftedge.microsoft.com/addons/detail/coursesync-for-ucl-moodle/gnglnkmoiheahjhdnfiljgdplmpnlmla)
 
 ---
 
@@ -10,7 +10,7 @@ Release packages are built and verified in `release/`:
 
 - **Extension Name:** `CourseSync for UCL Moodle (Unofficial)`
 - **Short Name:** `CourseSync`
-- **Version:** `0.2.2`
+- **Version:** `0.2.3`
 - **Category:** `Productivity` (or `Education`)
 - **Language:** `English (UK)`
 - **Homepage URL:** `https://coursesync.me/`
@@ -66,10 +66,10 @@ Release packages are built and verified in `release/`:
 ---
 
 ## 5. Store Listing Status
-- **Chrome Web Store** ([chrome.google.com/webstore/devconsole](https://chrome.google.com/webstore/devconsole)) — **Live (submitting `v0.2.2`):**
+- **Chrome Web Store** ([chrome.google.com/webstore/devconsole](https://chrome.google.com/webstore/devconsole)) — **Live (submitting `v0.2.3`):**
   - Listing: https://chromewebstore.google.com/detail/coursesync-for-ucl-moodle/hdkdmgioloffoldbloohehfjdjbdghoo
-  - Item ID: `hdkdmgioloffoldbloohehfjdjbdghoo` | Package: `release/coursesync-ucl-moodle-cws-v0.2.2.zip`
-- **Microsoft Edge Add-ons** ([partner.microsoft.com/dashboard/microsoftedge](https://partner.microsoft.com/dashboard/microsoftedge)) — **Live (submitting `v0.2.2`):**
+  - Item ID: `hdkdmgioloffoldbloohehfjdjbdghoo` | Package: `release/coursesync-ucl-moodle-cws-v0.2.3.zip`
+- **Microsoft Edge Add-ons** ([partner.microsoft.com/dashboard/microsoftedge](https://partner.microsoft.com/dashboard/microsoftedge)) — **Live (submitting `v0.2.3`):**
   - Listing: https://microsoftedge.microsoft.com/addons/detail/coursesync-for-ucl-moodle/gnglnkmoiheahjhdnfiljgdplmpnlmla
-  - CRX ID: `gnglnkmoiheahjhdnfiljgdplmpnlmla` | Package: `release/coursesync-ucl-moodle-edge-v0.2.2.zip`
+  - CRX ID: `gnglnkmoiheahjhdnfiljgdplmpnlmla` | Package: `release/coursesync-ucl-moodle-edge-v0.2.3.zip`
 - **Google OAuth Brand Verification:** **Approved (`In production`)** for `coursesync.me` (`drive.file` scope).

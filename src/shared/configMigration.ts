@@ -263,10 +263,26 @@ export function migrateConfig(
 
   const googleFields = resolveGoogleManagedFields(saved, defaults);
 
+  // Existing users upgrading from pre-v0.2.3 who already discovered or configured courses stay
+  // confirmed so scheduled syncs continue seamlessly; fresh installs start unconfirmed.
+  const hasExistingCourseSetup =
+    (Array.isArray(saved.discoveredCourses) && saved.discoveredCourses.length > 0) ||
+    (saved.coursePreferences !== undefined &&
+      saved.coursePreferences !== null &&
+      typeof saved.coursePreferences === 'object' &&
+      Object.keys(saved.coursePreferences).length > 0);
+  const courseSelectionConfirmed =
+    typeof saved.courseSelectionConfirmed === 'boolean'
+      ? saved.courseSelectionConfirmed
+      : hasExistingCourseSetup
+        ? true
+        : defaults.courseSelectionConfirmed;
+
   return {
     ...defaults,
     ...base,
     ...googleFields,
+    courseSelectionConfirmed,
     scheduleMode,
     autoCooldownHours,
     fileFormatMode,

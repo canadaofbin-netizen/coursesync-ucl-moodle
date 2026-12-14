@@ -2,6 +2,23 @@
 
 All notable changes to **CourseSync for UCL Moodle (Unofficial)** are documented here.
 
+## [0.2.3] - 2026-12-14
+
+### Added
+- **First-run course selection onboarding:** Fresh installs start with **`Scan My Courses`** (0 downloads), show an inline course checklist right inside the Popup with current-year credit modules pre-checked (department hubs and archived modules unchecked), and only start syncing after clicking **`Sync Selected (N)`**. Automatic and scheduled syncs wait until course selection is confirmed.
+- **Minimal Settings → Files:** Exposes two focused options (`Keep original slides (.pptx / .docx) alongside PDF` and `Include assignment submissions & feedback`, both off by default) alongside the live 6-folder preview.
+
+### Changed
+- **Automatic video & audio exclusion:** Always skips video and audio media extensions (`.mp4`, `.mov`, `.mkv`, `.avi`, `.webm`, `.mp3`, `.m4a`, `.wav`, and related formats) regardless of file size, pre-skipping media URLs before issuing network requests.
+- **Clean 6-folder layout & uniform lecture naming:** Standardized course folders to `00 Course Info` (matched across all sections), `01 Lectures` (pure lecture slides named `Week 01 - CODE - Title.pdf`), `02 Seminars & Labs` (seminars, tutorials, practicals, cheatsheets, and code/data files including `.csv`, `.Rmd`, `.html`, `.qsf`), `03 Readings` (readings plus auto-detected academic papers and chapters), `04 Assessments` (no single-file wrapper folders), and `05 Exams & Revision` (avoiding paper-title false positives).
+- **Filename normalization & Windows path safety:** Strips full dates before extracting lecture numbers, removes parenthetical format tags cleanly while preserving mathematical `PDF` and decimal coursework identifiers (`CW1.1`), truncates long filenames at word boundaries, and lowers local relative path limits to 160 characters.
+- **Same-folder content deduplication:** Deduplicates identical files linked multiple times within the same folder via SHA-256 / S3 key matching and prevents redundant `_Ally.pdf` copies alongside existing PDFs in unified PDF mode.
+
+### Fixed
+- **Downloads cleanup & UI suppression:** Persists download shelf suppression across Service Worker restarts, prevents accidental cancellation of unrelated browser downloads, validates redirect hosts, and removes fast-completing probe files so no orphan files remain in `Downloads/`.
+- **Moodle bridge & session reliability:** Added missing auth-error propagation in download streaming, made the freshly-loaded DOM fast-path consume-once, reset timed-out MAIN-world bridge channels, fixed cancel/reset tab cleanup ordering, distinguished offline/timeout errors from login/verification prompts, and cleaned up stale error/status fields between runs.
+- **Adapter & parser hardening:** Preserved `"Ask where to save each file"` cancellation hints in Downloads mode, halted immediately on mid-sync local folder permission loss, added bounded 5xx retry and 403 detection for Google Drive, preserved valid Blackboard Ally JWTs on transient 5xx refreshes, fixed `isSameContentPair` for matching companion stems, stripped Moodle `.accesshide` labels from folder/assignment names, and aligned Phase B Ally counts across Popup, badge, and notifications.
+
 ## [0.2.2] - 2026-12-14
 
 ### Fixed

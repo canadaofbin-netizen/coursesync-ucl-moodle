@@ -318,11 +318,12 @@ describe('OptionsApp Files & Courses tabs (smart hierarchy, file format, preview
     container.remove();
   });
 
-  it('Files tab shows live folder preview and only 1 safe toggle (keep original slides)', async () => {
+  it('Files tab shows live folder preview and exactly 2 safe toggles (keep original slides + assignment feedback)', async () => {
     await render('Files');
 
     expect(container.querySelector('[role="tree"]')).not.toBeNull();
-    expect(container.querySelectorAll('#panel-organization input[type="checkbox"]').length).toBe(1);
+    expect(container.querySelectorAll('#panel-organization input[type="checkbox"]').length).toBe(2);
+    expect(container.textContent).toContain('Include assignment submissions & feedback');
     expect(container.textContent).not.toContain('Recommended');
     expect(container.textContent).not.toContain('Group courses by term');
     expect(container.textContent).not.toContain('Readings layout');
@@ -429,7 +430,7 @@ describe('PopupApp single action & expandable per-course summary', () => {
         sendMessage: vi.fn(async (msg: UiToSwMessage) => {
           if (msg.type === 'UI_GET_STATE') {
             return {
-              config: { ...DEFAULT_CONFIG },
+              config: { ...DEFAULT_CONFIG, courseSelectionConfirmed: true },
               progress: {
                 ...INITIAL_PROGRESS,
                 status: 'up_to_date',

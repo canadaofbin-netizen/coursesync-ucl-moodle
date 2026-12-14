@@ -298,7 +298,12 @@ function stripFolderPins(
   const out: Record<number, CoursePreference> = {};
   for (const [k, pref] of Object.entries(prefs)) {
     if (!pref) continue;
-    const { sectionFolderNames: _dropSec, pinnedSmartRoot: _dropRoot, ...rest } = pref;
+    const {
+      sectionFolderNames: _dropSec,
+      pinnedSmartRoot: _dropRoot,
+      assignedFolderName: _dropAssigned,
+      ...rest
+    } = pref;
     out[Number(k)] = rest;
   }
   return out;
@@ -312,6 +317,7 @@ export function installDemoChromeMock(onOpenOptions: () => void): DemoController
 
   let config: SyncConfig = {
     ...DEFAULT_CONFIG,
+    courseSelectionConfirmed: true,
     discoveredCourses: DEMO_COURSES,
     lastCourseDiscoveryAt: Date.now(),
     coursePreferences: buildDefaultPrefs(DEMO_COURSES),
@@ -478,7 +484,7 @@ export function installDemoChromeMock(onOpenOptions: () => void): DemoController
         });
         emitProgressChange({
           ...progress,
-          status: 'up_to_date',
+          status: 'idle',
           mode: 'scan',
           finishedAt: Date.now(),
           currentCourse: null,
@@ -643,7 +649,7 @@ export function installDemoChromeMock(onOpenOptions: () => void): DemoController
     runtime: {
       id: 'ihdjdhmhjpcillaemfepegfbgjbpjoef',
       getURL: (relPath: string) => `./${relPath.replace(/^\/+/, '')}`,
-      getManifest: () => ({ version: '0.2.1', name: 'CourseSync for UCL Moodle (Unofficial)' }),
+      getManifest: () => ({ version: '0.2.3', name: 'CourseSync for UCL Moodle (Unofficial)' }),
       openOptionsPage: () => {
         onOpenOptions();
         return Promise.resolve();
@@ -677,7 +683,7 @@ export function installDemoChromeMock(onOpenOptions: () => void): DemoController
           }
           case 'UI_OPEN_RECOVERY_TAB':
             if (msg.action === 'moodle-login') {
-              emitProgressChange({ ...progress, status: 'idle', errorMessage: undefined });
+              emitProgressChange({ ...progress, status: 'idle', errorMessage: null });
             } else {
               onOpenOptions();
             }
@@ -691,6 +697,9 @@ export function installDemoChromeMock(onOpenOptions: () => void): DemoController
               ...applyGoogleConfigPatch(config, msg.patch),
               ...resolveFormatPatch(config, msg.patch),
             };
+            if (msg.patch.coursePreferences && msg.patch.courseSelectionConfirmed === undefined) {
+              next.courseSelectionConfirmed = true;
+            }
             const destChanged =
               next.destinationMode !== config.destinationMode ||
               (next.destinationMode === 'downloads' && next.downloadsSubfolder !== config.downloadsSubfolder) ||
@@ -717,7 +726,11 @@ export function installDemoChromeMock(onOpenOptions: () => void): DemoController
               const existing: CoursePreference = merged[cid] ?? { courseId: cid };
               merged[cid] = mergeCoursePreference({ ...existing, courseId: cid }, patch);
             }
-            const next: SyncConfig = { ...config, coursePreferences: merged };
+            const next: SyncConfig = {
+              ...config,
+              coursePreferences: merged,
+              courseSelectionConfirmed: true,
+            };
             emitConfigChange(config, next);
             return { ok: true, config: next };
           }
@@ -807,6 +820,7 @@ export function installDemoChromeMock(onOpenOptions: () => void): DemoController
             await clearAllDbStores();
             const next: SyncConfig = {
               ...DEFAULT_CONFIG,
+              courseSelectionConfirmed: true,
               discoveredCourses: DEMO_COURSES,
               lastCourseDiscoveryAt: Date.now(),
               coursePreferences: buildDefaultPrefs(DEMO_COURSES),
@@ -849,6 +863,7 @@ export function installDemoChromeMock(onOpenOptions: () => void): DemoController
         virtualFiles = [];
         emitConfigChange(config, {
           ...DEFAULT_CONFIG,
+          courseSelectionConfirmed: false,
           discoveredCourses: [],
           coursePreferences: {},
         });
@@ -858,6 +873,7 @@ export function installDemoChromeMock(onOpenOptions: () => void): DemoController
       if (config.discoveredCourses.length === 0) {
         emitConfigChange(config, {
           ...config,
+          courseSelectionConfirmed: true,
           discoveredCourses: DEMO_COURSES,
           lastCourseDiscoveryAt: Date.now(),
           coursePreferences: buildDefaultPrefs(DEMO_COURSES),

@@ -122,7 +122,9 @@ export class FsaaAdapter implements StorageAdapter {
       const fh = await dir.getFileHandle(filename, { create: false });
       const file = await fh.getFile();
       return file.size > 0;
-    } catch {
+    } catch (err) {
+      const name = (err as { name?: string } | null)?.name ?? '';
+      if (name === 'NotAllowedError') throw err;
       return false;
     }
   }

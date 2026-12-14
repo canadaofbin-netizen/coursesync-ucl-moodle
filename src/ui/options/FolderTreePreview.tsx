@@ -8,8 +8,9 @@ import {
 } from '../../shared/constants';
 import { buildCourseRootFolder, organizeItemPath } from '../../core/fileOrganizer';
 import { mustKeepOriginalFilename } from '../../core/filenameNormalizer';
-import { buildSmartCourseRoot } from '../../core/smartHierarchy';
-import { downloadsMaxRelativePathLength } from '../../storage/downloadsAdapter';
+import { clampCourseRootFolder } from '../../core/filenameResolver';
+import { buildSmartCourseRoot, smartCourseSegmentMaxFor } from '../../core/smartHierarchy';
+import { downloadsMaxRelativePathLength, safeRootSubfolder } from '../../storage/downloadsAdapter';
 import type { DestinationMode, DiscoveredCourse, DiscoveredItem, SyncConfig } from '../../shared/types';
 
 /** Config fields that shape the preview (everything else is ignored). */
@@ -161,7 +162,7 @@ export function buildFolderPreviewPaths(cfg: PreviewConfig, nowMs = Date.now()):
   const keepBoth = cfg.fileFormatMode === 'keep_both';
   const { maxRelativePathLength, maxSegmentLength } = previewPathLimits(cfg.destinationMode, cfg.downloadsSubfolder);
   // Same switches as syncEngine: feedback is only fetched when enabled; INDEX.md for ucl_strict or when enabled
-  const includeFeedback = cfg.includeAssignmentFeedback ?? true;
+  const includeFeedback = cfg.includeAssignmentFeedback ?? false;
   const writesIndex = Boolean(cfg.generateIndexMd) || preset === 'ucl_strict';
   const roots = new Map<number, string>();
   let creditIdx = 0;
@@ -170,8 +171,7 @@ export function buildFolderPreviewPaths(cfg: PreviewConfig, nowMs = Date.now()):
     const cat = course.categoryType;
     if (cat === 'credit') creditIdx++;
     else supportIdx++;
-    roots.set(
-      course.id,
+    const rawRoot =
       preset === 'smart_hierarchy'
         ? buildSmartCourseRoot({
             course,
@@ -179,8 +179,12 @@ export function buildFolderPreviewPaths(cfg: PreviewConfig, nowMs = Date.now()):
             yearGrouping: cfg.yearGrouping,
             pref: undefined,
             nowMs,
+            maxCourseSegmentLength: smartCourseSegmentMaxFor(maxRelativePathLength),
           })
-        : buildCourseRootFolder(course, preset, creditIdx, supportIdx, cat)
+        : buildCourseRootFolder(course, preset, creditIdx, supportIdx, cat);
+    roots.set(
+      course.id,
+      clampCourseRootFolder(rawRoot, maxRelativePathLength, maxSegmentLength)
     );
   }
 
@@ -314,7 +318,7 @@ function TreeItems({ node, level }: { node: TreeNode; level: number }) {
 function rootLabel(cfg: PreviewConfig): string {
   if (cfg.destinationMode === 'google_drive') return cfg.googleDriveFolderName || 'Google Drive folder';
   if (cfg.destinationMode === 'local_fsaa') return cfg.fsaaFolderName || 'Selected local folder';
-  return cfg.downloadsSubfolder || 'UCL_Moodle_Sync';
+  return safeRootSubfolder(cfg.downloadsSubfolder || 'UCL_Moodle_Sync');
 }
 
 export const FolderTreePreview: React.FC<{ config: PreviewConfig }> = ({ config }) => {

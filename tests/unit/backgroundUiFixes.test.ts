@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ALARM_DAILY_SYNC,
   ALARM_WAKE_STABILIZE,
+  DEFAULT_CONFIG,
   INITIAL_PROGRESS,
   OFFSCREEN_IDLE_CLOSE_MS,
   STORAGE_KEYS,
@@ -434,6 +435,31 @@ describe('Service Worker background fixes', () => {
   });
 
   it('resets RETRY_ATTEMPT before deferring a late (wake-from-sleep) daily alarm', async () => {
+    await h.local.set({
+      [STORAGE_KEYS.CONFIG]: {
+        ...DEFAULT_CONFIG,
+        courseSelectionConfirmed: true,
+        discoveredCourses: [
+          {
+            id: 101,
+            fullname: 'MODU0001_26-27: Research Methods',
+            shortname: 'MODU0001_26-27',
+            viewUrl: 'https://moodle.ucl.ac.uk/course/view.php?id=101',
+            courseCategory: 'Faculty',
+            hidden: false,
+            isInProgress: true,
+            codes: ['MODU0001'],
+            primaryCode: 'MODU0001',
+            academicYear: '26/27',
+            cleanTitle: 'Research Methods',
+            categoryType: 'credit',
+            term: 'term_1',
+            startDate: null,
+            endDate: null,
+          },
+        ],
+      },
+    });
     await h.session.set({ [STORAGE_KEYS.RETRY_ATTEMPT]: 3 });
     await h.chrome.alarms.onAlarm.listeners[0]({
       name: ALARM_DAILY_SYNC,
@@ -444,6 +470,31 @@ describe('Service Worker background fixes', () => {
   });
 
   it('auto schedule mode catches up on browser startup only after 6h cooldown and resets next alarm after sync', async () => {
+    await h.local.set({
+      [STORAGE_KEYS.CONFIG]: {
+        ...DEFAULT_CONFIG,
+        courseSelectionConfirmed: true,
+        discoveredCourses: [
+          {
+            id: 101,
+            fullname: 'MODU0001_26-27: Research Methods',
+            shortname: 'MODU0001_26-27',
+            viewUrl: 'https://moodle.ucl.ac.uk/course/view.php?id=101',
+            courseCategory: 'Faculty',
+            hidden: false,
+            isInProgress: true,
+            codes: ['MODU0001'],
+            primaryCode: 'MODU0001',
+            academicYear: '26/27',
+            cleanTitle: 'Research Methods',
+            categoryType: 'credit',
+            term: 'term_1',
+            startDate: null,
+            endDate: null,
+          },
+        ],
+      },
+    });
     const now = Date.now();
     // 1. Recent attempt (1h ago) -> startup skips catch-up
     h.local.data.set(STORAGE_KEYS.LAST_SCHEDULED_ATTEMPT_AT, now - 1 * 3_600_000);

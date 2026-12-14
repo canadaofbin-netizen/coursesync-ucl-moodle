@@ -17,6 +17,7 @@ import {
 import { sendUiMessage } from '../../shared/messaging';
 import { mergeCoursePreference } from '../../shared/configMigration';
 import { resolveAcademicYearFolder } from '../../core/smartHierarchy';
+import { safeRootSubfolder } from '../../storage/downloadsAdapter';
 import { FolderTreePreview } from './FolderTreePreview';
 import type {
   CoursePreference,
@@ -68,11 +69,17 @@ function getBrandIconUrl(): string | null {
 function getExtensionVersion(): string {
   try {
     return typeof chrome !== 'undefined' && chrome.runtime?.getManifest
-      ? chrome.runtime.getManifest().version || '0.2.1'
-      : '0.2.1';
+      ? chrome.runtime.getManifest().version || '0.2.3'
+      : '0.2.3';
   } catch {
-    return '0.2.1';
+    return '0.2.3';
   }
+}
+
+function isLocalStorageError(msg: string | null | undefined): boolean {
+  return Boolean(
+    msg && /disk space|disk full|storage is full|local folder|FILE_NO_SPACE|ENOSPC/i.test(msg)
+  );
 }
 
 function radioKeyHandler(onActivate: () => void) {
@@ -119,6 +126,7 @@ export const OptionsApp: React.FC = () => {
   const [drafts, setDrafts] = useState<Partial<Record<DraftField, string>>>({});
   // Monotonic counters: a response is applied only if no newer request has been issued since.
   const stateRequestRef = useRef(0);
+  const progressRequestRef = useRef(0);
   const logsRequestRef = useRef(0);
   const logsThrottleRef = useRef<{ timer: ReturnType<typeof setTimeout> | null; lastAt: number }>({
     timer: null,
@@ -204,14 +212,17 @@ export const OptionsApp: React.FC = () => {
 
   const refreshState = useCallback(async () => {
     const reqId = ++stateRequestRef.current;
+    const progReqId = ++progressRequestRef.current;
     try {
       const res = await sendUiMessage<{ config?: SyncConfig; progress?: SyncProgressState }>({
         type: 'UI_GET_STATE',
       });
-      if (reqId === stateRequestRef.current) {
+      if (reqId === stateRequestRef.current && res?.config) {
         // Text inputs read from `drafts` first, so replacing config never clobbers typing.
-        if (res?.config) setConfig(res.config);
-        if (res?.progress) setProgress(res.progress);
+        setConfig(res.config);
+      }
+      if (progReqId === progressRequestRef.current && res?.progress) {
+        setProgress(res.progress);
       }
     } catch {
       // Transient SW wake errors
@@ -232,6 +243,7 @@ export const OptionsApp: React.FC = () => {
       }
       if (areaName === 'session' && changes[STORAGE_KEYS.PROGRESS]) {
         const next = changes[STORAGE_KEYS.PROGRESS].newValue as SyncProgressState | undefined;
+        progressRequestRef.current++;
         setProgress(next ? { ...INITIAL_PROGRESS, ...next } : INITIAL_PROGRESS);
         scheduleLogsRefresh();
       }
@@ -292,7 +304,7 @@ export const OptionsApp: React.FC = () => {
   const commitDownloadsSubfolder = async () => {
     const raw = drafts.downloadsSubfolder;
     if (raw === undefined) return;
-    const value = raw.trim().replace(/[\\/]+/g, '_').replace(/^\.+/, '') || 'UCL_Moodle_Sync';
+    const value = safeRootSubfolder(raw);
     if (value === config.downloadsSubfolder) {
       clearDraft('downloadsSubfolder', raw);
       return;
@@ -825,21 +837,39 @@ export const OptionsApp: React.FC = () => {
         </div>
       )}
 
-      {(progress?.status === 'error' || progress?.status === 'partial_error') &&
-        progress.errorMessage && (
-          <div
-            className={`alert ${progress.status === 'error' ? 'alert-danger' : 'alert-warn'}`}
-            role="alert"
-            style={{ marginBottom: 16 }}
-          >
+      {progress?.status === 'partial_error' && (
+        <div className="alert alert-warn" role="alert" style={{ marginBottom: 16 }}>
+          <div>
+            <strong>Sync finished with some errors</strong>
             <div>
-              <strong>
-                {progress.status === 'error' ? 'Sync failed' : 'Sync finished with some errors'}
-              </strong>
-              <div>{progress.errorMessage}</div>
+              {progress.errorMessage ||
+                `Finished with ${progress.errorCount} failed item(s). Check the Log tab for details.`}
             </div>
           </div>
-        )}
+        </div>
+      )}
+
+      {progress?.status === 'error' && (
+        <div className="alert alert-danger" role="alert" style={{ marginBottom: 16 }}>
+          <div className="row-between" style={{ flexWrap: 'wrap' }}>
+            <div>
+              <strong>Sync failed</strong>
+              <div>{progress.errorMessage || 'An unexpected error occurred. Check the Log tab for details.'}</div>
+            </div>
+            {!isLocalStorageError(progress.errorMessage) && (
+              <button
+                type="button"
+                className="btn btn-danger btn-sm"
+                onClick={() =>
+                  void sendUiMessage({ type: 'UI_OPEN_RECOVERY_TAB', action: 'moodle-login' })
+                }
+              >
+                Open UCL Moodle
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {progress?.status === 'needs_action' && (
         <div className="alert alert-warn" role="alert" style={{ marginBottom: 16 }}>
@@ -863,29 +893,48 @@ export const OptionsApp: React.FC = () => {
         </div>
       )}
 
-      {isPickFsaaMode && (
+      {(isPickFsaaMode || progress?.status === 'needs_folder_selection') && (
         <div className="alert alert-warn" role="alert" style={{ marginBottom: 16 }}>
           <div className="row-between" style={{ flexWrap: 'wrap' }}>
             <div>
-              <strong>Local folder unavailable</strong>
+              <strong>
+                {config.destinationMode === 'google_drive' && !isPickFsaaMode
+                  ? 'Destination folder not set'
+                  : 'Local folder unavailable'}
+              </strong>
               <div>
-                Your previously selected folder could not be found. Choose a local folder to resume
-                syncing.
+                {progress?.errorMessage ||
+                  (config.destinationMode === 'google_drive' && !isPickFsaaMode
+                    ? 'Select a Google Drive folder in Storage to resume syncing.'
+                    : 'Your previously selected folder could not be found. Choose a local folder to resume syncing.')}
               </div>
             </div>
-            <button
-              type="button"
-              className="btn btn-warn btn-sm"
-              onClick={() => void handlePickLocalFolder()}
-            >
-              Choose folder...
-            </button>
+            {config.destinationMode === 'google_drive' && !isPickFsaaMode ? (
+              <button
+                type="button"
+                className="btn btn-warn btn-sm"
+                onClick={() => setActiveTab('destination')}
+              >
+                Go to Storage
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-warn btn-sm"
+                onClick={() => void handlePickLocalFolder()}
+              >
+                Choose folder...
+              </button>
+            )}
           </div>
         </div>
       )}
 
       {!isPickFsaaMode &&
-        (isRegrantMode || (config.destinationMode === 'local_fsaa' && fsaaPerm === 'prompt')) && (
+        progress?.status !== 'needs_folder_selection' &&
+        (isRegrantMode ||
+          progress?.status === 'needs_folder_permission' ||
+          (config.destinationMode === 'local_fsaa' && fsaaPerm === 'prompt')) && (
         <div className="alert alert-warn" role="alert" style={{ marginBottom: 16 }}>
           <div className="row-between" style={{ flexWrap: 'wrap' }}>
             <div>
@@ -1483,6 +1532,24 @@ export const OptionsApp: React.FC = () => {
                 Off by default — keeps one clean PDF per lecture while code, data, and editable
                 templates stay as-is. Unmodified temporary originals may be moved to Drive Trash or
                 removed from a custom local folder once replaced.
+              </span>
+            </div>
+
+            <div className="col" style={{ gap: 3 }}>
+              <label className="row" style={{ cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={config.includeAssignmentFeedback}
+                  onChange={(e) =>
+                    void updateConfig({
+                      includeAssignmentFeedback: e.target.checked,
+                    })
+                  }
+                />
+                <span>Include assignment submissions &amp; feedback</span>
+              </label>
+              <span className="muted" style={{ marginLeft: 22 }}>
+                Off by default — downloads assignment briefs and rubrics only unless enabled.
               </span>
             </div>
           </div>

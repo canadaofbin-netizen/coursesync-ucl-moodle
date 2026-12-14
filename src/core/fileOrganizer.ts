@@ -100,7 +100,7 @@ function buildSmartLayout(opts: {
 
   switch (bucket) {
     case '01 Lectures':
-      // Flat week-prefixed lectures (`W01 - Lecture 01.pdf`) avoid 1-file week subfolders;
+      // Flat week-prefixed lectures (`Week 01 - CODE - Title.pdf`) avoid 1-file week subfolders;
       // still report `sectionFolderName` so the engine pins the section week/label across renames.
       if (sectionWeek !== null) {
         flatWeekTag = sectionWeek;
@@ -112,12 +112,12 @@ function buildSmartLayout(opts: {
         pushSubfolders();
       }
       break;
-    case '03 Labs & Data':
+    case '02 Seminars & Labs':
       pushSection();
       pushFolderUnlessSame();
       pushSubfolders();
       break;
-    case '02 Readings':
+    case '03 Readings':
       if (readingsLayout === 'flat_tagged') {
         flatWeekTag = sectionWeek;
         if (sectionL4) sectionFolderName = sectionL4;
@@ -132,39 +132,40 @@ function buildSmartLayout(opts: {
       pushSubfolders();
       break;
     case '04 Assessments': {
-      // Unit folder: the assignment / Moodle folder, else the activity title, else the section
+      // Multi-file containers (Moodle folder / assignment) get their own unit subfolder.
+      // Single-file resources (`kind === 'resource'`) NEVER create a 1-file wrapper folder named
+      // after the filename itself (e.g. `Week2_homework_blank.Rmd/Week2_homework_blank.Rmd`);
+      // they sit cleanly in the assessment section folder (if the section is an assessment container)
+      // or directly inside `04 Assessments/`.
       let unit: string | null = null;
-      if (item.folderName) {
-        unit = folderSeg;
-      } else {
-        const activity = stripMoodleActivitySuffix(item.activityName.replace(/\s+/g, ' ').trim());
-        const withoutSolutions = activity
+      const isMultiFileContainer =
+        item.kind === 'folder_file' || item.kind === 'assign_intro' || item.kind === 'assign_feedback';
+      if (isMultiFileContainer && item.folderName) {
+        const cleanedFolder = item.folderName
           .replace(/\b(?:solutions?|model\s+answers?|answers|answer\s+key|mark\s+scheme)\b/gi, ' ')
-          .replace(/[([{][\s\-–:|,]*[)\]}]/g, ' ') // brackets left empty by the removal: `Quiz 1 (Solutions)`
+          .replace(/[([{][\s\-–:|,]*[)\]}]/g, ' ')
           .replace(/\s*[-–:|]\s*$/g, '')
           .replace(/\s+/g, ' ')
           .trim();
-        // Section that is itself an assessment container keeps its resources together
+        unit = seg(cleanedFolder || item.folderName, 45, false);
+      } else {
         const sectionIsContainer = sectionL4 !== null && isAssessmentSectionTitle(item.sectionTitle);
         if (sectionIsContainer) {
           pushSection();
-        } else if (withoutSolutions && !/^resource\s*\d*$/i.test(withoutSolutions)) {
-          unit = seg(withoutSolutions);
-        } else {
+        } else if (isMultiFileContainer) {
           pushSection();
         }
       }
       if (unit) dirs.push(unit);
       if (item.kind === 'assign_feedback') dirs.push('Feedback');
       pushSubfolders();
-      const ctx = smartWords(`${item.activityName} ${resolvedFilename}`);
+      const ctx = smartWords(`${item.folderName ?? ''} ${item.activityName} ${resolvedFilename}`);
       const alreadySolutions = dirs.slice(1).some((d) => SMART_SOLUTIONS_RE.test(smartWords(d)));
       if (
         item.kind !== 'assign_feedback' &&
         SMART_SOLUTIONS_RE.test(ctx) &&
         !SMART_FEEDBACK_RE.test(ctx) &&
-        !alreadySolutions &&
-        dirs.length > 1
+        !alreadySolutions
       ) {
         dirs.push('Solutions');
       }
@@ -187,18 +188,64 @@ function buildSmartLayout(opts: {
   return { dirs, sectionFolderName, flatWeekTag };
 }
 
+/** True when `filename` ends in any skipped video/audio extension. */
+export function isMediaFilename(filename: string | null | undefined): boolean {
+  if (!filename) return false;
+  const cleaned = stripMoodleActivitySuffix(filename.split(/[?#]/)[0].replace(/^.*[\\/]/, ''));
+  const { ext } = splitFilenameExt(cleaned);
+  return Boolean(ext && LARGE_MEDIA_EXTENSIONS.has(ext.toLowerCase()));
+}
+
+/**
+ * Checks URL basename, optional filename hint, and activity name BEFORE probing/downloading so
+ * obvious video/audio URLs (e.g. `.../clip.mp4`, `.../podcast.mp3`) never even trigger a network request.
+ * Returns the matched filename string for logging/preview, or null.
+ */
+export function detectMediaFromItemHint(opts: {
+  url?: string | null;
+  filenameHint?: string | null;
+  activityName?: string | null;
+}): string | null {
+  if (opts.filenameHint && isMediaFilename(opts.filenameHint)) {
+    return opts.filenameHint.trim();
+  }
+  if (opts.url) {
+    try {
+      const parsed = new URL(opts.url, 'https://moodle.ucl.ac.uk');
+      const lastSeg = parsed.pathname.split('/').filter(Boolean).pop() ?? '';
+      let decoded = lastSeg;
+      try {
+        decoded = decodeURIComponent(lastSeg);
+      } catch {
+        // Keep raw segment if invalid percent encoding
+      }
+      if (decoded && isMediaFilename(decoded)) {
+        return decoded;
+      }
+    } catch {
+      // Ignore malformed URL
+    }
+  }
+  if (opts.activityName) {
+    const cleaned = stripMoodleActivitySuffix(opts.activityName);
+    if (isMediaFilename(cleaned)) {
+      return cleaned;
+    }
+  }
+  return null;
+}
+
+/**
+ * Video & audio files are ALWAYS skipped regardless of file size or missing Content-Length.
+ * (Extra parameters kept optional for backwards compatibility with existing callers/tests.)
+ */
 export function isLargeMediaSkipped(
   filename: string,
-  httpContentLength: number | null,
-  skipLargeMedia: boolean,
-  maxMediaSizeBytes: number
+  _httpContentLength?: number | null,
+  _skipLargeMedia?: boolean,
+  _maxMediaSizeBytes?: number
 ): boolean {
-  if (!skipLargeMedia) return false;
-  const { ext } = splitFilenameExt(filename);
-  if (!LARGE_MEDIA_EXTENSIONS.has(ext.toLowerCase())) return false;
-  if (httpContentLength !== null && httpContentLength > maxMediaSizeBytes) return true;
-  // Also skip >100MiB video/audio if unknown length? Only skip when known > cap or explicitly configured
-  return false;
+  return isMediaFilename(filename);
 }
 
 export function buildCourseRootFolder(
@@ -331,7 +378,7 @@ export function organizeItemPath(options: {
   effectiveCategory?: CourseCategoryType;
   /** Apply filenameNormalizer (ignored for ucl_strict, which has its own naming scheme). Default false. */
   normalizeFilenames?: boolean;
-  /** smart_hierarchy: `02 Readings/` layout. Default 'by_week'. */
+  /** smart_hierarchy: `03 Readings/` layout. Default 'by_week'. */
   readingsLayout?: ReadingsLayout;
   /** smart_hierarchy: previously pinned L4 folder name for this item's section (wins over the current title). */
   pinnedSectionFolderName?: string | null;
@@ -451,6 +498,111 @@ export function organizeItemPath(options: {
 
 type OrganizeOptions = Parameters<typeof organizeItemPath>[0];
 
+function extractLeadingWeekNumber(name: string): number | null {
+  const { stem } = splitFilenameExt(name);
+  const m = stem
+    .trim()
+    .match(/^(?:Weeks?|Wk|W)[\s_-]*0*(\d{1,2})(?:[-–&]0*\d{1,2})?(?:\s*[-–:_]\s*|\s+|$)/i);
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n >= 1 && n <= 52 ? n : null;
+}
+
+/**
+ * Standardizes EVERY weekly lecture filename inside `01 Lectures` to:
+ * `Week 01 - <CODE> - <Clean Title>.<ext>` (or `Week 01 - <Clean Title>.<ext>` when no course code).
+ * Never mixes `W01` and `Week 04`, and never emits double week tags (`W06 - Week 05-06`,
+ * `W05 - Week-5`, `Lecture 05 - Week 05-06`).
+ */
+function formatSmartLectureFilename(opts: {
+  rawName: string;
+  weekNum: number;
+  course: DiscoveredCourse;
+  sectionL4: string | null;
+}): string {
+  const { rawName, weekNum, course, sectionL4 } = opts;
+  const { stem, ext } = splitFilenameExt(rawName);
+  const codePart =
+    course.codes.length > 0 && course.primaryCode && !course.primaryCode.startsWith('COURSE_')
+      ? course.primaryCode
+      : '';
+  const allCodes = Array.from(
+    new Set([codePart, ...course.codes].filter((c) => Boolean(c) && !c.startsWith('COURSE_')))
+  );
+  const codeRe =
+    allCodes.length > 0
+      ? new RegExp(
+          `^(?:${allCodes.map((c) => c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})(?:\\s*[-–:_]\\s*|\\s+|$)`,
+          'i'
+        )
+      : null;
+
+  let weekLabel = `Week ${String(weekNum).padStart(2, '0')}`;
+  let rest = stem.trim();
+
+  // Strip redundant leading course codes & duplicate week tags (up to 3 passes so
+  // `MODB0002 - W05 - Week-5 Lecture` or `W06 - Week 05-06 - Recap` never double-tag).
+  for (let pass = 0; pass < 3; pass++) {
+    if (codeRe) rest = rest.replace(codeRe, '').trim();
+    const rangeMatch = rest.match(
+      /^(?:Weeks?|Wk|W)[\s_-]*0*(\d{1,2})\s*[-–&]\s*0*(\d{1,2})(?:\s*[-–:_]\s*|\s+|$)/i
+    );
+    if (rangeMatch) {
+      const startW = Number(rangeMatch[1]);
+      const endW = Number(rangeMatch[2]);
+      if (endW > startW && endW - startW <= 6) {
+        weekLabel = `Week ${String(startW).padStart(2, '0')}-${String(endW).padStart(2, '0')}`;
+        rest = rest.slice(rangeMatch[0].length).trim();
+        continue;
+      }
+    }
+    const singleMatch = rest.match(/^(?:Weeks?|Wk|W)[\s_-]*0*\d{1,2}(?:\s*[-–:_]\s*|\s+|$)/i);
+    if (singleMatch) {
+      rest = rest.slice(singleMatch[0].length).trim();
+      continue;
+    }
+    break;
+  }
+  if (codeRe) rest = rest.replace(codeRe, '').trim();
+
+  // Also deduplicate inline week tokens emitted after a leading `Lecture NN` token
+  // (`Lecture 05 - Week 05-06 - Recap`, `Lecture 05 (Week 5) - Intro`) so we never double-tag.
+  rest = rest.replace(
+    /(?:\s*[-–:]\s*|\s*\(\s*)(?:Weeks?|Wk|W)[\s_-]*0*(\d{1,2})\s*[-–&]\s*0*(\d{1,2})(?:\s*\)|(?=\s*[-–:]|\s*$))/gi,
+    (full, s: string, e: string) => {
+      const startW = Number(s);
+      const endW = Number(e);
+      if (endW > startW && endW - startW <= 6) {
+        weekLabel = `Week ${String(startW).padStart(2, '0')}-${String(endW).padStart(2, '0')}`;
+        return '';
+      }
+      return full;
+    }
+  );
+  rest = rest.replace(
+    /(?:\s*[-–:]\s*|\s*\(\s*)(?:Weeks?|Wk|W)[\s_-]*0*(\d{1,2})(?:\s*\)|(?=\s*[-–:]|\s*$))/gi,
+    (full, w: string) => (Number(w) === weekNum ? '' : full)
+  );
+
+  rest = rest
+    .replace(/(?:\s*-\s*){2,}/g, ' - ')
+    .replace(/^[\s\-–:_]+|[\s\-–:_]+$/g, '')
+    .trim();
+
+  // If stripping the week token left nothing (e.g. `Week 4.pdf`), fall back to the section topic or `Lecture`
+  if (!rest) {
+    const sectionTopic = sectionL4
+      ? sectionL4.replace(/^Week\s+\d{2}(?:-\d{2})?\s*-\s*/i, '').trim()
+      : '';
+    rest = sectionTopic || 'Lecture';
+  }
+
+  const parts = [weekLabel];
+  if (codePart) parts.push(codePart);
+  if (rest) parts.push(rest);
+  return `${parts.join(' - ')}${ext}`;
+}
+
 function organizeSmartItemPath(
   options: OrganizeOptions & {
     normalizeFilenames: boolean;
@@ -501,13 +653,25 @@ function organizeSmartItemPath(
         sectionWeek,
       })
     : resolvedFilename;
-  if (layout.flatWeekTag !== null && !mustKeepOriginalFilename(resolvedFilename, item.activityName)) {
-    const tag = `W${String(layout.flatWeekTag).padStart(2, '0')}`;
-    const alreadyTagged = new RegExp(
-      `^(?:W0*${layout.flatWeekTag}|Week\\s*0*${layout.flatWeekTag})(?:\\b|_)`,
-      'i'
-    ).test(name);
-    if (!alreadyTagged) name = `${tag} - ${name}`;
+  if (!mustKeepOriginalFilename(resolvedFilename, item.activityName)) {
+    const lectureWeek =
+      bucket === '01 Lectures'
+        ? (layout.flatWeekTag ?? extractLeadingWeekNumber(name))
+        : null;
+    if (lectureWeek !== null) {
+      name = formatSmartLectureFilename({
+        rawName: name,
+        weekNum: lectureWeek,
+        course,
+        sectionL4,
+      });
+    } else if (layout.flatWeekTag !== null) {
+      const tag = `W${String(layout.flatWeekTag).padStart(2, '0')}`;
+      const alreadyTagged = /^(?:W[\s_-]*0*\d{1,2}|Weeks?[\s_-]*0*\d{1,2}|Wk[\s_-]*0*\d{1,2})(?:\b|[-–_])/i.test(
+        name
+      );
+      if (!alreadyTagged) name = `${tag} - ${name}`;
+    }
   }
   const filename = sanitizePathSegment(name, { isFile: true, maxLength: maxSegmentLength });
 

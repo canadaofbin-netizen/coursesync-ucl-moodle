@@ -51,6 +51,9 @@ export interface ParsedCourseResult {
   sections: ParsedSection[];
   items: DiscoveredItem[];
   allyContext: AllyCourseContext;
+  /** Non-fatal sub-page crawl errors (section/folder/assign/page/book) so syncEngine records them accurately. */
+  subCrawlErrors?: Array<{ url: string; message: string }>;
+  hadNetworkError?: boolean;
 }
 
 export interface ParseCourseOptions {
@@ -120,6 +123,21 @@ export function extractResourceIdFromUrl(url: string): string | null {
   } catch {
     const m = url.match(/[?&]id=(\d+)/);
     return m?.[1] ?? null;
+  }
+}
+
+function extractPluginfileFilenameHint(absUrl: string): string | null {
+  try {
+    const u = new URL(absUrl, MOODLE_ORIGIN);
+    const lastSeg = u.pathname.split('/').filter(Boolean).pop() ?? '';
+    if (!lastSeg) return null;
+    try {
+      return decodeURIComponent(lastSeg);
+    } catch {
+      return lastSeg;
+    }
+  } catch {
+    return null;
   }
 }
 
@@ -197,7 +215,9 @@ async function fetchMoodleHtml(
       });
     } catch (err) {
       activeTimeout.cleanup();
-      if (signal?.aborted) throw err;
+      if (err instanceof SyncAuthError || signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        throw err;
+      }
       throw new SyncNetworkError(err instanceof Error ? err.message : String(err));
     }
 
@@ -230,7 +250,9 @@ async function fetchMoodleHtml(
         });
       } catch (err) {
         activeTimeout.cleanup();
-        if (signal?.aborted) throw err;
+        if (err instanceof SyncAuthError || signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+          throw err;
+        }
         return { ok: false, locked: true };
       }
       if ((resp.url || '').includes('/enrol/')) {
@@ -385,11 +407,11 @@ export function extractLinksFromCourseHtml(
       }
       const attrName = secEl.getAttribute('data-sectionname');
       const heading = secEl.querySelector('.sectionname, h3.sectionname, h2, h3');
-      const candidateTitle = (attrName || heading?.textContent || '').replace(/\s+/g, ' ').trim();
+      const candidateTitle = (attrName || visibleText(heading) || '').replace(/\s+/g, ' ').trim();
       if (candidateTitle) secTitle = candidateTitle;
     }
 
-    const linkText = (a.textContent ?? '').replace(/\s+/g, ' ').trim();
+    const linkText = visibleText(a) ?? '';
 
     if (absUrl.includes('/mod/resource/view.php')) {
       const rid = extractResourceIdFromUrl(absUrl);
@@ -454,6 +476,7 @@ export function extractLinksFromCourseHtml(
       const folderEl = a.closest('.activity.folder, .modtype_folder');
       const inlineFolderName = visibleText(folderEl?.querySelector('.instancename, .activityname') ?? null);
 
+      const urlFilenameHint = filename || extractPluginfileFilenameHint(absUrl);
       items.push({
         resourceKey,
         rid: null,
@@ -465,6 +488,7 @@ export function extractLinksFromCourseHtml(
         folderName: inlineFolderName,
         subfolderSegments,
         url: withQueryParam(absUrl, 'forcedownload', '1'),
+        filenameHint: urlFilenameHint,
         allyContentHash: a.closest('[data-ally-content-id]')?.getAttribute('data-ally-content-id') ?? null,
       });
     }
@@ -513,10 +537,11 @@ export function parseFolderPageHtml(
       sectionNumber: folderMeta.sectionNumber,
       sectionTitle: folderMeta.sectionTitle,
       kind: 'folder_file',
-      activityName: (a.textContent ?? '').replace(/\s+/g, ' ').trim() || filename,
+      activityName: visibleText(a) || filename,
       folderName: folderMeta.name,
       subfolderSegments,
       url: withQueryParam(absUrl, 'forcedownload', '1'),
+      filenameHint: filename || extractPluginfileFilenameHint(absUrl),
       allyContentHash: a.closest('[data-ally-content-id]')?.getAttribute('data-ally-content-id') ?? null,
     });
   });
@@ -563,10 +588,11 @@ export function parseAssignPageHtml(
       sectionNumber: assignMeta.sectionNumber,
       sectionTitle: assignMeta.sectionTitle,
       kind: isFeedback ? 'assign_feedback' : 'assign_intro',
-      activityName: `${assignMeta.name} - ${(a.textContent ?? '').replace(/\s+/g, ' ').trim()}`.trim(),
+      activityName: `${assignMeta.name} - ${visibleText(a) ?? ''}`.trim(),
       folderName: assignMeta.name,
       subfolderSegments: [],
       url: withQueryParam(absUrl, 'forcedownload', '1'),
+      filenameHint: extractPluginfileFilenameHint(absUrl),
       allyContentHash: a.closest('[data-ally-content-id]')?.getAttribute('data-ally-content-id') ?? null,
     });
   });
@@ -603,10 +629,11 @@ export function parsePageOrBookHtml(
       sectionNumber: meta.sectionNumber,
       sectionTitle: meta.sectionTitle,
       kind: meta.kind === 'book' ? 'book_pluginfile' : 'page_pluginfile',
-      activityName: (a.textContent ?? '').replace(/\s+/g, ' ').trim() || meta.name,
+      activityName: visibleText(a) || meta.name,
       folderName: meta.name,
       subfolderSegments: [],
       url: withQueryParam(absUrl, 'forcedownload', '1'),
+      filenameHint: extractPluginfileFilenameHint(absUrl),
       allyContentHash: null,
     });
   });
@@ -619,11 +646,19 @@ export function extractBookChapterUrls(html: string, currentUrl: string): string
   const doc = parser.parseFromString(html, 'text/html');
   const urls = new Set<string>();
   const normCurrent = normalizeMoodleUrl(currentUrl);
+  let currentBookId: string | null = null;
+  try {
+    currentBookId = new URL(normCurrent, MOODLE_ORIGIN).searchParams.get('id');
+  } catch {
+    currentBookId = null;
+  }
   doc.querySelectorAll('a[href*="/mod/book/view.php"]').forEach((a) => {
     const href = a.getAttribute('href') ?? '';
     if (!href.includes('chapterid=')) return;
     try {
       const abs = normalizeMoodleUrl(href);
+      const parsed = new URL(abs, MOODLE_ORIGIN);
+      if (currentBookId && parsed.searchParams.get('id') !== currentBookId) return;
       if (abs !== normCurrent) urls.add(abs);
     } catch {
       // Ignore malformed link
@@ -661,6 +696,21 @@ export async function parseCourse(options: ParseCourseOptions): Promise<ParsedCo
     { url: string; name: string; kind: 'page' | 'book'; sectionNumber: number; sectionTitle: string }
   >();
   const sectionUrlsToVisit = new Set<string>();
+  const subCrawlErrors: Array<{ url: string; message: string }> = [];
+  let hadNetworkError = false;
+
+  const handleSubCrawlError = (err: unknown, url: string) => {
+    if (err instanceof SyncAuthError || signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+      throw err;
+    }
+    if (err instanceof SyncNetworkError) {
+      hadNetworkError = true;
+    }
+    subCrawlErrors.push({
+      url,
+      message: err instanceof Error ? err.message : String(err),
+    });
+  };
 
   const registerItems = (list: DiscoveredItem[]) => {
     for (const it of list) {
@@ -789,7 +839,9 @@ export async function parseCourse(options: ParseCourseOptions): Promise<ParsedCo
       }
     }
   } catch (err) {
-    if (err instanceof SyncAuthError) throw err;
+    if (err instanceof SyncAuthError || signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+      throw err;
+    }
     // Fallback gracefully to HTML parsing if core_courseformat_get_state unavailable or AJAX blocked
     if (!(err instanceof MoodleAjaxBlockedError)) {
       // Non-fatal: continue with HTML extraction
@@ -847,7 +899,7 @@ export async function parseCourse(options: ParseCourseOptions): Promise<ParsedCo
           for (const p of tileExtracted.pageBookPages) if (!pageBookQueue.has(p.url)) pageBookQueue.set(p.url, p);
         }
       } catch (err) {
-        if (err instanceof SyncAuthError) throw err;
+        handleSubCrawlError(err, `${courseUrl}#tile-${sec.number}`);
       }
     }
   }
@@ -875,7 +927,7 @@ export async function parseCourse(options: ParseCourseOptions): Promise<ParsedCo
       for (const a of secExtracted.assignPages) if (!assignQueue.has(a.url)) assignQueue.set(a.url, a);
       for (const p of secExtracted.pageBookPages) if (!pageBookQueue.has(p.url)) pageBookQueue.set(p.url, p);
     } catch (err) {
-      if (err instanceof SyncAuthError || signal?.aborted) throw err;
+      handleSubCrawlError(err, sUrl);
     }
   }
 
@@ -887,7 +939,7 @@ export async function parseCourse(options: ParseCourseOptions): Promise<ParsedCo
       allyContext = mergeAllyContexts(allyContext, extractAllyContextFromHtml(fPage.html, courseId));
       registerItems(parseFolderPageHtml(fPage.html, courseId, folder));
     } catch (err) {
-      if (err instanceof SyncAuthError || signal?.aborted) throw err;
+      handleSubCrawlError(err, folder.url);
     }
   }
 
@@ -899,7 +951,7 @@ export async function parseCourse(options: ParseCourseOptions): Promise<ParsedCo
       allyContext = mergeAllyContexts(allyContext, extractAllyContextFromHtml(aPage.html, courseId));
       registerItems(parseAssignPageHtml(aPage.html, courseId, assign, includeAssignmentFeedback));
     } catch (err) {
-      if (err instanceof SyncAuthError || signal?.aborted) throw err;
+      handleSubCrawlError(err, assign.url);
     }
   }
 
@@ -919,12 +971,12 @@ export async function parseCourse(options: ParseCourseOptions): Promise<ParsedCo
             allyContext = mergeAllyContexts(allyContext, extractAllyContextFromHtml(chPage.html, courseId));
             registerItems(parsePageOrBookHtml(chPage.html, courseId, pb));
           } catch (chErr) {
-            if (chErr instanceof SyncAuthError || signal?.aborted) throw chErr;
+            handleSubCrawlError(chErr, chUrl);
           }
         }
       }
     } catch (err) {
-      if (err instanceof SyncAuthError || signal?.aborted) throw err;
+      handleSubCrawlError(err, pb.url);
     }
   }
 
@@ -945,5 +997,7 @@ export async function parseCourse(options: ParseCourseOptions): Promise<ParsedCo
     sections: Array.from(sectionsMap.values()).sort((a, b) => a.number - b.number),
     items: Array.from(itemsMap.values()),
     allyContext,
+    ...(subCrawlErrors.length > 0 ? { subCrawlErrors } : {}),
+    ...(hadNetworkError ? { hadNetworkError } : {}),
   };
 }

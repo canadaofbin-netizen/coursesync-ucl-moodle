@@ -10,7 +10,11 @@ import {
   STORAGE_KEYS,
 } from '../shared/constants';
 import { reconcileEndedCoursePreferences } from '../core/courseDiscovery';
-import { isLoginUrl, isMoodleActionRequiredUrl } from '../core/sessionDetector';
+import {
+  isAllowedMoodleOrStorageHost,
+  isLoginUrl,
+  isMoodleActionRequiredUrl,
+} from '../core/sessionDetector';
 import {
   applyGoogleConfigPatch,
   mergeCoursePreference,
@@ -94,8 +98,9 @@ let dispatchGeneration = 0;
 /** Number of RPC_DOWNLOAD_BLOB requests queued or running. */
 let inFlightDownloadRpcs = 0;
 /** Ref-counted downloads shelf suppression across DownloadsAdapter and S3 redirect URL resolution. */
-let adapterSuppressDownloadsUi = false;
+let adapterSuppressDownloadsUi: boolean | null = null;
 let activeRedirectResolves = 0;
+let redirectResolveQueue: Promise<unknown> = Promise.resolve();
 
 interface RedirectResolveEntry {
   url: string;
@@ -131,6 +136,17 @@ function isActiveStatus(status: SyncStatusCode): boolean {
   return status === 'running' || status === 'scanning';
 }
 
+function hasEnabledCourse(config: SyncConfig): boolean {
+  return (config.discoveredCourses ?? []).some((c) => {
+    const pref = config.coursePreferences?.[c.id];
+    return typeof pref?.enabled === 'boolean' ? pref.enabled : c.isInProgress;
+  });
+}
+
+function canRunBackgroundSync(config: SyncConfig): boolean {
+  return Boolean(config.courseSelectionConfirmed) && hasEnabledCourse(config);
+}
+
 /**
  * Merges per-course preference updates into the stored map. Courses not listed in `updates` are
  * untouched, so a partial map (or a stale engine snapshot) can't drop other edits. Within a course,
@@ -160,7 +176,12 @@ function stripFolderPins(
   const out: Record<number, CoursePreference> = {};
   for (const [k, pref] of Object.entries(prefs)) {
     if (!pref) continue;
-    const { sectionFolderNames: _dropSec, pinnedSmartRoot: _dropRoot, ...rest } = pref;
+    const {
+      sectionFolderNames: _dropSec,
+      pinnedSmartRoot: _dropRoot,
+      assignedFolderName: _dropAssigned,
+      ...rest
+    } = pref;
     out[Number(k)] = rest;
   }
   return out;
@@ -179,6 +200,9 @@ export function buildCompletionMessage(
   if (result.newFilesCount > 0) parts.push(`${result.newFilesCount} new`);
   if (result.updatedFilesCount > 0) parts.push(`${result.updatedFilesCount} updated`);
   const total = result.newFilesCount + result.updatedFilesCount;
+  if (total === 0 && mode === 'keep_both' && result.allyPdfsCount > 0) {
+    return `Synced ${result.allyPdfsCount} Ally ${result.allyPdfsCount === 1 ? 'PDF' : 'PDFs'}.`;
+  }
   let msg = parts.length ? `Synced ${parts.join(' and ')} ${total === 1 ? 'file' : 'files'}` : 'Sync complete';
   if (mode === 'keep_both' && result.allyPdfsCount > 0) {
     msg += `, plus ${result.allyPdfsCount} Ally ${result.allyPdfsCount === 1 ? 'PDF' : 'PDFs'}`;
@@ -226,11 +250,18 @@ async function saveConfig(patch: Partial<SyncConfig>): Promise<SyncConfig> {
     const formatPatch = resolveFormatPatch(current, patch);
     // Build-managed Google keys/URLs only persist explicit non-default user overrides.
     const googlePatch = applyGoogleConfigPatch(current, patch);
+    const courseSelectionConfirmed =
+      typeof patch.courseSelectionConfirmed === 'boolean'
+        ? patch.courseSelectionConfirmed
+        : patch.coursePreferences && Object.keys(patch.coursePreferences).length > 0
+          ? true
+          : current.courseSelectionConfirmed;
     const next: SyncConfig = {
       ...current,
       ...patch,
       ...googlePatch,
       ...formatPatch,
+      courseSelectionConfirmed,
       scheduleJitterMinutes: jitter,
       schemaVersion: 2,
     };
@@ -300,7 +331,8 @@ async function saveDiscoveredCourses(courses: SyncConfig['discoveredCourses']): 
 
 /** Applies per-course preference updates inside the config write queue. */
 async function saveCoursePreferences(
-  updates: Record<number, CoursePreferencePatch>
+  updates: Record<number, CoursePreferencePatch>,
+  opts: { confirmSelection?: boolean } = {}
 ): Promise<SyncConfig> {
   return enqueue('config', async () => {
     const current = await loadConfig();
@@ -312,6 +344,7 @@ async function saveCoursePreferences(
         updates,
         (id) => inProgress.get(id) ?? false
       ),
+      courseSelectionConfirmed: opts.confirmSelection ? true : current.courseSelectionConfirmed,
       schemaVersion: 2,
     };
     await persistConfig(next);
@@ -412,8 +445,25 @@ async function saveProgressGuarded(
         ? patch.lastSuccessAt
         : current.lastSuccessAt;
 
+    // When a brand-new active run starts, explicitly reset stale terminal fields to null/empty so
+    // previous error messages, auth URLs, scan previews, or summaries never bleed across runs.
+    const isNewRunStart =
+      !isTerminal &&
+      patch.status !== undefined &&
+      isActiveStatus(patch.status) &&
+      (!isActiveStatus(current.status) || Boolean(runId && current.runId && runId !== current.runId));
+
     const next: SyncProgressState = {
       ...current,
+      ...(isNewRunStart
+        ? {
+            errorMessage: null,
+            authUrl: null,
+            courseSummaries: [],
+            scanPreview: null,
+            finishedAt: null,
+          }
+        : {}),
       ...patch,
       lastSuccessAt: preservedLastSuccessAt,
       runId: runId ?? current.runId ?? null,
@@ -536,8 +586,13 @@ async function updateActionBadge(progress: SyncProgressState): Promise<void> {
       await chrome.action.setTitle?.({
         title: `CourseSync — ${labelMap[progress.status] ?? 'Action needed'}`,
       });
-    } else if (progress.newFilesCount > 0 || progress.updatedFilesCount > 0) {
-      const count = progress.newFilesCount + progress.updatedFilesCount;
+    } else if (
+      progress.newFilesCount > 0 ||
+      progress.updatedFilesCount > 0 ||
+      progress.allyPdfsCount > 0
+    ) {
+      const primaryCount = progress.newFilesCount + progress.updatedFilesCount;
+      const count = primaryCount > 0 ? primaryCount : progress.allyPdfsCount;
       await chrome.action.setBadgeText({ text: count > 99 ? '99+' : String(count) });
       await chrome.action.setBadgeBackgroundColor({ color: '#059669' });
       await chrome.action.setTitle?.({
@@ -719,11 +774,36 @@ async function cancelAllPendingDownloads(): Promise<void> {
   });
 }
 
+async function getAdapterSuppressDownloadsUi(): Promise<boolean> {
+  if (adapterSuppressDownloadsUi !== null) return adapterSuppressDownloadsUi;
+  try {
+    const res = await chrome.storage.session.get(STORAGE_KEYS.DOWNLOADS_UI_SUPPRESSED);
+    adapterSuppressDownloadsUi = Boolean(res[STORAGE_KEYS.DOWNLOADS_UI_SUPPRESSED]);
+  } catch {
+    adapterSuppressDownloadsUi = false;
+  }
+  return adapterSuppressDownloadsUi;
+}
+
+async function setAdapterSuppressDownloadsUi(suppressed: boolean): Promise<void> {
+  adapterSuppressDownloadsUi = suppressed;
+  try {
+    if (suppressed) {
+      await chrome.storage.session.set({ [STORAGE_KEYS.DOWNLOADS_UI_SUPPRESSED]: true });
+    } else {
+      await chrome.storage.session.remove(STORAGE_KEYS.DOWNLOADS_UI_SUPPRESSED);
+    }
+  } catch {
+    // Ignore session storage errors
+  }
+}
+
 async function applyDownloadsUiState(): Promise<void> {
   try {
+    const suppressed = await getAdapterSuppressDownloadsUi();
     if (chrome.downloads?.setUiOptions) {
       await chrome.downloads.setUiOptions({
-        enabled: !adapterSuppressDownloadsUi && activeRedirectResolves === 0,
+        enabled: !suppressed && activeRedirectResolves === 0,
       });
     }
   } catch {
@@ -732,8 +812,8 @@ async function applyDownloadsUiState(): Promise<void> {
 }
 
 async function forceRestoreDownloadsUi(): Promise<void> {
-  adapterSuppressDownloadsUi = false;
   activeRedirectResolves = 0;
+  await setAdapterSuppressDownloadsUi(false);
   try {
     if (chrome.downloads?.setUiOptions) {
       await chrome.downloads.setUiOptions({ enabled: true });
@@ -762,7 +842,7 @@ async function restoreDownloadsUiIfIdle(): Promise<void> {
   try {
     const progress = await loadProgress();
     if (progress.status !== 'running' && activeRedirectResolves === 0 && chrome.downloads?.setUiOptions) {
-      adapterSuppressDownloadsUi = false;
+      await setAdapterSuppressDownloadsUi(false);
       await chrome.downloads.setUiOptions({ enabled: true });
     }
   } catch {
@@ -821,6 +901,10 @@ async function releaseCreatedMoodleBridgeTab(tabId?: number): Promise<void> {
 }
 
 async function ensureMoodleBridgeTab(bridgeId: string): Promise<MoodleBridgeEnsureResponse> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return { ok: false, detail: 'Browser is offline — cannot reach UCL Moodle.' };
+  }
+
   // 1. Prefer reusing an existing healthy UCL Moodle tab so we never open unnecessary tabs.
   if (chrome.tabs?.query) {
     try {
@@ -903,7 +987,10 @@ async function ensureMoodleBridgeTab(bridgeId: string): Promise<MoodleBridgeEnsu
         await sleepMs(MOODLE_BRIDGE_POLL_MS);
         continue;
       }
-      if ((!ping.title || !ping.hasSesskey) && tabInfo.status !== 'complete') {
+      if (
+        ping.mainBridgeReady === false ||
+        ((!ping.title || !ping.hasSesskey) && tabInfo.status !== 'complete')
+      ) {
         await sleepMs(MOODLE_BRIDGE_POLL_MS);
         continue;
       }
@@ -915,6 +1002,10 @@ async function ensureMoodleBridgeTab(bridgeId: string): Promise<MoodleBridgeEnsu
         // Tab navigated mid-handshake; retry on next poll
       }
     } else if (tabInfo.status === 'complete') {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        await releaseCreatedMoodleBridgeTab(createdTabId);
+        return { ok: false, detail: 'Browser is offline — cannot reach UCL Moodle.' };
+      }
       // Without `tabs` permission, `tabInfo.url` is omitted once Chrome navigates to a host
       // outside host_permissions (e.g. Microsoft Entra ID login.microsoftonline.com SSO).
       const urlKnown = typeof tabInfo.url === 'string' && tabInfo.url.length > 0;
@@ -936,18 +1027,29 @@ async function ensureMoodleBridgeTab(bridgeId: string): Promise<MoodleBridgeEnsu
   }
 
   await releaseCreatedMoodleBridgeTab(createdTabId);
+  if (challengeFirstSeenAt !== null) {
+    return {
+      ok: false,
+      reason: 'needs_verification',
+      url: MOODLE_COURSES_URL,
+      detail: 'Timed out waiting for UCL Moodle security verification. Open Moodle to verify your session.',
+    };
+  }
   return {
     ok: false,
-    reason: 'needs_verification',
     url: MOODLE_COURSES_URL,
-    detail: 'Timed out waiting for UCL Moodle to load. Open Moodle to verify your session.',
+    detail: 'Timed out waiting for UCL Moodle to load. Check your connection and try again.',
   };
 }
 
 async function healStuckProgressIfOffscreenGone(): Promise<SyncProgressState> {
   const progress = await loadProgress();
   if (!isActiveStatus(progress.status)) {
-    await releaseCreatedMoodleBridgeTab();
+    const offscreenAlive = await hasOffscreenDocument();
+    const syncActive = offscreenAlive ? (await queryOffscreenSyncActive()) !== false : false;
+    if (!syncActive) {
+      await releaseCreatedMoodleBridgeTab();
+    }
     return progress;
   }
 
@@ -968,6 +1070,8 @@ async function healStuckProgressIfOffscreenGone(): Promise<SyncProgressState> {
       mode: null,
       currentCourse: null,
       currentStep: 'Previous sync was interrupted by the browser',
+      errorMessage: null,
+      authUrl: null,
       finishedAt: Date.now(),
     },
     true,
@@ -1000,7 +1104,7 @@ chrome.runtime.onStartup.addListener(async () => {
   await ensureDailyAlarm(config);
   await restoreDownloadsUiIfIdle();
 
-  if (config.scheduleEnabled) {
+  if (config.scheduleEnabled && canRunBackgroundSync(config)) {
     const [progress, lastAttemptedAt] = await Promise.all([
       loadProgress(),
       loadLastScheduledAttemptAt(),
@@ -1036,7 +1140,7 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name === ALARM_DAILY_SYNC) {
     // Immediately schedule the next cycle (in auto mode, anchor to now so we never tight-loop)
     await ensureDailyAlarm(config, config.scheduleMode === 'auto' ? Date.now() : undefined);
-    if (!config.scheduleEnabled) return;
+    if (!config.scheduleEnabled || !canRunBackgroundSync(config)) return;
 
     // New cycle: reset the offline retry budget before any deferral path below
     await chrome.storage.session.set({ [STORAGE_KEYS.RETRY_ATTEMPT]: 0 });
@@ -1057,7 +1161,7 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
   }
 
   if (alarm.name === ALARM_WAKE_STABILIZE || alarm.name === ALARM_OFFLINE_RETRY) {
-    if (!config.scheduleEnabled) return;
+    if (!config.scheduleEnabled || !canRunBackgroundSync(config)) return;
     if (!navigator.onLine) {
       const res = await chrome.storage.session.get(STORAGE_KEYS.RETRY_ATTEMPT);
       const attempt = Number(res[STORAGE_KEYS.RETRY_ATTEMPT] ?? 0);
@@ -1093,7 +1197,7 @@ function cleanupResolvedDownload(downloadId: number, state?: string): void {
       setTimeout(() => resolvingDownloadIds.delete(downloadId), 5_000);
     });
   };
-  if (state === 'complete') {
+  const removeFileThenErase = () => {
     if (typeof chrome.downloads.removeFile === 'function') {
       chrome.downloads.removeFile(downloadId, () => {
         void chrome.runtime.lastError;
@@ -1102,12 +1206,39 @@ function cleanupResolvedDownload(downloadId: number, state?: string): void {
       return;
     }
     finishErase();
+  };
+  if (state === 'complete') {
+    removeFileThenErase();
     return;
   }
   chrome.downloads.cancel(downloadId, () => {
     void chrome.runtime.lastError;
+    // Always re-query after cancel(): a fast file can complete before cancel() executes,
+    // so delete the completed orphan file via removeFile() BEFORE erasing the download entry!
+    if (typeof chrome.downloads.search === 'function') {
+      chrome.downloads.search({ id: downloadId }, (items) => {
+        void chrome.runtime.lastError;
+        const cur = items?.[0];
+        if (cur?.state === 'complete' || cur?.exists) {
+          removeFileThenErase();
+        } else {
+          finishErase();
+        }
+      });
+      return;
+    }
     finishErase();
   });
+}
+
+function cancelAllActiveRedirectResolvers(): void {
+  const entries = new Set<RedirectResolveEntry>(redirectResolversById.values());
+  for (const list of redirectResolversByUrl.values()) {
+    for (const entry of list) entries.add(entry);
+  }
+  for (const entry of entries) {
+    settleRedirectResolver(entry, { ok: false, error: 'CANCELLED' });
+  }
 }
 
 function settleRedirectResolver(
@@ -1145,6 +1276,14 @@ function inspectRedirectDownloadItem(entry: RedirectResolveEntry, item: chrome.d
       finalOrigin = '';
     }
     if (finalOrigin && finalOrigin !== MOODLE_ORIGIN) {
+      if (!isAllowedMoodleOrStorageHost(finalUrl)) {
+        settleRedirectResolver(
+          entry,
+          { ok: false, finalUrl, error: 'EXTERNAL_REDIRECT' },
+          item.state
+        );
+        return;
+      }
       settleRedirectResolver(
         entry,
         {
@@ -1190,13 +1329,7 @@ function inspectRedirectDownloadItem(entry: RedirectResolveEntry, item: chrome.d
 
 /**
  * Resolves a Moodle download URL's cross-origin redirect target (e.g. UCL Moodle objectfs ->
- * AWS S3 presigned URL) with ZERO disk writes.
- *
- * Chrome's Download Manager initiates top-level requests to `https://moodle.ucl.ac.uk`, so it
- * automatically attaches the user's CHIPS-partitioned `cf_clearance` cookie and follows the
- * 303 -> pluginfile.php -> 303 -> S3 redirect chain without page-level CORS errors. As soon
- * as `onCreated` reports `finalUrl` (with `bytesReceived === 0`), we immediately cancel and
- * erase the download entry and return `finalUrl` for offscreen's streaming fetch pipeline.
+ * AWS S3 presigned URL) with ZERO orphan files left in Downloads/.
  */
 async function resolveMoodleRedirectUrl(url: string): Promise<MoodleRedirectResolveResponse> {
   let parsed: URL;
@@ -1212,56 +1345,66 @@ async function resolveMoodleRedirectUrl(url: string): Promise<MoodleRedirectReso
     return { ok: false, error: 'Downloads API unavailable' };
   }
 
-  activeRedirectResolves++;
-  await applyDownloadsUiState();
+  const runProbe = async (): Promise<MoodleRedirectResolveResponse> => {
+    activeRedirectResolves++;
+    await applyDownloadsUiState();
 
-  try {
-    return await new Promise<MoodleRedirectResolveResponse>((resolve) => {
-      const entry: RedirectResolveEntry = {
-        url,
-        downloadId: null,
-        settled: false,
-        timer: setTimeout(() => {
-          settleRedirectResolver(entry, { ok: false, error: 'TIMEOUT' });
-        }, REDIRECT_RESOLVE_TIMEOUT_MS),
-        resolve,
-      };
+    try {
+      return await new Promise<MoodleRedirectResolveResponse>((resolve) => {
+        const entry: RedirectResolveEntry = {
+          url,
+          downloadId: null,
+          settled: false,
+          timer: setTimeout(() => {
+            settleRedirectResolver(entry, { ok: false, error: 'TIMEOUT' });
+          }, REDIRECT_RESOLVE_TIMEOUT_MS),
+          resolve,
+        };
 
-      const queue = redirectResolversByUrl.get(url) ?? [];
-      queue.push(entry);
-      redirectResolversByUrl.set(url, queue);
+        const queue = redirectResolversByUrl.get(url) ?? [];
+        queue.push(entry);
+        redirectResolversByUrl.set(url, queue);
 
-      chrome.downloads.download({ url, conflictAction: 'uniquify' }, (id) => {
-        if (chrome.runtime.lastError || typeof id !== 'number') {
-          settleRedirectResolver(entry, {
-            ok: false,
-            error: chrome.runtime.lastError?.message || 'Failed to start redirect probe',
+        chrome.downloads.download({ url, conflictAction: 'uniquify', saveAs: false }, (id) => {
+          if (chrome.runtime.lastError || typeof id !== 'number') {
+            settleRedirectResolver(entry, {
+              ok: false,
+              error: chrome.runtime.lastError?.message || 'Failed to start redirect probe',
+            });
+            return;
+          }
+          resolvingDownloadIds.add(id);
+          if (entry.settled) {
+            cleanupResolvedDownload(id);
+            return;
+          }
+          entry.downloadId = id;
+          redirectResolversById.set(id, entry);
+          chrome.downloads.search({ id }, (items) => {
+            void chrome.runtime.lastError;
+            if (items?.[0]) inspectRedirectDownloadItem(entry, items[0]);
           });
-          return;
-        }
-        resolvingDownloadIds.add(id);
-        if (entry.settled) {
-          cleanupResolvedDownload(id);
-          return;
-        }
-        entry.downloadId = id;
-        redirectResolversById.set(id, entry);
-        chrome.downloads.search({ id }, (items) => {
-          void chrome.runtime.lastError;
-          if (items?.[0]) inspectRedirectDownloadItem(entry, items[0]);
         });
       });
-    });
-  } finally {
-    activeRedirectResolves = Math.max(0, activeRedirectResolves - 1);
-    await applyDownloadsUiState();
-  }
+    } finally {
+      activeRedirectResolves = Math.max(0, activeRedirectResolves - 1);
+      await applyDownloadsUiState();
+    }
+  };
+
+  const next = redirectResolveQueue.catch(() => {}).then(runProbe);
+  redirectResolveQueue = next;
+  return next;
 }
 
 // Top-level synchronous download created listener for instant zero-byte S3 redirect URL resolution
 chrome.downloads?.onCreated?.addListener((item) => {
   let entry = redirectResolversById.get(item.id);
   if (!entry) {
+    // Only match by URL when the download belongs to this extension (never hijack manual user downloads!)
+    if (item.byExtensionId !== chrome.runtime.id) {
+      return;
+    }
     const queue = redirectResolversByUrl.get(item.url);
     if (queue && queue.length > 0) {
       entry = queue.find((e) => e.downloadId === null && !e.settled);
@@ -1295,6 +1438,10 @@ chrome.downloads.onChanged.addListener((delta) => {
     return;
   }
   if (resolvingDownloadIds.has(delta.id)) {
+    // Late completion race: if a probe download still completed after cancel(), delete the orphan file immediately.
+    if (delta.state?.current === 'complete') {
+      cleanupResolvedDownload(delta.id, 'complete');
+    }
     return;
   }
 
@@ -1406,8 +1553,52 @@ chrome.runtime.onConnect.addListener((port) => {
   });
 });
 
+const SW_MESSAGE_TYPES = new Set<string>([
+  'RPC_GET_CONFIG',
+  'RPC_SAVE_COURSES',
+  'RPC_SAVE_COURSE_PREFERENCES',
+  'RPC_UPDATE_PROGRESS',
+  'RPC_DISCOVERY_FINISHED',
+  'RPC_SET_DOWNLOADS_UI',
+  'RPC_DOWNLOAD_BLOB',
+  'RPC_SEARCH_DOWNLOAD',
+  'RPC_REMOVE_DOWNLOAD',
+  'RPC_GOOGLE_GET_TOKEN',
+  'RPC_GOOGLE_INVALIDATE_TOKEN',
+  'RPC_ENSURE_MOODLE_BRIDGE',
+  'RPC_RELEASE_MOODLE_BRIDGE',
+  'RPC_RESOLVE_MOODLE_REDIRECT_URL',
+  'RPC_NOTIFY_DRIVE_QUOTA_FULL',
+  'RPC_NOTIFY_DRIVE_AUTH_EXPIRED',
+  'RPC_NOTIFY_AUTH_REQUIRED',
+  'RPC_NOTIFY_FSAA_PERMISSION_REQUIRED',
+  'RPC_NOTIFY_FOLDER_SELECTION_REQUIRED',
+  'RPC_NOTIFY_DISK_FULL',
+  'RPC_SYNC_FINISHED',
+  'UI_GET_STATE',
+  'UI_SAVE_CONFIG',
+  'UI_SET_COURSE_PREF',
+  'UI_SET_COURSE_PREFS',
+  'UI_TRIGGER_SYNC',
+  'UI_DISCOVER_COURSES',
+  'UI_CANCEL_SYNC',
+  'UI_OPEN_RECOVERY_TAB',
+  'UI_CLEAR_CACHE',
+  'UI_ACK_BADGE',
+  'UI_OPEN_DESTINATION',
+  'UI_GOOGLE_CONNECT',
+  'UI_GOOGLE_DISCONNECT',
+  'UI_GOOGLE_CREATE_DEFAULT_FOLDER',
+  'UI_GOOGLE_OPEN_PICKER',
+  'UI_RESET_ALL_DATA',
+]);
+
 // Unified Message Bus: handles both SW RPCs from Offscreen and UI commands from Popup/Options
 chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sender, sendResponse) => {
+  if (!rawMsg || typeof rawMsg !== 'object' || !SW_MESSAGE_TYPES.has(rawMsg.type)) {
+    return false;
+  }
+
   const handle = async (): Promise<unknown> => {
     switch (rawMsg.type) {
       // --- SW RPCs called by Offscreen Document ---
@@ -1419,7 +1610,7 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
       }
       case 'RPC_SAVE_COURSE_PREFERENCES': {
         // Per-course merge: engine may send only changed entries (or a stale snapshot)
-        return saveCoursePreferences(rawMsg.coursePreferences);
+        return saveCoursePreferences(rawMsg.coursePreferences, { confirmSelection: false });
       }
       case 'RPC_UPDATE_PROGRESS': {
         return saveProgress(rawMsg.progress, false, rawMsg.runId);
@@ -1434,7 +1625,7 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
         return { ok: true };
       }
       case 'RPC_SET_DOWNLOADS_UI': {
-        adapterSuppressDownloadsUi = !rawMsg.enabled;
+        await setAdapterSuppressDownloadsUi(!rawMsg.enabled);
         await applyDownloadsUiState();
         return { ok: true };
       }
@@ -1721,15 +1912,18 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
         }
         const config = await loadConfig();
         if (rawMsg.hadNetworkError) {
-          const res = await chrome.storage.session.get(STORAGE_KEYS.RETRY_ATTEMPT);
-          const attempt = Number(res[STORAGE_KEYS.RETRY_ATTEMPT] ?? 0);
-          const delayMin = getNextOfflineRetryDelayMinutes(attempt);
-          if (delayMin !== null) {
-            await chrome.storage.session.set({ [STORAGE_KEYS.RETRY_ATTEMPT]: attempt + 1 });
-            await chrome.alarms.create(ALARM_OFFLINE_RETRY, { delayInMinutes: delayMin });
-          } else {
-            // Bounded retries exhausted for today's slot: record attempt so startup doesn't loop forever.
-            await recordScheduledAttempt();
+          // Never schedule an automatic offline retry for read-only scan mode or when automatic sync is disabled/unconfirmed.
+          if (rawMsg.result.mode === 'sync' && config.scheduleEnabled && canRunBackgroundSync(config)) {
+            const res = await chrome.storage.session.get(STORAGE_KEYS.RETRY_ATTEMPT);
+            const attempt = Number(res[STORAGE_KEYS.RETRY_ATTEMPT] ?? 0);
+            const delayMin = getNextOfflineRetryDelayMinutes(attempt);
+            if (delayMin !== null) {
+              await chrome.storage.session.set({ [STORAGE_KEYS.RETRY_ATTEMPT]: attempt + 1 });
+              await chrome.alarms.create(ALARM_OFFLINE_RETRY, { delayInMinutes: delayMin });
+            } else {
+              // Bounded retries exhausted for today's slot: record attempt so startup doesn't loop forever.
+              await recordScheduledAttempt();
+            }
           }
         } else {
           await chrome.storage.session.set({ [STORAGE_KEYS.RETRY_ATTEMPT]: 0 });
@@ -1750,11 +1944,11 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
               'drive_auth',
             ]);
           }
-          if (
-            config.notificationsEnabled &&
-            rawMsg.result.mode === 'sync' &&
-            (rawMsg.result.newFilesCount > 0 || rawMsg.result.updatedFilesCount > 0)
-          ) {
+          const wroteAnyFiles =
+            rawMsg.result.newFilesCount > 0 ||
+            rawMsg.result.updatedFilesCount > 0 ||
+            (config.fileFormatMode === 'keep_both' && rawMsg.result.allyPdfsCount > 0);
+          if (config.notificationsEnabled && rawMsg.result.mode === 'sync' && wroteAnyFiles) {
             await chrome.notifications.create(NOTIF_COMPLETE_ID, {
               type: 'basic',
               iconUrl: chrome.runtime.getURL('icons/icon128.png'),
@@ -1785,11 +1979,14 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
         return { ok: true, config: updated };
       }
       case 'UI_SET_COURSE_PREF': {
-        const updated = await saveCoursePreferences({ [rawMsg.courseId]: rawMsg.pref });
+        const updated = await saveCoursePreferences(
+          { [rawMsg.courseId]: rawMsg.pref },
+          { confirmSelection: true }
+        );
         return { ok: true, config: updated };
       }
       case 'UI_SET_COURSE_PREFS': {
-        const updated = await saveCoursePreferences(rawMsg.prefs);
+        const updated = await saveCoursePreferences(rawMsg.prefs, { confirmSelection: true });
         return { ok: true, config: updated };
       }
       case 'UI_TRIGGER_SYNC': {
@@ -1804,14 +2001,16 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
         return toTriggerResponse(res);
       }
       case 'UI_CANCEL_SYNC': {
-        // Cancel any in-flight Chrome downloads cleanly and clear pending records
-        await cancelAllPendingDownloads();
-        await releaseCreatedMoodleBridgeTab();
+        // Cancel Offscreen FIRST so the sync sees AbortError (never a tab-closed network error!),
+        // then cancel in-flight downloads & redirect probes, then release the temporary bridge tab.
         if (await hasOffscreenDocument()) {
           await chrome.runtime.sendMessage({ type: 'OFFSCREEN_CANCEL_SYNC' } satisfies OffscreenCommand).catch(() => {});
         } else {
           await healStuckProgressIfOffscreenGone();
         }
+        await cancelAllPendingDownloads();
+        cancelAllActiveRedirectResolvers();
+        await releaseCreatedMoodleBridgeTab();
         return { ok: true };
       }
       case 'UI_OPEN_RECOVERY_TAB': {
@@ -1964,14 +2163,17 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
       case 'UI_RESET_ALL_DATA': {
         const config = await loadConfig();
         await disconnectAndRevokeGoogleAuth(config).catch(() => {});
-        // Same cleanup as UI_CANCEL_SYNC: closing the document below means the engine's own
-        // finally (pending download cleanup, setDownloadsUi(true)) never runs.
-        await cancelAllPendingDownloads().catch(() => {});
-        await releaseCreatedMoodleBridgeTab();
-        if (await hasOffscreenDocument()) {
+        // Cancel Offscreen BEFORE releasing the bridge tab or closing the document.
+        const hadOffscreen = await hasOffscreenDocument();
+        if (hadOffscreen) {
           await chrome.runtime.sendMessage({ type: 'OFFSCREEN_CANCEL_SYNC' } satisfies OffscreenCommand).catch(() => {});
+        }
+        await cancelAllPendingDownloads().catch(() => {});
+        cancelAllActiveRedirectResolvers();
+        if (hadOffscreen) {
           await chrome.offscreen.closeDocument().catch(() => {});
         }
+        await releaseCreatedMoodleBridgeTab();
         await forceRestoreDownloadsUi();
         await enqueue('config', async () => {
           await chrome.alarms.clearAll();

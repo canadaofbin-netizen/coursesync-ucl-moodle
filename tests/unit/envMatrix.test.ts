@@ -423,6 +423,7 @@ describe('Multi-Environment Matrix — Storage Modes, Presets, Browsers, OS, and
         return {
           config: {
             ...DEFAULT_CONFIG,
+            courseSelectionConfirmed: true,
             destinationMode: 'google_drive' as const,
             googleConnected: true,
             googleConnectedEmail: null, // Tests null email resilience!

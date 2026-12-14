@@ -12,12 +12,15 @@ import {
   type AdapterReadyCheck,
   type DeleteOwnedFileOptions,
   type DeleteOwnedFileResult,
+  DownloadUserCanceledError,
   LocalDiskFullError,
   type StorageAdapter,
   type StreamSource,
   type WriteResult,
   isLocalDiskFullError,
 } from './adapter';
+
+export { DownloadUserCanceledError };
 
 export interface DownloadsRpcTransport {
   downloadBlob(
@@ -126,7 +129,7 @@ export class DownloadsAdapter implements StorageAdapter {
 
   constructor(rootSubfolder: string, transport: DownloadsRpcTransport) {
     this.rootSubfolder = safeRootSubfolder(rootSubfolder);
-    // Reserve rootSubfolder + '/' out of 130-char Windows MAX_PATH budget
+    // Reserve rootSubfolder + '/' out of MAX_LOCAL_RELATIVE_PATH_LENGTH (160-char Windows MAX_PATH budget)
     this.maxRelativePathLength = downloadsMaxRelativePathLength(this.rootSubfolder);
     this.transport = transport;
   }
@@ -353,9 +356,8 @@ export class DownloadsAdapter implements StorageAdapter {
           throw new LocalDiskFullError(`Disk full (FILE_NO_SPACE) saving ${relativePath}`);
         }
         if (errCode === 'USER_CANCELED') {
-          throw new DOMException(
-            'Download cancelled by user (check Chrome "Ask where to save each file" setting)',
-            'AbortError'
+          throw new DownloadUserCanceledError(
+            'Download cancelled by user (turn off Chrome "Ask where to save each file" setting)'
           );
         }
         if (errCode === 'FILE_FAILED' || errCode === 'FILE_ACCESS_DENIED') {

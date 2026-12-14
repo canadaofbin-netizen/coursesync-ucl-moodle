@@ -654,13 +654,13 @@ describe('P0-1: Atomic $revision journal migration & legacy sectionNumber anti-h
 
     const files = adapter.keys();
     // Section 999 ("Lab Setup") MUST NOT hijack "Week 01 - Foundations"!
-    expect(files.some((f) => f.includes('/03 Labs & Data/Lab Setup/'))).toBe(true);
-    expect(files.some((f) => f.includes('/03 Labs & Data/Week 01 - Foundations/'))).toBe(true);
+    expect(files.some((f) => f.includes('/02 Seminars & Labs/Lab Setup/'))).toBe(true);
+    expect(files.some((f) => f.includes('/02 Seminars & Labs/Week 01 - Foundations/'))).toBe(true);
     expect(patches[0][101]?.sectionFolderNames?.['id:999']).toBe('Lab Setup');
     expect(patches[0][101]?.sectionFolderNames?.['id:501']).toBe('Week 01 - Foundations');
   });
 
-  it('Option 3 keeps 01 Lectures & 02 Readings flat with WNN while 03 Labs & Data and 04 Assessments keep grouped folders', () => {
+  it('Option 3 keeps 01 Lectures (Week NN - CODE) & 03 Readings flat while 02 Seminars & Labs and 04 Assessments keep grouped folders', () => {
     const course = makeCourse();
     const root = '2026-27/BASC0047 - Machine Reasoning';
     const baseItem: DiscoveredItem = {
@@ -690,7 +690,7 @@ describe('P0-1: Atomic $revision journal migration & legacy sectionNumber anti-h
     };
 
     const lec = organizeItemPath({ ...opts, item: baseItem, resolvedFilename: 'L2_bayes.pdf' });
-    expect(lec.relativePath).toBe(`${root}/01 Lectures/W02 - Lecture 02.pdf`);
+    expect(lec.relativePath).toBe(`${root}/01 Lectures/Week 02 - BASC0047 - Lecture 02.pdf`);
     expect(lec.sectionFolderName).toBe('Week 02 - Bayesian Inference');
 
     const reading = organizeItemPath({
@@ -698,7 +698,7 @@ describe('P0-1: Atomic $revision journal migration & legacy sectionNumber anti-h
       item: { ...baseItem, activityName: 'Essential Reading: Jaynes' },
       resolvedFilename: 'jaynes_ch2.pdf',
     });
-    expect(reading.relativePath).toBe(`${root}/02 Readings/W02 - Essential Reading - Jaynes.pdf`);
+    expect(reading.relativePath).toBe(`${root}/03 Readings/W02 - Essential Reading - Jaynes.pdf`);
     expect(reading.sectionFolderName).toBe('Week 02 - Bayesian Inference');
 
     const lab = organizeItemPath({
@@ -706,7 +706,7 @@ describe('P0-1: Atomic $revision journal migration & legacy sectionNumber anti-h
       item: { ...baseItem, kind: 'folder_file', folderName: 'Lab 02', activityName: 'lab2.R' },
       resolvedFilename: 'lab2.R',
     });
-    expect(lab.relativePath).toBe(`${root}/03 Labs & Data/Week 02 - Bayesian Inference/Lab 02/lab2.R`);
+    expect(lab.relativePath).toBe(`${root}/02 Seminars & Labs/Week 02 - Bayesian Inference/Lab 02/lab2.R`);
 
     const cw = organizeItemPath({
       ...opts,
@@ -1398,7 +1398,7 @@ describe('Adversarial review regression tests', () => {
       readingsLayout: 'flat_tagged',
       pinnedSectionFolderName: 'Introduction',
     });
-    expect(reading.relativePath).toBe(`${root}/02 Readings/paper.pdf`);
+    expect(reading.relativePath).toBe(`${root}/03 Readings/paper.pdf`);
   });
 
   it('Bug 2: Pass 2 disambiguates colliding customFolderName against pinnedSmartRoot and colliding customFolderNames', async () => {
@@ -1591,7 +1591,7 @@ describe('Adversarial review regression tests', () => {
   it('Bug 4: scan mode picks newest legacy $revision entry and normalizes its key in courseUsedPaths without mutating IDB', async () => {
     const olderKey = 'url:/pluginfile.php/99/mod_folder/content/5/handout.pdf';
     const newerKey = 'url:/pluginfile.php/99/mod_folder/content/7/handout.pdf';
-    const relPath = '2026-27/BASC0047 - Machine Reasoning/03 Labs & Data/Week 01 - Intro/Lab 1/Handout.pdf';
+    const relPath = '2026-27/BASC0047 - Machine Reasoning/02 Seminars & Labs/Week 01 - Intro/Lab 1/Handout.pdf';
     await putJournalEntry(
       makeJournalEntry({
         resourceKey: olderKey,
@@ -1946,7 +1946,13 @@ describe('Adversarial review regression tests', () => {
       };
     };
 
-    const local = makeArea();
+    const local = makeArea({
+      [STORAGE_KEYS.CONFIG]: {
+        ...DEFAULT_CONFIG,
+        courseSelectionConfirmed: true,
+        discoveredCourses: [makeCourse()],
+      },
+    });
     const session = makeArea({ [STORAGE_KEYS.RETRY_ATTEMPT]: 99 }); // Past final retry slot
     const onAlarm = makeEvent();
     const origOnLine = Object.getOwnPropertyDescriptor(Navigator.prototype, 'onLine');

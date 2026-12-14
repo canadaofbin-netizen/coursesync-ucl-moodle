@@ -2,7 +2,7 @@
  * `smart_hierarchy` folder layout (L1 academic year / optional L1.5 term / L2 course / L3 bucket / L4 unit).
  * All functions are pure and deterministic (time only enters through `nowMs`).
  */
-import { PRESERVED_DATASET_EXTENSIONS } from '../shared/constants';
+import { KEEP_ORIGINAL_EXTENSIONS } from '../shared/constants';
 import type {
   CourseCategoryType,
   CoursePreference,
@@ -16,8 +16,8 @@ import { sanitizePathSegment, splitFilenameExt } from './filenameResolver';
 export type SmartBucket =
   | '00 Course Info'
   | '01 Lectures'
-  | '02 Readings'
-  | '03 Labs & Data'
+  | '02 Seminars & Labs'
+  | '03 Readings'
   | '04 Assessments'
   | '05 Exams & Revision';
 
@@ -311,48 +311,154 @@ export function buildSmartSectionFolderName(sectionNumber: number, sectionTitle:
 // L3: bucket classification
 // ---------------------------------------------------------------------------
 
-/** `_`, `.`, `+`, `-` become spaces so `\b` word boundaries work on `Week3_homework_blank`. */
+/** `_`, `.`, `+`, `-` become spaces so `\b` word boundaries work on `Week3_homework_blank` and `week10hmwk_blank`. */
 function wordText(...parts: Array<string | null | undefined>): string {
   return parts
     .filter(Boolean)
     .join(' ')
     .replace(/[_.+\-–]+/g, ' ')
-    .replace(/([a-z])(\d)/gi, '$1 $2');
+    .replace(/([a-z])(\d)/gi, '$1 $2')
+    .replace(/(\d)([a-z]{2,})/gi, '$1 $2');
 }
 
 const ASSESSMENT_RE =
-  /\b(course\s?works?|cw\s?\d+|assessments?|assessed|home\s?works?|hw\s?\d+|problem\s?sets?|psets?|assignments?|summative|formative|quiz\s+brief)\b/i;
-const EXAM_RE = /\b(exams?|examinations?|past\s+papers?|revision|mock)\b/i;
+  /\b(course\s?works?|cw\s?\d+|assessments?|assessed|home\s?works?|hmwks?|hw\s?\d+|problem\s?sets?|psets?|assignments?|summative|formative|quiz\s+brief|marking\s+criteria|rubrics?|policy\s+brief|paper\s+allocations?)\b/i;
+const EXAM_CORE_RE = /\b(exams?|examinations?|past\s+papers?|mock)\b/i;
+const REVISION_CONTEXT_RE =
+  /\b(?:revision\s+(?:week|exam|slides?|lectures?|notes?|sheet|guide|session|pack|quiz|questions?|recap|materials?|class(?:es)?|tutorial|workshop|seminar)|(?:week(?:\s+\d+)?|exam|final|module|course|term)\s+revision)\b/i;
+const SECTION_REVISION_RE = /\brevision\b/i;
 const LAB_RE =
-  /\b(labs?|practicals?|workshops?|tutorials?|computer\s+class(?:es)?|datasets?|data\s+files?|r\s+scripts?|python\s+scripts?|code(?!\s+of\b)|notebooks?)\b/i;
-/** Moodle folders holding code / data (`Data`, `Scripts`, `R code`) keep all their files in `03 Labs & Data`. */
+  /\b(seminars?|labs?|practicals?|workshops?|tutorials?|computer\s+class(?:es)?|datasets?|data\s+files?|r\s+scripts?|python\s+scripts?|code(?!\s+of\b)|notebooks?|hot\s+questions?|mentimeter|cheat\s?sheets?|r\s?studio|installing\s+r|troubleshooting)\b/i;
+/** Moodle folders holding code / data (`Data`, `Scripts`, `R code`) keep all their files in `02 Seminars & Labs`. */
 const DATA_CONTAINER_RE = /\b(data|datasets?|scripts?|code(?!\s+of\b)|notebooks?|syntax)\b/i;
 const READING_RE =
-  /\b(readings?|reading\s+list|literature|papers|articles|bibliography|essential\s+readings?|further\s+readings?)\b/i;
-const COURSE_INFO_RE =
-  /\b(syllabus|handbook|module\s+(?:guide|information|info|outline|handbook|overview)|timetable|course\s+(?:information|info|outline|guide)|outline|information)\b/i;
-/** Section-1 titles that are a module/course information page rather than teaching content. */
+  /\b(readings?|reading\s+list|literature|papers|articles|bibliography|essential\s+readings?|further\s+readings?|references\s+for\s+book)\b/i;
+/** Course info signals matched across ALL sections (avoid bare `information`/`outline` which false-positive on lectures). */
+const COURSE_INFO_ALL_SECTIONS_RE =
+  /\b(syllabus|handbook|timetable|module\s+(?:guide|information|info|outline|handbook|overview|details)|course\s+(?:information|info|outline|guide|handbook|overview|details)|general\s+info(?:rmation)?|programme|glossary|schedule|welcome|checklist|placement\s+briefing|induction|learning\s+outcomes?)\b/i;
+const COURSE_INFO_SEC0_EXTRA_RE = /\b(outline|information)\b/i;
+/** Section titles that are a module/course information page rather than teaching content. */
 const COURSE_INFO_SECTION_RE =
-  /^\s*(?:(?:module|course)\s+(?:information|info|overview|outline|guide|handbook|details)|syllabus|handbook|about\s+(?:this|the)\s+(?:module|course))\b/i;
+  /^\s*(?:(?:module|course)\s+(?:information|info|overview|outline|guide|handbook|details)|general\s+info(?:rmation)?|syllabus|handbook|about\s+(?:this|the)\s+(?:module|course))\b/i;
 /** Section titles that also name lectures are too mixed to drive a bucket (`Week 4: Lectures & Homework`). */
 const LECTURE_RE = /\b(lectures?|slides?|presentations?)\b/i;
+const EXPLICIT_LECTURE_FILE_RE =
+  /\b(lectures?|lect|lec|slides?|handouts?|presentations?|seminars?|tutorials?|workshops?|practicals?|labs?|exams?|schedule|timetable|syllabus|handbook|welcome|induction|checklist|glossary|programme|recap)\b/i;
 
-const CODE_DATA_EXTENSIONS = new Set<string>([
-  ...PRESERVED_DATASET_EXTENSIONS,
-  '.jl',
-  '.sql',
-  '.do',
-  '.sas',
-  '.dta',
-  '.zip',
-  '.tar',
-  '.gz',
-  '.tgz',
-  '.7z',
-  '.rar',
+const PAPER_NON_AUTHOR_WORDS = new Set([
+  'week', 'weeks', 'wk', 'part', 'topic', 'session', 'class', 'unit', 'module', 'course', 'term', 'semester',
+  'year', 'intro', 'introduction', 'overview', 'summary', 'notes', 'note', 'material', 'materials', 'doc',
+  'document', 'file', 'files', 'copy', 'final', 'updated', 'revised', 'draft', 'new', 'version', 'ver',
+  'pdf', 'ppt', 'pptx', 'docx', 'the', 'and', 'for', 'with', 'from', 'into', 'january', 'february', 'march',
+  'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december', 'jan', 'feb',
+  'mar', 'apr', 'jun', 'jul', 'aug', 'sep', 'sept', 'oct', 'nov', 'dec',
 ]);
 
-/** Strips Moodle's screen-reader suffix (` File`, ` URL`, ` Folder`, ` Page`) from activity names. */
+/** Synced 1:1 with KEEP_ORIGINAL_EXTENSIONS (includes `.qsf`, `.html`, `.qmd`, `.xls`, `.csv`, `.rmd`, `.py`, etc.). */
+const CODE_DATA_EXTENSIONS = KEEP_ORIGINAL_EXTENSIONS;
+
+function matchesExam(text: string): boolean {
+  return EXAM_CORE_RE.test(text) || REVISION_CONTEXT_RE.test(text);
+}
+
+function matchesCourseInfo(text: string, sectionNumber: number): boolean {
+  return COURSE_INFO_ALL_SECTIONS_RE.test(text) || (sectionNumber === 0 && COURSE_INFO_SEC0_EXTRA_RE.test(text));
+}
+
+function stripAcademicYearsAndDates(text: string): string {
+  return text
+    .replace(/(^|[^0-9])20(\d{2})\s*[-/_]\s*(?:20)?(\d{2})(?![0-9])/g, (all, pre: string, y1: string, y2: string) =>
+      Number(y2) === (Number(y1) + 1) % 100 ? `${pre} ` : all
+    )
+    .replace(/(^|[^0-9])(?:19|20)\d{2}[-/._](?:0?[1-9]|1[0-2])[-/._](?:0?[1-9]|[12]\d|3[01])(?![0-9])/g, '$1 ')
+    .replace(/(^|[^0-9])(?:0?[1-9]|[12]\d|3[01])[-/._](?:0?[1-9]|1[0-2])[-/._](?:19|20)\d{2}(?![0-9])/g, '$1 ')
+    .replace(/\b[A-Z]{3,5}\d{3,4}[A-Z]?\b/g, ' ');
+}
+
+/**
+ * Detects academic journal papers & textbook chapters from activity name / filename
+ * (only invoked when the item is NOT already classified as assessment/exam/lab/course-info/explicit lecture).
+ */
+export function isAcademicPaperOrChapter(
+  activityName: string,
+  resolvedFilename: string,
+  opts: { sectionTitle?: string; ignoreActivityLectureWord?: boolean } = {}
+): boolean {
+  const cleanActivity = stripMoodleActivitySuffix(activityName);
+  const { stem } = splitFilenameExt(resolvedFilename);
+  const effectiveActivity = opts.ignoreActivityLectureWord ? '' : cleanActivity;
+  const combinedRaw = `${effectiveActivity} ${stem}`.trim();
+  if (!combinedRaw) return false;
+
+  const combinedWords = wordText(combinedRaw);
+  if (EXPLICIT_LECTURE_FILE_RE.test(combinedWords)) return false;
+
+  // 1. Explicit `et al` / `etal` / camelCase `EtAl` (avoid false positives like `parietal`, `fetal`, `metal`)
+  //    Matched even if the lecturer prefixed the file with `Week 3 - ` / `W03_`.
+  if (/\bet\s+al\b/i.test(combinedWords) || /\betal\b/i.test(combinedWords) || /[a-z\p{Ll}]EtAl(?:[^a-z\p{Ll}]|$)/u.test(combinedRaw)) {
+    return true;
+  }
+
+  // 2. Textbook chapters, explicit articles, dated reports, book references
+  if (
+    /\bchapter\s*0*\d+\b/i.test(combinedWords) ||
+    /\bch\.\s*0*\d+\b/i.test(combinedRaw) ||
+    /\barticle\b/i.test(combinedWords) ||
+    /\breport\s+(?:19|20)\d{2}\b/i.test(combinedWords) ||
+    /\breferences\s+for\s+book\b/i.test(combinedWords) ||
+    /\bfurther\s+reading\b/i.test(combinedWords)
+  ) {
+    return true;
+  }
+
+  // 3. Year-glued CamelCase author (`2003SearsHenry`, `90AndersonKMurray`, `2019GarcíaLópez`)
+  for (const candidate of [stem.trim(), effectiveActivity.trim()]) {
+    if (!candidate) continue;
+    if (/^(?:19\d{2}|20[0-2]\d)\p{Lu}\p{Ll}{2,}/u.test(candidate)) return true;
+    if (/^[5-9]\d\p{Lu}\p{Ll}{2,}/u.test(candidate)) return true;
+  }
+
+  // Week-prefixed stems without strong paper/chapter cues (`Week 1 - Intro 2026`, `L1_2026`) stay lectures
+  if (/^\s*(?:weeks?|wk|w|l)\s*0*\d{1,2}\b/i.test(stem.trim())) return false;
+  if (/\b(?:term|semester)\s*\d+\b/i.test(combinedWords)) return false;
+
+  // 4. Author + publication year (`Author (2020)`, `Glick Fiske 1996`, `Author & Author (2017)`, `Smith2020`)
+  const cleaned = stripAcademicYearsAndDates(combinedRaw);
+  const pubYearMatch = cleaned.match(/(?:^|[^0-9])(19\d{2}|20[0-2]\d)(?:[a-z])?(?![0-9])/i);
+  if (pubYearMatch) {
+    const words = cleaned
+      .replace(/[_.+\-–(),&'’]+/g, ' ')
+      .replace(/([a-z\p{L}])(\d)/giu, '$1 $2')
+      .replace(/(\d)([a-z\p{L}])/giu, '$1 $2')
+      .split(/\s+/)
+      .filter((w) => /^\p{L}{3,}$/u.test(w));
+    const authorWords = words.filter((w) => !PAPER_NON_AUTHOR_WORDS.has(w.toLowerCase()));
+    if (authorWords.length === 0) return false;
+
+    // Guard against dated lecture decks matching the section's own topic (`Machine Reasoning 2026.pdf` in
+    // `Week 1: Machine Reasoning`), unless strong citation punctuation/author-year cues are present.
+    const hasCitationCue =
+      /[&,]/.test(cleaned) ||
+      /\p{L}{2,}(?:19\d{2}|20[0-2]\d)\b/u.test(cleaned) ||
+      /\b(?:19\d{2}|20[0-2]\d)[a-z]\b/i.test(cleaned);
+    if (!hasCitationCue && opts.sectionTitle) {
+      const sectionWords = new Set(
+        wordText(opts.sectionTitle)
+          .toLowerCase()
+          .split(/\s+/)
+          .filter((w) => w.length >= 3)
+      );
+      if (sectionWords.size > 0 && authorWords.every((w) => sectionWords.has(w.toLowerCase()))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  return false;
+}
+
+/** Strips Moodle's screen-reader suffix (` File`, ` URL`, ` Folder`, ` Page`, ` Assignment`) from activity names. */
 export function stripMoodleActivitySuffix(name: string): string {
   return name.replace(/\s+(?:File|URL|Folder|Page|Assignment)$/, '').trim();
 }
@@ -364,7 +470,8 @@ export function isAssessmentSectionTitle(sectionTitle: string): boolean {
 }
 
 /**
- * L3 bucket for an item (Parent Context Lock: assignment/lab containers win over extension).
+ * L3 bucket for an item (Parent Context Lock: explicit semantic folder containers win over file extension;
+ * generic/unclassified folders inspect file-level signals so CSV/Rmd/HTML/papers/hmwk never pollute `01 Lectures`).
  * Support hubs (`isSupportCourse`) never get `01 Lectures`: their guides go to `00 Course Info`.
  */
 export function classifySmartBucket(
@@ -381,24 +488,63 @@ function classifyCreditBucket(item: DiscoveredItem, resolvedFilename: string): S
 
   const section = wordText(item.sectionTitle);
   const isFolderFile = item.kind === 'folder_file';
-  // Parent Context Lock: a Moodle folder is classified by its own name only, so all its files share a bucket.
   const container = wordText(isFolderFile ? item.folderName ?? item.activityName : item.folderName);
-  const own = isFolderFile ? '' : wordText(stripMoodleActivitySuffix(item.activityName), resolvedFilename);
+  const own = wordText(stripMoodleActivitySuffix(item.activityName), resolvedFilename);
+  const { ext } = splitFilenameExt(resolvedFilename);
+  const isCodeOrDataExt = CODE_DATA_EXTENSIONS.has(ext.toLowerCase());
+
+  if (isFolderFile) {
+    // Parent Context Lock for explicit semantic Moodle folders: keep all files of that folder together.
+    if (ASSESSMENT_RE.test(container)) return '04 Assessments';
+    if (matchesExam(container)) return '05 Exams & Revision';
+    if (LAB_RE.test(container) || DATA_CONTAINER_RE.test(container)) return '02 Seminars & Labs';
+    if (READING_RE.test(container)) return '03 Readings';
+    if (matchesCourseInfo(container, item.sectionNumber)) return '00 Course Info';
+
+    // Generic / weekly folder container (e.g. "Week 3 materials", "Week 10", "Observational Placement"):
+    // inspect section & file-level signals so homework, datasets, seminars, course info, and papers route cleanly.
+    const named = `${container} ${own}`;
+    const sectionUsable = !LECTURE_RE.test(section) && !LECTURE_RE.test(named);
+
+    if (ASSESSMENT_RE.test(own) || (sectionUsable && ASSESSMENT_RE.test(section))) return '04 Assessments';
+    if (matchesExam(own) || (sectionUsable && (EXAM_CORE_RE.test(section) || SECTION_REVISION_RE.test(section)))) {
+      return '05 Exams & Revision';
+    }
+    if (LAB_RE.test(own) || (sectionUsable && LAB_RE.test(section))) return '02 Seminars & Labs';
+    if (isCodeOrDataExt) return '02 Seminars & Labs';
+    if (matchesCourseInfo(own, item.sectionNumber) || COURSE_INFO_SECTION_RE.test(item.sectionTitle.replace(/\s+/g, ' '))) {
+      return '00 Course Info';
+    }
+    if (READING_RE.test(own) || (sectionUsable && READING_RE.test(section))) return '03 Readings';
+    const activityIsFolderTitle =
+      Boolean(item.folderName) &&
+      stripMoodleActivitySuffix(item.activityName).toLowerCase() ===
+        stripMoodleActivitySuffix(item.folderName!).toLowerCase();
+    if (
+      isAcademicPaperOrChapter(item.activityName, resolvedFilename, {
+        sectionTitle: item.sectionTitle,
+        ignoreActivityLectureWord: activityIsFolderTitle,
+      })
+    ) {
+      return '03 Readings';
+    }
+    return '01 Lectures';
+  }
+
   const named = `${container} ${own}`;
   const sectionUsable = !LECTURE_RE.test(section) && !LECTURE_RE.test(named);
 
   if (ASSESSMENT_RE.test(named) || (sectionUsable && ASSESSMENT_RE.test(section))) return '04 Assessments';
-  if (EXAM_RE.test(named) || (sectionUsable && EXAM_RE.test(section))) return '05 Exams & Revision';
-  if (LAB_RE.test(named) || (sectionUsable && LAB_RE.test(section))) return '03 Labs & Data';
-  if (isFolderFile && DATA_CONTAINER_RE.test(container)) return '03 Labs & Data';
-  if (!isFolderFile) {
-    const { ext } = splitFilenameExt(resolvedFilename);
-    if (CODE_DATA_EXTENSIONS.has(ext.toLowerCase())) return '03 Labs & Data';
+  if (matchesExam(named) || (sectionUsable && (EXAM_CORE_RE.test(section) || SECTION_REVISION_RE.test(section)))) {
+    return '05 Exams & Revision';
   }
-  if (READING_RE.test(named) || (sectionUsable && READING_RE.test(section))) return '02 Readings';
-  if (item.sectionNumber === 0 && COURSE_INFO_RE.test(named)) return '00 Course Info';
-  if (item.sectionNumber === 1 && COURSE_INFO_SECTION_RE.test(item.sectionTitle.replace(/\s+/g, ' '))) {
-    return '00 Course Info';
+  if (LAB_RE.test(named) || (sectionUsable && LAB_RE.test(section))) return '02 Seminars & Labs';
+  if (isCodeOrDataExt) return '02 Seminars & Labs';
+  if (matchesCourseInfo(named, item.sectionNumber)) return '00 Course Info';
+  if (COURSE_INFO_SECTION_RE.test(item.sectionTitle.replace(/\s+/g, ' '))) return '00 Course Info';
+  if (READING_RE.test(named) || (sectionUsable && READING_RE.test(section))) return '03 Readings';
+  if (isAcademicPaperOrChapter(item.activityName, resolvedFilename, { sectionTitle: item.sectionTitle })) {
+    return '03 Readings';
   }
   return '01 Lectures';
 }

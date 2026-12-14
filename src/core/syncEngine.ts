@@ -30,7 +30,13 @@ import type {
   SyncJournalEntry,
   SyncProgressState,
 } from '../shared/types';
-import { type StorageAdapter, type StreamSource, isLocalDiskFullError } from '../storage/adapter';
+import {
+  DownloadUserCanceledError,
+  type StorageAdapter,
+  type StreamSource,
+  isFsaaPermissionError,
+  isLocalDiskFullError,
+} from '../storage/adapter';
 import {
   DriveAuthExpiredError,
   DriveQuotaExceededError,
@@ -51,6 +57,7 @@ import { appendCourseRootSuffix, clampCourseRootFolder, clampRelativePath, split
 import {
   type OrganizedFilePlan,
   buildCourseRootFolder,
+  detectMediaFromItemHint,
   disambiguateCollisionPath,
   isLargeMediaSkipped,
   organizeItemPath,
@@ -79,6 +86,7 @@ import {
 } from './sessionDetector';
 import {
   type CancellableStreamSource,
+  IncrementalSha256,
   type OpenedDownloadStream,
   detectInPlaceRevision,
   openValidatedDownloadStream,
@@ -126,7 +134,9 @@ function isFatalBatchError(err: unknown, signal?: AbortSignal): boolean {
     err instanceof SyncAuthError ||
     err instanceof DriveQuotaExceededError ||
     err instanceof DriveAuthExpiredError ||
+    err instanceof DownloadUserCanceledError ||
     isLocalDiskFullError(err) ||
+    isFsaaPermissionError(err) ||
     Boolean(signal?.aborted) ||
     (err instanceof DOMException && err.name === 'AbortError')
   );
@@ -159,6 +169,14 @@ function deriveAllyPdfPathFromOriginal(
 }
 
 const CANDIDATE_TEMPLATE_BUFFER_CAP = 5 * 1024 * 1024;
+/** Max size buffered in RAM to check SHA-256 content dedup before writing a duplicate file in the same folder. */
+const DEDUP_BUFFER_CAP = 25 * 1024 * 1024;
+
+function computeBytesSha256(bytes: Uint8Array): string {
+  const hasher = new IncrementalSha256();
+  hasher.update(bytes);
+  return hasher.digestHex();
+}
 
 /** Error text safe for the user-visible log: drops URL query strings (presigned S3 signatures, tokens). */
 function redactUrlQueries(message: string): string {
@@ -448,7 +466,9 @@ export class SyncEngine {
       startedAt: Date.now(),
       recentFiles: [],
       courseSummaries: [],
-      scanPreview: mode === 'scan' ? [] : undefined,
+      authUrl: null,
+      errorMessage: null,
+      scanPreview: mode === 'scan' ? [] : null,
     };
 
     const emit = () => this.deps.onProgress?.({ ...progress });
@@ -828,9 +848,8 @@ export class SyncEngine {
     }
 
     if (targetCoursePlans.length === 0) {
-      progress.status = 'up_to_date';
+      progress.status = 'idle';
       progress.finishedAt = Date.now();
-      progress.lastSuccessAt = progress.finishedAt;
       progress.currentStep = 'No active courses selected';
       emit();
       return progress;
@@ -907,14 +926,121 @@ export class SyncEngine {
           continue;
         }
 
+        if (parsed.hadNetworkError) {
+          this.lastRunHadNetworkError = true;
+        }
+        for (const subErr of parsed.subCrawlErrors ?? []) {
+          progress.errorCount++;
+          await appendSyncLog({
+            timestamp: Date.now(),
+            level: 'warn',
+            courseCode: course.primaryCode,
+            message: `Failed scanning part of ${course.primaryCode}`,
+            detail: redactUrlQueries(subErr.message),
+          });
+        }
+
         let allyCtx = parsed.allyContext;
         progress.totalItems += parsed.items.length;
         emit();
 
-        // Preload ALL already-synced paths in this course so newly added same-named items NEVER overwrite cached files.
+        // Preload ALL already-synced paths & same-directory hashes in this course so newly added
+        // same-named items NEVER overwrite cached files and identical copies never spawn `_rid` duplicates.
         // Atomically migrate legacy pluginfile revision keys (`content/<rev>/` -> `content/0/`) in sync mode
         // so upgrading users never re-download existing files AND never accumulate duplicate journal rows.
-        const courseUsedPaths = new Map<string, { sha256: string | null; key: string }>();
+        interface UsedPathMeta {
+          sha256: string | null;
+          key: string;
+          isAllyPdf: boolean;
+          s3ObjectKey: string | null;
+        }
+        const courseUsedPaths = new Map<string, UsedPathMeta>();
+        const courseDirHashes = new Map<string, Map<string, { path: string; key: string }>>();
+        const courseDirS3Keys = new Map<string, Map<string, { path: string; key: string }>>();
+
+        const registerCourseUsedPath = (
+          relPath: string,
+          meta: { sha256: string | null; key: string; isAllyPdf?: boolean; s3ObjectKey?: string | null }
+        ) => {
+          if (!relPath) return;
+          const lower = relPath.toLowerCase();
+          const dirLower = directoryOfPath(relPath).toLowerCase();
+          courseUsedPaths.set(lower, {
+            sha256: meta.sha256,
+            key: meta.key,
+            isAllyPdf: Boolean(meta.isAllyPdf),
+            s3ObjectKey: meta.s3ObjectKey ?? null,
+          });
+          if (meta.sha256) {
+            const hashLower = meta.sha256.toLowerCase();
+            let dirMap = courseDirHashes.get(dirLower);
+            if (!dirMap) {
+              dirMap = new Map();
+              courseDirHashes.set(dirLower, dirMap);
+            }
+            if (!dirMap.has(hashLower)) {
+              dirMap.set(hashLower, { path: relPath, key: meta.key });
+            }
+          }
+          if (meta.s3ObjectKey) {
+            let s3Map = courseDirS3Keys.get(dirLower);
+            if (!s3Map) {
+              s3Map = new Map();
+              courseDirS3Keys.set(dirLower, s3Map);
+            }
+            if (!s3Map.has(meta.s3ObjectKey)) {
+              s3Map.set(meta.s3ObjectKey, { path: relPath, key: meta.key });
+            }
+          }
+        };
+
+        const unregisterCourseUsedPath = (relPath: string) => {
+          if (!relPath) return;
+          const lower = relPath.toLowerCase();
+          const prev = courseUsedPaths.get(lower);
+          courseUsedPaths.delete(lower);
+          const dirLower = directoryOfPath(relPath).toLowerCase();
+          if (prev?.sha256) {
+            const dirMap = courseDirHashes.get(dirLower);
+            const cur = dirMap?.get(prev.sha256.toLowerCase());
+            if (cur && cur.path.toLowerCase() === lower) {
+              dirMap!.delete(prev.sha256.toLowerCase());
+            }
+          }
+          if (prev?.s3ObjectKey) {
+            const s3Map = courseDirS3Keys.get(dirLower);
+            const cur = s3Map?.get(prev.s3ObjectKey);
+            if (cur && cur.path.toLowerCase() === lower) {
+              s3Map!.delete(prev.s3ObjectKey);
+            }
+          }
+        };
+
+        const findSameDirHashDup = (
+          dirPath: string,
+          sha: string | null,
+          resourceKey: string
+        ): { path: string; key: string } | null => {
+          if (!sha) return null;
+          const hit = courseDirHashes.get(dirPath.toLowerCase())?.get(sha.toLowerCase());
+          if (!hit) return null;
+          if (hit.key === resourceKey || hit.key === `${resourceKey}:ally`) return null;
+          return hit;
+        };
+
+        const findSameDirS3Dup = (
+          dirPath: string,
+          s3Key: string | null,
+          resourceKey: string
+        ): { path: string; key: string } | null => {
+          if (!s3Key) return null;
+          const hit = courseDirS3Keys.get(dirPath.toLowerCase())?.get(s3Key);
+          if (!hit) return null;
+          if (hit.key === resourceKey || hit.key === `${resourceKey}:ally`) return null;
+          return hit;
+        };
+
+        const activeCourseResourceKeys = new Set(parsed.items.map((it) => it.resourceKey));
         const legacyNormalizedJournal = new Map<string, SyncJournalEntry>();
         const rawCourseEntries = await getJournalByCourse(course.id);
         const canonicalByKey = new Map<string, SyncJournalEntry>();
@@ -964,15 +1090,19 @@ export class SyncEngine {
         }
         for (const entry of existingCourseEntries) {
           if (entry.relativePath) {
-            courseUsedPaths.set(entry.relativePath.toLowerCase(), {
+            registerCourseUsedPath(entry.relativePath, {
               sha256: entry.sha256,
               key: entry.resourceKey,
+              isAllyPdf: entry.pdfUnification === 'unified_by_ally_pdf' || entry.allyRelativePath === entry.relativePath,
+              s3ObjectKey: entry.s3ObjectKey,
             });
           }
-          if (entry.allyRelativePath) {
-            courseUsedPaths.set(entry.allyRelativePath.toLowerCase(), {
+          if (entry.allyRelativePath && entry.allyRelativePath !== entry.relativePath) {
+            registerCourseUsedPath(entry.allyRelativePath, {
               sha256: entry.allySha256,
               key: `${entry.resourceKey}:ally`,
+              isAllyPdf: true,
+              s3ObjectKey: null,
             });
           }
         }
@@ -1124,7 +1254,7 @@ export class SyncEngine {
         };
 
         /** Collision-safe path for a unified (Ally) PDF: never overwrites another resource's file. */
-        const pickPdfTargetPath = (basePath: string, resourceKey: string): string => {
+        const pickPdfTargetPath = (basePath: string, resourceKey: string, rid: string | null = null): string => {
           const ownKeys = new Set([resourceKey, `${resourceKey}:ally`]);
           const isTakenByOther = (p: string) => {
             const owner = courseUsedPaths.get(p.toLowerCase());
@@ -1134,9 +1264,17 @@ export class SyncEngine {
           if (isTakenByOther(target)) {
             let n = 1;
             do {
+              // In pdf_unified mode (`!allyAlwaysKeepCopy`), never label a distinct colliding PDF `_Ally`/`_Ally2`.
+              const tag = config.allyAlwaysKeepCopy
+                ? n === 1
+                  ? 'Ally'
+                  : `Ally${n}`
+                : n === 1 && rid
+                  ? `rid${rid}`
+                  : `v${n + 1}`;
               target = disambiguateCollisionPath(
                 basePath,
-                n === 1 ? 'Ally' : `Ally${n}`,
+                tag,
                 adapter.maxRelativePathLength,
                 adapter.maxSegmentLength,
                 rootSegmentCount
@@ -1199,7 +1337,7 @@ export class SyncEngine {
           if (!stale || stale === entry.relativePath) return entry;
           const res = await tryDeleteOwned(stale, entry.allyRemoteId ?? undefined, entry.allySha256, entry.allyBytesWritten);
           if (res.removed) {
-            courseUsedPaths.delete(stale.toLowerCase());
+            unregisterCourseUsedPath(stale);
             await log('info', `Removed outdated PDF of ${entry.finalFilename}`, stale);
             return { ...entry, allyRelativePath: null, allySha256: null, allyRemoteId: null, allyBytesWritten: null };
           }
@@ -1337,8 +1475,13 @@ export class SyncEngine {
           await putJournalEntry(blocked);
           const res = await tryDeleteOwned(entry.relativePath, entry.remoteId, entry.sha256, entry.bytesWritten);
           if (res.removed) {
-            courseUsedPaths.delete(entry.relativePath.toLowerCase());
-            courseUsedPaths.set(pdfPath.toLowerCase(), { sha256: pdf.sha256, key: entry.resourceKey });
+            unregisterCourseUsedPath(entry.relativePath);
+            registerCourseUsedPath(pdfPath, {
+              sha256: pdf.sha256,
+              key: entry.resourceKey,
+              isAllyPdf: true,
+              s3ObjectKey: entry.s3ObjectKey,
+            });
             await putJournalEntry({
               ...blocked,
               relativePath: pdfPath,
@@ -1390,7 +1533,7 @@ export class SyncEngine {
             ownerEntry.bytesWritten
           );
           if (res.removed) {
-            courseUsedPaths.delete(basePath.toLowerCase());
+            unregisterCourseUsedPath(basePath);
             await putJournalEntry({
               ...ownerEntry,
               relativePath: '',
@@ -1512,7 +1655,12 @@ export class SyncEngine {
             if (!existing || !existing.originalSynced || !existing.relativePath) return;
             if (extOf(existing.finalFilename) !== '.pdf') return;
             registerSectionPdf(item, existing.relativePath, existing.finalFilename, true);
-            courseUsedPaths.set(existing.relativePath.toLowerCase(), { sha256: existing.sha256, key: existing.resourceKey });
+            registerCourseUsedPath(existing.relativePath, {
+              sha256: existing.sha256,
+              key: existing.resourceKey,
+              isAllyPdf: false,
+              s3ObjectKey: existing.s3ObjectKey,
+            });
           };
 
           // --- PHASE A: Resolve & Sync Originals First ---
@@ -1538,9 +1686,58 @@ export class SyncEngine {
               continue;
             }
 
+            // Pre-skip obvious video/audio files BEFORE probing or opening any network stream
+            const preSkipMediaName = detectMediaFromItemHint({
+              url: item.url,
+              filenameHint: item.filenameHint,
+              activityName: item.activityName,
+            });
+            if (preSkipMediaName) {
+              progress.skippedCount++;
+              progress.completedItems++;
+              progress.scanPreview?.push({
+                courseCode: course.primaryCode,
+                courseTitle: course.cleanTitle,
+                sectionTitle: item.sectionTitle,
+                filename: preSkipMediaName,
+                relativePath: '',
+                kind: item.kind,
+                status: 'skipped_media',
+                willGenerateAllyPdf: false,
+              });
+              if (mode === 'sync') {
+                await appendSyncLog({
+                  timestamp: Date.now(),
+                  level: 'info',
+                  courseCode: course.primaryCode,
+                  message: `Skipped video/audio file (${preSkipMediaName})`,
+                });
+              }
+              emit();
+              continue;
+            }
+
             const existing =
               (await getJournalEntry(item.resourceKey)) ??
               legacyNormalizedJournal.get(item.resourceKey);
+
+            // Also pre-skip if an already-known filename in the journal is a video/audio file
+            if (existing?.finalFilename && isLargeMediaSkipped(existing.finalFilename)) {
+              progress.skippedCount++;
+              progress.completedItems++;
+              progress.scanPreview?.push({
+                courseCode: course.primaryCode,
+                courseTitle: course.cleanTitle,
+                sectionTitle: item.sectionTitle,
+                filename: existing.finalFilename,
+                relativePath: '',
+                kind: item.kind,
+                status: 'skipped_media',
+                willGenerateAllyPdf: false,
+              });
+              emit();
+              continue;
+            }
             // Legacy entries (written before PDF unification) are left exactly as they are
             const unifyItem = unify && !(existing && existing.pdfUnification === undefined);
 
@@ -1669,9 +1866,13 @@ export class SyncEngine {
                 registerSectionPdf(item, existing.relativePath, existing.finalFilename, Boolean(existing.originalSynced && existing.relativePath));
               }
               if (existing.relativePath) {
-                courseUsedPaths.set(existing.relativePath.toLowerCase(), {
+                registerCourseUsedPath(existing.relativePath, {
                   sha256: existing.sha256,
                   key: existing.resourceKey,
+                  isAllyPdf:
+                    existing.pdfUnification === 'unified_by_ally_pdf' ||
+                    existing.allyRelativePath === existing.relativePath,
+                  s3ObjectKey: existing.s3ObjectKey,
                 });
               }
               if (unifyItem && existing.pdfUnification && REPLACEABLE_BY_NATIVE_PDF.has(existing.pdfUnification)) {
@@ -1737,6 +1938,11 @@ export class SyncEngine {
                   signal
                 );
                 progress.completedItems++;
+                if (probe.status === 'error') {
+                  progress.errorCount++;
+                  emit();
+                  continue;
+                }
                 if (probe.status !== 'ok' || !probe.resolvedFilename) {
                   progress.skippedCount++;
                   emit();
@@ -1790,7 +1996,7 @@ export class SyncEngine {
               continue;
             }
 
-            // Live Sync mode: check large media before downloading if already known
+            // Live Sync mode: check video/audio skip before downloading if already known
             if (
               probedFilename &&
               isLargeMediaSkipped(
@@ -1806,7 +2012,7 @@ export class SyncEngine {
                 timestamp: Date.now(),
                 level: 'info',
                 courseCode: course.primaryCode,
-                message: `Skipped large media (${probedFilename}) exceeding size limit`,
+                message: `Skipped video/audio file (${probedFilename})`,
               });
               emit();
               continue;
@@ -1829,11 +2035,20 @@ export class SyncEngine {
               );
 
               if ('skipped' in opened) {
-                progress.skippedCount++;
+                if (opened.skipped === 'invalid_header' || opened.skipped === 'http_error') {
+                  progress.errorCount++;
+                } else {
+                  progress.skippedCount++;
+                }
                 progress.completedItems++;
                 await appendSyncLog({
                   timestamp: Date.now(),
-                  level: opened.skipped === 'invalid_header' ? 'warn' : 'info',
+                  level:
+                    opened.skipped === 'http_error'
+                      ? 'error'
+                      : opened.skipped === 'invalid_header'
+                        ? 'warn'
+                        : 'info',
                   courseCode: course.primaryCode,
                   message: `Skipped ${item.activityName}: ${opened.reason}`,
                 });
@@ -1842,7 +2057,7 @@ export class SyncEngine {
               }
               pendingSource = opened.source;
 
-              // Guard against large media whose Content-Length wasn't probed beforehand
+              // Post-probe media skip for `/mod/resource/view.php?id=...` URLs whose extension is only known after headers
               if (
                 isLargeMediaSkipped(
                   opened.resolvedFilename,
@@ -1859,7 +2074,7 @@ export class SyncEngine {
                   timestamp: Date.now(),
                   level: 'info',
                   courseCode: course.primaryCode,
-                  message: `Skipped large media (${opened.resolvedFilename}) exceeding size limit`,
+                  message: `Skipped video/audio file (${opened.resolvedFilename})`,
                 });
                 emit();
                 continue;
@@ -1910,16 +2125,63 @@ export class SyncEngine {
                 }
               }
 
+              // Same-folder content deduplication (zero-byte S3 key fast-path + SHA-256 check):
+              // prevents duplicate `_rid...` files when Moodle links the exact same file twice.
+              if (!isRevision) {
+                const s3Dup = findSameDirS3Dup(org.directoryPath, opened.s3ObjectKey, item.resourceKey);
+                if (s3Dup) {
+                  await cancelStreamSource(opened.source);
+                  pendingSource = null;
+                  await putJournalEntry({
+                    resourceKey: item.resourceKey,
+                    rid: item.rid,
+                    courseId: course.id,
+                    s3ObjectKey: opened.s3ObjectKey,
+                    etag: opened.etag,
+                    lastModified: opened.lastModified,
+                    httpContentLength: opened.httpContentLength,
+                    finalFilename: opened.resolvedFilename,
+                    relativePath: '',
+                    sha256: null,
+                    bytesWritten: 0,
+                    originalSynced: true,
+                    allyPdfStatus: 'not_applicable',
+                    allyRetryCount: 0,
+                    allyRelativePath: null,
+                    allySha256: null,
+                    ...(unifyItem ? { pdfUnification: 'not_applicable' as const } : {}),
+                    syncedAt: Date.now(),
+                    lastCheckedAt: Date.now(),
+                    source: 'live',
+                  });
+                  progress.skippedCount++;
+                  progress.completedItems++;
+                  await log(
+                    'info',
+                    `Skipped duplicate ${opened.resolvedFilename} (identical file already in folder)`,
+                    s3Dup.path
+                  );
+                  emit();
+                  continue;
+                }
+              }
+
               const targetPath = pickOriginalTargetPath(org.relativePath, item, existing, isRevision);
+              const dirHasExistingHashes = (courseDirHashes.get(org.directoryPath.toLowerCase())?.size ?? 0) > 0;
+              const isPathCollision = !isRevision && targetPath.toLowerCase() !== org.relativePath.toLowerCase();
+              const shouldCheckShaDedup =
+                !isRevision &&
+                dirHasExistingHashes &&
+                (isPathCollision ||
+                  opened.source.expectedBytes === undefined ||
+                  opened.source.expectedBytes <= DEDUP_BUFFER_CAP);
 
               const needCandidateCopy =
                 Boolean(org.candidateCopyRelativePath) &&
                 !(await hasCandidateCopy(org.candidateCopyRelativePath!));
 
-              // Buffer tiny homework blank templates (<= 5 MiB) so the Candidate copy needs no second fetch.
-              // `expectedBytes` is the decoded size (undefined when Content-Encoding is set, because
-              // Content-Length would then be the compressed size); when it is unknown we still attempt a
-              // bounded buffer and fall back to plain streaming if the cap is exceeded mid-stream.
+              // Buffer tiny homework blank templates (<= 5 MiB) or same-folder dedup candidates (<= 25 MiB)
+              // so we can verify SHA-256 before writing (and create Candidate copies with zero double-fetch).
               let writeRes;
               let templateBytesForCandidate: Uint8Array | null = null;
               let candidateSkipReason: string | null = null;
@@ -1927,7 +2189,71 @@ export class SyncEngine {
               if (needCandidateCopy && knownDecodedBytes !== undefined && knownDecodedBytes > CANDIDATE_TEMPLATE_BUFFER_CAP) {
                 candidateSkipReason = `template is ${knownDecodedBytes} B (> ${CANDIDATE_TEMPLATE_BUFFER_CAP} B buffer cap)`;
               }
-              if (needCandidateCopy && candidateSkipReason === null) {
+              if (shouldCheckShaDedup && (knownDecodedBytes === undefined || knownDecodedBytes <= DEDUP_BUFFER_CAP)) {
+                const buffered = await bufferSmallStreamSource(opened.source, DEDUP_BUFFER_CAP, signal);
+                if (buffered.kind === 'buffered') {
+                  pendingSource = null;
+                  const sha = computeBytesSha256(buffered.bytes);
+                  const hashDup = findSameDirHashDup(org.directoryPath, sha, item.resourceKey);
+                  if (hashDup) {
+                    await putJournalEntry({
+                      resourceKey: item.resourceKey,
+                      rid: item.rid,
+                      courseId: course.id,
+                      s3ObjectKey: opened.s3ObjectKey,
+                      etag: opened.etag,
+                      lastModified: opened.lastModified,
+                      httpContentLength: opened.httpContentLength,
+                      finalFilename: opened.resolvedFilename,
+                      relativePath: '',
+                      sha256: sha,
+                      bytesWritten: 0,
+                      originalSynced: true,
+                      allyPdfStatus: 'not_applicable',
+                      allyRetryCount: 0,
+                      allyRelativePath: null,
+                      allySha256: null,
+                      ...(unifyItem ? { pdfUnification: 'not_applicable' as const } : {}),
+                      syncedAt: Date.now(),
+                      lastCheckedAt: Date.now(),
+                      source: 'live',
+                    });
+                    progress.skippedCount++;
+                    progress.completedItems++;
+                    await log(
+                      'info',
+                      `Skipped duplicate ${opened.resolvedFilename} (identical content already in folder)`,
+                      hashDup.path
+                    );
+                    emit();
+                    continue;
+                  }
+                  if (needCandidateCopy && candidateSkipReason === null) {
+                    if (buffered.bytes.byteLength <= CANDIDATE_TEMPLATE_BUFFER_CAP) {
+                      templateBytesForCandidate = buffered.bytes;
+                    } else {
+                      candidateSkipReason = `template exceeded ${CANDIDATE_TEMPLATE_BUFFER_CAP} B buffer cap while streaming`;
+                    }
+                  }
+                  writeRes = await adapter.writeStream(
+                    targetPath,
+                    {
+                      headerChunk: buffered.bytes,
+                      restStream: null,
+                      expectedBytes: buffered.bytes.byteLength,
+                      mimeType: opened.source.mimeType,
+                    },
+                    signal
+                  );
+                } else {
+                  if (needCandidateCopy && candidateSkipReason === null) {
+                    candidateSkipReason = `template exceeded ${CANDIDATE_TEMPLATE_BUFFER_CAP} B buffer cap while streaming`;
+                  }
+                  pendingSource = buffered.source;
+                  writeRes = await adapter.writeStream(targetPath, buffered.source, signal);
+                  pendingSource = null;
+                }
+              } else if (needCandidateCopy && candidateSkipReason === null) {
                 const buffered = await bufferSmallStreamSource(
                   opened.source,
                   CANDIDATE_TEMPLATE_BUFFER_CAP,
@@ -1957,9 +2283,11 @@ export class SyncEngine {
                 pendingSource = null;
               }
 
-              courseUsedPaths.set(targetPath.toLowerCase(), {
+              registerCourseUsedPath(targetPath, {
                 sha256: writeRes.sha256,
                 key: item.resourceKey,
+                isAllyPdf: false,
+                s3ObjectKey: opened.s3ObjectKey,
               });
 
               const { ext } = splitFilenameExt(opened.resolvedFilename);
@@ -2129,7 +2457,7 @@ export class SyncEngine {
               const res = await tryDeleteOwned(t.path, t.remoteId, t.sha, t.bytes);
               if (res.removed) {
                 removed.add(t.path);
-                courseUsedPaths.delete(t.path.toLowerCase());
+                unregisterCourseUsedPath(t.path);
               } else {
                 failures.push(`${res.reason ?? 'not removed'} (${t.path})`);
               }
@@ -2235,6 +2563,29 @@ export class SyncEngine {
               ) ??
               `${d.org.relativePath}.pdf`;
             const pdfName = pdfBase.split('/').pop() || 'document.pdf';
+            const pdfDir = directoryOfPath(pdfBase);
+            const ownKeys = new Set([item.resourceKey, `${item.resourceKey}:ally`]);
+
+            // In pdf_unified mode (`!allyAlwaysKeepCopy`), NEVER write `_Ally.pdf` / `_Ally2.pdf`
+            // alongside an active native PDF or an identical file already occupying `pdfBase`.
+            if (!isRevision && !config.allyAlwaysKeepCopy) {
+              const existingPdfOwner = courseUsedPaths.get(pdfBase.toLowerCase());
+              if (existingPdfOwner && !ownKeys.has(existingPdfOwner.key)) {
+                if (!existingPdfOwner.isAllyPdf && activeCourseResourceKeys.has(existingPdfOwner.key)) {
+                  await unifyWithNativePdf(d);
+                  return;
+                }
+                if (d.s3ObjectKey && existingPdfOwner.s3ObjectKey === d.s3ObjectKey) {
+                  await unifyWithNativePdf(d);
+                  return;
+                }
+              }
+              const s3Dup = findSameDirS3Dup(pdfDir, d.s3ObjectKey, item.resourceKey);
+              if (s3Dup) {
+                await unifyWithNativePdf(d);
+                return;
+              }
+            }
 
             progress.currentStep = `${course.primaryCode}: PDF for ${d.resolvedFilename}`;
             emit();
@@ -2245,10 +2596,73 @@ export class SyncEngine {
             if (ally.kind === 'ok') {
               let pending: StreamSource | null = ally.opened.source;
               try {
-                const pdfPath = pickPdfTargetPath(pdfBase, item.resourceKey);
-                const w = await adapter.writeStream(pdfPath, ally.opened.source, signal);
+                // Same-directory SHA-256 dedup before writing Ally PDF (eliminates `_Ally` / `_Ally2` duplicates)
+                const dirHasHashes = (courseDirHashes.get(pdfDir.toLowerCase())?.size ?? 0) > 0;
+                let sourceToWrite: StreamSource = ally.opened.source;
+                if (
+                  !isRevision &&
+                  !config.allyAlwaysKeepCopy &&
+                  dirHasHashes &&
+                  (ally.opened.source.expectedBytes === undefined ||
+                    ally.opened.source.expectedBytes <= DEDUP_BUFFER_CAP)
+                ) {
+                  const buffered = await bufferSmallStreamSource(ally.opened.source, DEDUP_BUFFER_CAP, signal);
+                  if (buffered.kind === 'buffered') {
+                    pending = null;
+                    const sha = computeBytesSha256(buffered.bytes);
+                    const hashDup = findSameDirHashDup(pdfDir, sha, item.resourceKey);
+                    if (hashDup) {
+                      await putJournalEntry({
+                        resourceKey: item.resourceKey,
+                        rid: item.rid,
+                        courseId: course.id,
+                        s3ObjectKey: d.s3ObjectKey,
+                        etag: d.etag,
+                        lastModified: d.lastModified,
+                        httpContentLength: d.httpContentLength,
+                        finalFilename: d.resolvedFilename,
+                        relativePath: '',
+                        sha256: sha,
+                        bytesWritten: 0,
+                        originalSynced: true,
+                        allyPdfStatus: 'not_applicable',
+                        allyRetryCount: 0,
+                        allyRelativePath: null,
+                        allySha256: null,
+                        pdfUnification: 'not_applicable',
+                        syncedAt: Date.now(),
+                        lastCheckedAt: Date.now(),
+                        source: 'live',
+                      });
+                      progress.skippedCount++;
+                      await log(
+                        'info',
+                        `Skipped duplicate PDF for ${d.resolvedFilename} (identical PDF already in folder)`,
+                        hashDup.path
+                      );
+                      return;
+                    }
+                    sourceToWrite = {
+                      headerChunk: buffered.bytes,
+                      restStream: null,
+                      expectedBytes: buffered.bytes.byteLength,
+                      mimeType: ally.opened.source.mimeType,
+                    };
+                  } else {
+                    pending = buffered.source;
+                    sourceToWrite = buffered.source;
+                  }
+                }
+
+                const pdfPath = pickPdfTargetPath(pdfBase, item.resourceKey, item.rid);
+                const w = await adapter.writeStream(pdfPath, sourceToWrite, signal);
                 pending = null;
-                courseUsedPaths.set(pdfPath.toLowerCase(), { sha256: w.sha256, key: item.resourceKey });
+                registerCourseUsedPath(pdfPath, {
+                  sha256: w.sha256,
+                  key: item.resourceKey,
+                  isAllyPdf: true,
+                  s3ObjectKey: d.s3ObjectKey,
+                });
                 const now = Date.now();
                 const unified: SyncJournalEntry = {
                   resourceKey: item.resourceKey,
@@ -2300,7 +2714,7 @@ export class SyncEngine {
                       ? await tryDeleteOwned(oldOriginal.relativePath, oldOriginal.remoteId, oldOriginal.sha256, oldOriginal.bytesWritten)
                       : { removed: false, reason: 'not a temporary copy' };
                   if (res.removed) {
-                    courseUsedPaths.delete(oldOriginal.relativePath.toLowerCase());
+                    unregisterCourseUsedPath(oldOriginal.relativePath);
                     await putJournalEntry(unified);
                   } else {
                     await logReplaceBlocked(res.reason, oldOriginal.relativePath);
@@ -2335,8 +2749,22 @@ export class SyncEngine {
               signal
             );
             if ('skipped' in opened) {
-              progress.skippedCount++;
-              await log(opened.skipped === 'invalid_header' ? 'warn' : 'info', `Skipped ${item.activityName}: ${opened.reason}`);
+              if (opened.skipped === 'invalid_header' || opened.skipped === 'http_error') {
+                progress.errorCount++;
+              } else {
+                progress.skippedCount++;
+              }
+              await appendSyncLog({
+                timestamp: Date.now(),
+                level:
+                  opened.skipped === 'http_error'
+                    ? 'error'
+                    : opened.skipped === 'invalid_header'
+                      ? 'warn'
+                      : 'info',
+                courseCode: course.primaryCode,
+                message: `Skipped ${item.activityName}: ${opened.reason}`,
+              });
               return;
             }
             let pending: StreamSource | null = opened.source;
@@ -2344,9 +2772,68 @@ export class SyncEngine {
               const org =
                 opened.resolvedFilename === d.resolvedFilename ? d.org : organizeFor(item, opened.resolvedFilename);
               const targetPath = pickOriginalTargetPath(org.relativePath, item, existing, isRevision);
-              const w = await adapter.writeStream(targetPath, opened.source, signal);
+              const dirHasHashes = (courseDirHashes.get(org.directoryPath.toLowerCase())?.size ?? 0) > 0;
+              let sourceToWrite: StreamSource = opened.source;
+              if (
+                !isRevision &&
+                dirHasHashes &&
+                (opened.source.expectedBytes === undefined || opened.source.expectedBytes <= DEDUP_BUFFER_CAP)
+              ) {
+                const buffered = await bufferSmallStreamSource(opened.source, DEDUP_BUFFER_CAP, signal);
+                if (buffered.kind === 'buffered') {
+                  pending = null;
+                  const sha = computeBytesSha256(buffered.bytes);
+                  const hashDup = findSameDirHashDup(org.directoryPath, sha, item.resourceKey);
+                  if (hashDup) {
+                    await putJournalEntry({
+                      resourceKey: item.resourceKey,
+                      rid: item.rid,
+                      courseId: course.id,
+                      s3ObjectKey: opened.s3ObjectKey,
+                      etag: opened.etag,
+                      lastModified: opened.lastModified,
+                      httpContentLength: opened.httpContentLength,
+                      finalFilename: opened.resolvedFilename,
+                      relativePath: '',
+                      sha256: sha,
+                      bytesWritten: 0,
+                      originalSynced: true,
+                      allyPdfStatus: 'not_applicable',
+                      allyRetryCount: 0,
+                      allyRelativePath: null,
+                      allySha256: null,
+                      pdfUnification: 'not_applicable',
+                      syncedAt: Date.now(),
+                      lastCheckedAt: Date.now(),
+                      source: 'live',
+                    });
+                    progress.skippedCount++;
+                    await log(
+                      'info',
+                      `Skipped duplicate ${opened.resolvedFilename} (identical content already in folder)`,
+                      hashDup.path
+                    );
+                    return;
+                  }
+                  sourceToWrite = {
+                    headerChunk: buffered.bytes,
+                    restStream: null,
+                    expectedBytes: buffered.bytes.byteLength,
+                    mimeType: opened.source.mimeType,
+                  };
+                } else {
+                  pending = buffered.source;
+                  sourceToWrite = buffered.source;
+                }
+              }
+              const w = await adapter.writeStream(targetPath, sourceToWrite, signal);
               pending = null;
-              courseUsedPaths.set(targetPath.toLowerCase(), { sha256: w.sha256, key: item.resourceKey });
+              registerCourseUsedPath(targetPath, {
+                sha256: w.sha256,
+                key: item.resourceKey,
+                isAllyPdf: false,
+                s3ObjectKey: opened.s3ObjectKey,
+              });
               // Size was unknown up front (no Content-Length): a file over the Ally ceiling can never be
               // converted, so it is a permanent original, not a temporary one retried every sync.
               if (transient && d.httpContentLength === null && w.bytesWritten > ALLY_MAX_FILE_BYTES) {
@@ -2571,20 +3058,41 @@ export class SyncEngine {
                 pendingAllySource = pdfStream.source;
 
                 // Never let an Ally PDF overwrite a different file (e.g. a lecturer's native
-                // `Week1_questions.pdf`, which hasMatchingNativePdf deliberately does not treat as a
-                // duplicate, or a native PDF from another section mapping to the same directory).
+                // PDF in keep_both mode, or a native PDF from another section mapping to the same directory).
                 const allyOwnerKey = `${cand.entry.resourceKey}:ally`;
                 const isTakenByOther = (p: string) => {
                   const owner = courseUsedPaths.get(p.toLowerCase());
-                  return Boolean(owner && owner.key !== allyOwnerKey);
+                  return Boolean(owner && owner.key !== allyOwnerKey && owner.key !== cand.entry.resourceKey);
                 };
+                if (unify && !config.allyAlwaysKeepCopy) {
+                  const ownerAtBase = courseUsedPaths.get(cand.allyPdfRelativePath.toLowerCase());
+                  if (
+                    ownerAtBase &&
+                    ownerAtBase.key !== allyOwnerKey &&
+                    ownerAtBase.key !== cand.entry.resourceKey &&
+                    !ownerAtBase.isAllyPdf &&
+                    activeCourseResourceKeys.has(ownerAtBase.key)
+                  ) {
+                    await cancelStreamSource(pdfStream.source);
+                    pendingAllySource = null;
+                    await putJournalEntry({ ...cand.entry, allyPdfStatus: 'skipped_native_pdf' });
+                    continue;
+                  }
+                }
                 let allyTargetPath = cand.allyPdfRelativePath;
                 if (isTakenByOther(allyTargetPath)) {
                   let n = 1;
                   do {
+                    const tag = config.allyAlwaysKeepCopy
+                      ? n === 1
+                        ? 'Ally'
+                        : `Ally${n}`
+                      : n === 1 && cand.item.rid
+                        ? `rid${cand.item.rid}`
+                        : `v${n + 1}`;
                     allyTargetPath = disambiguateCollisionPath(
                       cand.allyPdfRelativePath,
-                      n === 1 ? 'Ally' : `Ally${n}`,
+                      tag,
                       adapter.maxRelativePathLength,
                       adapter.maxSegmentLength,
                       rootSegmentCount
@@ -2596,11 +3104,75 @@ export class SyncEngine {
                   }
                 }
 
-                const pdfWrite = await adapter.writeStream(allyTargetPath, pdfStream.source, signal);
+                const allyDir = directoryOfPath(cand.allyPdfRelativePath);
+                const allyDirHasHashes = (courseDirHashes.get(allyDir.toLowerCase())?.size ?? 0) > 0;
+                let allySourceToWrite: StreamSource = pdfStream.source;
+                if (
+                  !config.allyAlwaysKeepCopy &&
+                  allyDirHasHashes &&
+                  (pdfStream.source.expectedBytes === undefined ||
+                    pdfStream.source.expectedBytes <= DEDUP_BUFFER_CAP)
+                ) {
+                  const buffered = await bufferSmallStreamSource(pdfStream.source, DEDUP_BUFFER_CAP, signal);
+                  if (buffered.kind === 'buffered') {
+                    pendingAllySource = null;
+                    const sha = computeBytesSha256(buffered.bytes);
+                    const hashDup = findSameDirHashDup(allyDir, sha, cand.entry.resourceKey);
+                    if (hashDup) {
+                      let nextRelPath = cand.entry.relativePath;
+                      let nextBytes = cand.entry.bytesWritten;
+                      let nextRemoteId = cand.entry.remoteId;
+                      if (cand.entry.pdfUnification === 'pdf_pending' && cand.entry.relativePath) {
+                        const del = await tryDeleteOwned(
+                          cand.entry.relativePath,
+                          cand.entry.remoteId,
+                          cand.entry.sha256,
+                          cand.entry.bytesWritten
+                        );
+                        if (del.removed) {
+                          unregisterCourseUsedPath(cand.entry.relativePath);
+                          nextRelPath = '';
+                          nextBytes = 0;
+                          nextRemoteId = undefined;
+                        }
+                      }
+                      await putJournalEntry({
+                        ...cand.entry,
+                        relativePath: nextRelPath,
+                        bytesWritten: nextBytes,
+                        remoteId: nextRemoteId,
+                        allyPdfStatus: 'not_applicable',
+                        allyRetryCount: 0,
+                        ...(unify ? { pdfUnification: 'not_applicable' as const } : {}),
+                        lastCheckedAt: Date.now(),
+                      });
+                      progress.skippedCount++;
+                      await log(
+                        'info',
+                        `Skipped duplicate Ally PDF for ${cand.entry.finalFilename} (identical PDF already in folder)`,
+                        hashDup.path
+                      );
+                      continue;
+                    }
+                    allySourceToWrite = {
+                      headerChunk: buffered.bytes,
+                      restStream: null,
+                      expectedBytes: buffered.bytes.byteLength,
+                      mimeType: pdfStream.source.mimeType,
+                    };
+                  } else {
+                    pendingAllySource = buffered.source;
+                    allySourceToWrite = buffered.source;
+                  }
+                }
+
+                const pdfWrite = await adapter.writeStream(allyTargetPath, allySourceToWrite, signal);
                 pendingAllySource = null;
-                courseUsedPaths.set(allyTargetPath.toLowerCase(), {
+                registerCourseUsedPath(allyTargetPath, {
                   sha256: pdfWrite.sha256,
                   key: allyOwnerKey,
+                  isAllyPdf: true,
+                  s3ObjectKey: null,
                 });
                 if (cand.entry.pdfUnification === 'pdf_pending') {
                   // Unify mode: the PDF is written and validated (%PDF-); swap out the temporary original.
@@ -2610,6 +3182,8 @@ export class SyncEngine {
                     remoteId: pdfWrite.remoteId,
                     bytesWritten: pdfWrite.bytesWritten,
                   });
+                  // Align Popup header, badge & notification with the course row when Phase B updates a pending deck
+                  progress.updatedFilesCount++;
                 } else {
                   await putJournalEntry({
                     ...cand.entry,
@@ -2721,7 +3295,12 @@ export class SyncEngine {
         }
       }
 
-      progress.status = progress.errorCount > 0 ? 'partial_error' : 'up_to_date';
+      progress.status =
+        progress.errorCount > 0
+          ? 'partial_error'
+          : mode === 'scan'
+            ? 'idle'
+            : 'up_to_date';
       progress.currentCourse = null;
       progress.currentStep =
         mode === 'scan'
@@ -2744,6 +3323,21 @@ export class SyncEngine {
       });
       emit();
       return progress;
+    } catch (err) {
+      if (isFsaaPermissionError(err)) {
+        progress.status = 'needs_folder_permission';
+        progress.currentCourse = null;
+        progress.finishedAt = Date.now();
+        progress.errorMessage = 'Local folder write permission was revoked. Re-authorize your folder in Settings.';
+        await appendSyncLog({
+          timestamp: Date.now(),
+          level: 'warn',
+          message: progress.errorMessage,
+        }).catch(() => {});
+        emit();
+        return progress;
+      }
+      throw err;
     } finally {
       if (mode === 'sync') {
         await adapter.endBatch?.();
