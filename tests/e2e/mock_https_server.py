@@ -119,10 +119,11 @@ class MockHttpsHandler(http.server.BaseHTTPRequestHandler):
         if host == "prod-eu-central-1.ally.ac":
             return self._handle_ally_get(parsed)
         if host == "ally-eu.s3.eu-central-1.amazonaws.com":
+            tag = os.path.basename(parsed.path) or "tagged.pdf"
             return self._send_bytes(
                 200,
-                PDF_SMALL + b"% Ally Tagged PDF\n",
-                {"Content-Type": "application/pdf", "Content-Disposition": 'attachment; filename="DeckA.pdf"'},
+                PDF_SMALL + f"% Ally Tagged PDF {tag}\n".encode("utf-8"),
+                {"Content-Type": "application/pdf", "Content-Disposition": f'attachment; filename="{tag}"'},
             )
         if host == "ucl-moodle.s3.eu-west-2.amazonaws.com":
             return self._handle_s3_moodle_get(parsed, qs, scenario)
@@ -512,7 +513,9 @@ class MockHttpsHandler(http.server.BaseHTTPRequestHandler):
             STATE["ally_polls"][key] = n
         if n == 1:
             return self._send_json(202, {"status": "InProgress"})
-        return self._send_json(200, {"url": "https://ally-eu.s3.eu-central-1.amazonaws.com/tagged.pdf"})
+        parts = [p for p in parsed.path.split("/") if p]
+        content_hash = parts[-2] if len(parts) >= 2 and parts[-1].lower() == "pdf" else "tagged"
+        return self._send_json(200, {"url": f"https://ally-eu.s3.eu-central-1.amazonaws.com/tagged/{content_hash}.pdf"})
 
     # --- Google Drive API v3 Handlers ---
 

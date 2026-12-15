@@ -25,6 +25,7 @@ export default defineConfig({
   define: {
     __ENABLE_GDRIVE__: JSON.stringify(true),
     __DEFAULT_PICKER_API_KEY__: JSON.stringify(''),
+    __DEFAULT_WEB_OAUTH_CLIENT_ID__: JSON.stringify(''),
   },
   server: {
     host: '0.0.0.0',

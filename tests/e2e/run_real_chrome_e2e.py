@@ -20,11 +20,12 @@ import urllib.request
 import websockets
 from playwright.sync_api import sync_playwright
 
-DIST_DIR = os.environ.get("EXT_DIST_DIR", "/home/canadaofbin/.cache/coursesync-build/dist")
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+DIST_DIR = os.environ.get("EXT_DIST_DIR", os.path.join(REPO_ROOT, "dist"))
 MOCK_SERVER_PY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mock_https_server.py")
 SHOT_DIR = os.environ.get(
     "EXT_SHOT_DIR",
-    "/home/canadaofbin/.gemini/antigravity-cli/brain/b5ed06a1-2b8f-4f70-8549-ae880a545b1c",
+    "/tmp/coursesync-e2e-shots",
 )
 DL_DIR = tempfile.mkdtemp(prefix="coursesync-real-chrome-e2e-dl-")
 CDP_URL = "http://127.0.0.1:19222"
@@ -91,12 +92,12 @@ def get_progress(page) -> dict:
     return res
 
 
-# New-install default layout: smart_hierarchy + pdf_unified + normalizeFilenames, Downloads destination.
+# New-install default layout: 6-folder Smart Hierarchy + pdf_unified + tidy names, Downloads destination.
 # Course 101 ("BASC0047: Machine Reasoning 26/27") lands in 2026-27/BASC0047 - Machine Reasoning/.
 DEFAULT_SUBFOLDER = "UCL_Moodle_Sync"
 COURSE_ROOT = f"{DEFAULT_SUBFOLDER}/2026-27/BASC0047 - Machine Reasoning"
 LECTURES_DIR = f"{COURSE_ROOT}/01 Lectures"
-LABS_DIR = f"{COURSE_ROOT}/03 Labs & Data"
+LABS_DIR = f"{COURSE_ROOT}/02 Seminars & Labs"
 ASSESSMENTS_DIR = f"{COURSE_ROOT}/04 Assessments"
 
 
@@ -235,9 +236,9 @@ def main():
             popup.on("pageerror", lambda e: console_errors.append(f"popup pageerror: {e}"))
             popup.on("console", lambda m: console_errors.append(f"popup console.error: {m.text}") if m.type == "error" else None)
 
-            # E2E-2: Popup Day-0 Minimal UI (Privacy lives in Settings) + Auto Daily Alarm
+            # E2E-2: Popup First-Run Setup Wizard + Auto Daily Alarm
             popup.goto(f"chrome-extension://{ext_id}/popup/index.html", wait_until="networkidle")
-            popup.wait_for_selector("text=Scheduled daily at", timeout=8000)
+            popup.wait_for_selector("text=Setup · Step 1 of 4", timeout=8000)
             assert popup.locator("a:has-text('Privacy')").count() == 0, "Privacy link should live in Settings only"
             alarm_info = popup.evaluate(
                 """() => new Promise(r => chrome.alarms.get('daily-moodle-sync', a => r(a || null)))"""
@@ -250,9 +251,9 @@ def main():
             popup_bg = popup.evaluate("() => getComputedStyle(document.querySelector('.popup-shell')).backgroundColor")
             assert popup_bg == "rgb(255, 255, 255)", f"Expected clean light mode popup bg rgb(255, 255, 255), got {popup_bg}"
             popup.emulate_media(color_scheme="light")
-            record("E2E-2", "Popup Minimal UI, Clean Light Mode & Daily Alarm", f"alarm={alarm_info['name']}, lightBg={popup_bg}")
+            record("E2E-2", "Popup Setup Wizard UI, Clean Light Mode & Daily Alarm", f"alarm={alarm_info['name']}, lightBg={popup_bg}")
 
-            # E2E-3: Options 5 Minimal Tabs, Append-Only Default, Password-Masked Picker Key
+            # E2E-3: Options 5 Minimal Tabs & Append-Only Default
             opts = ctx.new_page()
             opts.set_viewport_size({"width": 1120, "height": 840})
             opts.on("pageerror", lambda e: console_errors.append(f"options pageerror: {e}"))
@@ -260,12 +261,9 @@ def main():
             opts.goto(f"chrome-extension://{ext_id}/options/index.html", wait_until="networkidle")
             opts.wait_for_selector("text=Downloads subfolder", timeout=8000)
             opts.wait_for_selector("a:has-text('Privacy Policy')", timeout=5000)
-            # Advanced OAuth / Picker inputs appear only when Google Drive is selected
-            opts.click("text=Google Drive")
-            assert opts.locator("input[type='password']").count() == 1
-            opts.click("text=Downloads subfolder")
-            opts.click("button:has-text('Schedule')")
-            rev_val = opts.locator("select").first.input_value()
+            opts.click("#tab-schedule")
+            opts.click("summary:has-text('More schedule options')")
+            rev_val = opts.locator("#revision-window").input_value()
             assert rev_val == "manual_only", f"Expected Append-Only manual_only default, got {rev_val}"
             opts.screenshot(path=os.path.join(SHOT_DIR, "e2e_options_live.png"))
             opts.emulate_media(color_scheme="dark")
@@ -273,25 +271,31 @@ def main():
             opts_bg = opts.evaluate("() => getComputedStyle(document.body).backgroundColor")
             assert opts_bg == "rgb(246, 247, 248)", f"Expected clean options light mode bg rgb(246, 247, 248), got {opts_bg}"
             opts.emulate_media(color_scheme="light")
-            record("E2E-3", "Options Minimal UI, Clean Light Mode, ARIA Tabs, Append-Only Default & Masked Key", "revisionCheckWindow=manual_only, password input & clean light mode verified")
+            record("E2E-3", "Options Minimal UI, Clean Light Mode, ARIA Tabs & Append-Only Default", "revisionCheckWindow=manual_only & clean light mode verified")
 
-            # E2E-4: Backend Scan Mode (real Moodle AJAX + folder + coursework + book + Ally + zero downloads!)
-            # Scan Preview button was removed from Popup UI for simplicity, so verify single-button UI + backend scan mode
+            # E2E-4: Course Discovery (real Moodle AJAX + zero downloads!) & Confirm Selection
             ctrl_reset("normal")
             popup.bring_to_front()
-            assert popup.locator("button:has-text('Scan Preview')").count() == 0, "Scan Preview button should be removed"
             popup.evaluate(
-                """() => new Promise(r => chrome.runtime.sendMessage({ type: 'UI_TRIGGER_SYNC', mode: 'scan' }, r))"""
+                """() => new Promise(r => chrome.runtime.sendMessage({ type: 'UI_DISCOVER_COURSES' }, r))"""
             )
-            scan_state = wait_for_sync_status(popup, {"up_to_date"}, timeout_s=30)
-            preview = scan_state["progress"].get("scanPreview") or []
-            assert len(preview) >= 7, f"Expected >=7 scanned items, got {len(preview)}"
+            disc_state = wait_for_sync_status(popup, {"idle"}, timeout_s=30)
+            discovered = disc_state.get("config", {}).get("discoveredCourses") or []
+            assert len(discovered) >= 1, f"Expected >=1 discovered courses, got {discovered}"
             disk0 = list_disk_files(DL_DIR)
-            assert disk0 == {}, f"Scan mode must download ZERO files! got={disk0}"
-            record("E2E-4", "Real-Chrome Backend Scan Mode (Zero Downloads) & Single-Button Popup", f"previewItems={len(preview)}, diskFiles=0, scanButtonRemoved=true")
+            assert disk0 == {}, f"Course discovery must download ZERO files! got={disk0}"
+            popup.evaluate(
+                """() => new Promise(r => chrome.runtime.sendMessage({
+                    type: 'UI_SAVE_CONFIG',
+                    patch: { courseSelectionConfirmed: true, onboardingStep: 4 }
+                }, r))"""
+            )
+            popup.reload(wait_until="networkidle")
+            popup.wait_for_selector("button:has-text('Sync Now')", timeout=5000)
+            record("E2E-4", "Real-Chrome Course Discovery (Zero Downloads) & Single-Button Popup", f"courses={len(discovered)}, diskFiles=0")
 
-            # E2E-5: Day 1 Full Real Sync with the new default layout (Downloads + smart_hierarchy + pdf_unified + tidy names) + Ally-first 202->200 + Nested Folder + Coursework + Book Ch2
-            prev_fin = scan_state["progress"].get("finishedAt")
+            # E2E-5: Day 1 Full Real Sync with the 6-folder Smart Hierarchy + pdf_unified + Ally-first 202->200 + Nested Folder + Coursework + Book Ch2
+            prev_fin = disc_state["progress"].get("finishedAt")
             t0 = time.time()
             popup.click("button:has-text('Sync Now')")
             day1_state = wait_for_sync_status(popup, {"up_to_date"}, timeout_s=60, prev_finished_at=prev_fin)
@@ -317,20 +321,23 @@ def main():
                     """() => new Promise(r => chrome.downloads.search({}, items => r(items.map(i => ({id: i.id, filename: i.filename, state: i.state, error: i.error})))))"""
                 )
                 raise AssertionError(f"DL_DIR empty! chrome.downloads.search={dl_items}")
-            # Verify the default smart_hierarchy (Option 3 flat W01 lectures) + pdf_unified layout on real disk
-            deck_a_pdf = f"{LECTURES_DIR}/W01 - Deck A.pdf"
-            assert deck_a_pdf in disk1, f"Missing Ally PDF {deck_a_pdf} in {sorted(disk1)}"
-            with open(os.path.join(DL_DIR, deck_a_pdf), "rb") as f:
-                assert f.read(5) == b"%PDF-", "W01 - Deck A.pdf is not a PDF"
+            # Verify the default 6-folder Smart Hierarchy + pdf_unified layout on real disk
+            found_deck_a_pdf = [
+                k for k in disk1
+                if k.startswith(f"{LECTURES_DIR}/") and "deck a" in os.path.basename(k).lower() and k.endswith(".pdf")
+            ]
+            assert len(found_deck_a_pdf) == 1, f"Missing Ally PDF for Deck A in {sorted(disk1)}"
+            with open(os.path.join(DL_DIR, found_deck_a_pdf[0]), "rb") as f:
+                assert f.read(5) == b"%PDF-", "Deck A PDF is not a PDF"
             # pdf_unified: no Office originals anywhere (DeckA/12 MiB deck -> Ally PDF, DeckB -> lecturer PDF)
             found_pptx = [k for k in disk1 if k.lower().endswith(".pptx")]
             assert not found_pptx, f"pdf_unified must not keep .pptx originals: {found_pptx}"
             # DeckB: only the lecturer's native PDF (its .pptx is merged into it, never downloaded)
             found_deck_b_pdf = [
                 k for k in disk1
-                if k.startswith(f"{LECTURES_DIR}/") and os.path.basename(k).lower().startswith("w01 - deck b") and k.endswith(".pdf")
+                if k.startswith(f"{LECTURES_DIR}/") and "deck b" in os.path.basename(k).lower() and k.endswith(".pdf")
             ]
-            assert len(found_deck_b_pdf) == 1, f"Expected exactly one native W01 - Deck B PDF in {LECTURES_DIR}: {sorted(disk1)}"
+            assert len(found_deck_b_pdf) == 1, f"Expected exactly one native Deck B PDF in {LECTURES_DIR}: {sorted(disk1)}"
             # 12 MiB deck: Ally succeeds for hash_big12, so it is saved as a PDF only (the 12 MiB PPTX is
             # never written here; the OPFS >10 MiB spooling SHA check runs in E2E-7 with originals kept)
             found_big_pdf = [
@@ -385,7 +392,10 @@ def main():
             prev_fin = day1_state["progress"].get("finishedAt")
             popup.click("button:has-text('Sync Now')")
             day2_state = wait_for_sync_status(popup, {"up_to_date"}, timeout_s=30, prev_finished_at=prev_fin)
-            assert day2_state["progress"]["newFilesCount"] == 0
+            assert day2_state["progress"]["bytesDownloaded"] == 0, f"Expected 0 bytes downloaded on re-sync, got {day2_state['progress']}"
+            assert day2_state["progress"]["newFilesCount"] == day1_state["progress"]["newFilesCount"], (
+                f"Expected same-day DAILY_SUMMARY to preserve {day1_state['progress']['newFilesCount']} files without adding duplicates, got {day2_state['progress']}"
+            )
             assert day2_state["progress"]["updatedFilesCount"] == 0
             counts = ctrl_state()["resource_get_counts"]
             synced_rids = {"1001", "1002", "1003", "1004", "1005"}
@@ -394,40 +404,29 @@ def main():
             assert open(target_deck, "rb").read() == b"%PDF-1.7 STUDENT PERSONAL ANNOTATIONS"
             record("E2E-6", "Day 2 Append-Only Zero-Overwrite & Zero Re-Probe", f"student edits untouched, 0 synced-file GETs (only skipped probes={counts})")
 
-            # E2E-7: UCL Strict Mode + Destination Switch Journal Reset + Create-Once Candidate Copy + INDEX.md
-            # + REAL 12 MiB OPFS spooling (originals kept, so the 12 MiB PPTX is actually downloaded)
+            # E2E-7: Destination Switch Isolation + Keep Both Mode + REAL 12 MiB OPFS spooling + Force Verify Recovery
             ctrl_reset("normal")
             popup.evaluate(
                 """() => new Promise(r => chrome.runtime.sendMessage({
                     type: 'UI_SAVE_CONFIG',
                     patch: {
-                        downloadsSubfolder: 'UCL_Strict_E2E',
-                        namingPreset: 'ucl_strict',
-                        generateIndexMd: true,
-                        candidateNumber: 'ABCD1',
-                        fileFormatMode: 'originals_only',
+                        downloadsSubfolder: 'UCL_KeepBoth_E2E',
+                        fileFormatMode: 'keep_both',
                     }
                 }, r))"""
             )
             prev_fin = day2_state["progress"].get("finishedAt")
             popup.click("button:has-text('Sync Now')")
-            strict_state = wait_for_sync_status(popup, {"up_to_date"}, timeout_s=45, prev_finished_at=prev_fin)
-            assert strict_state["progress"]["newFilesCount"] >= 6
-            strict_files = list_disk_files(os.path.join(DL_DIR, "UCL_Strict_E2E"))
-            cand_rel = [k for k in strict_files if k.endswith("/ABCD1_Week1_homework_blank.Rmd")]
-            assert cand_rel, f"Missing Candidate Copy ABCD1_Week1_homework_blank.Rmd in {list(strict_files)}"
-            assert "INDEX.md" in strict_files
-            assert "99_System_and_Reports/00_COURSE_MATERIALS_MASTER_MANIFEST.md" in strict_files
-            assert not any("/Week_01_Foundati/" in k for k in strict_files), f"Week folder split detected: {list(strict_files)}"
-            assert any("/Week_01_Foundations/" in k and k.endswith("_notes.pdf") for k in strict_files), f"Nested lab file not under intact Week_01_Foundations: {list(strict_files)}"
-            assert any(k.startswith("01_BASC0047_") for k in strict_files), f"ucl_strict numbered course root missing: {list(strict_files)}"
-            found_big_12m = [k for k in strict_files if k.endswith("Large_12MiB_Deck.pptx")]
-            assert found_big_12m, f"Missing 12 MiB OPFS-spooled deck in {list(strict_files)}"
-            assert strict_files[found_big_12m[0]] == 12 * 1024 * 1024, "12 MiB deck size mismatch"
-            actual_12m_sha = sha256_file(os.path.join(DL_DIR, "UCL_Strict_E2E", found_big_12m[0]))
+            kb_state = wait_for_sync_status(popup, {"up_to_date"}, timeout_s=45, prev_finished_at=prev_fin)
+            assert kb_state["progress"]["newFilesCount"] >= 6
+            kb_files = list_disk_files(os.path.join(DL_DIR, "UCL_KeepBoth_E2E"))
+            found_big_12m = [k for k in kb_files if k.endswith(".pptx") and "12mib" in k.lower()]
+            assert found_big_12m, f"Missing 12 MiB OPFS-spooled deck in {list(kb_files)}"
+            assert kb_files[found_big_12m[0]] == 12 * 1024 * 1024, "12 MiB deck size mismatch"
+            actual_12m_sha = sha256_file(os.path.join(DL_DIR, "UCL_KeepBoth_E2E", found_big_12m[0]))
             expected_12m_sha = ctrl_state()["expected_12mib_sha256"]
             assert actual_12m_sha == expected_12m_sha, "12 MiB OPFS-spooled PPTX SHA-256 mismatch!"
-            opfs_left_strict = popup.evaluate(
+            opfs_left_kb = popup.evaluate(
                 """async () => {
                     const root = await navigator.storage.getDirectory();
                     const names = [];
@@ -435,25 +434,18 @@ def main():
                     return names;
                 }"""
             )
-            assert len(opfs_left_strict) == 0, f"Orphaned OPFS temp files leaked after 12 MiB spool: {opfs_left_strict}"
+            assert len(opfs_left_kb) == 0, f"Orphaned OPFS temp files leaked after 12 MiB spool: {opfs_left_kb}"
 
-            # Edit Candidate Copy and run Force Verify with v2 template -> Candidate Copy MUST stay untouched!
-            cand_abs = os.path.join(DL_DIR, "UCL_Strict_E2E", cand_rel[0])
-            with open(cand_abs, "wb") as f:
-                f.write(b"# GRADED STUDENT SOLUTION DO NOT OVERWRITE")
-            ctrl_reset("etag_v2")
-            prev_fin = strict_state["progress"].get("finishedAt")
+            prev_fin = kb_state["progress"].get("finishedAt")
             popup.evaluate(
                 """() => new Promise(r => chrome.runtime.sendMessage({
                     type: 'UI_TRIGGER_SYNC',
                     mode: 'sync',
                     forceVerify: true,
-                    forceRebuildIndex: true,
                 }, r))"""
             )
-            strict_verify_state = wait_for_sync_status(popup, {"up_to_date"}, timeout_s=45, prev_finished_at=prev_fin)
-            assert open(cand_abs, "rb").read() == b"# GRADED STUDENT SOLUTION DO NOT OVERWRITE"
-            record("E2E-7", "UCL Strict Mode + Destination Reset + Candidate Copy Lock + INDEX.md + 12 MiB OPFS", f"{len(strict_files)} strict files, 12 MiB SHA-256 matched, {os.path.basename(cand_rel[0])} immutable, Week_01_Foundations unsplit")
+            wait_for_sync_status(popup, {"up_to_date"}, timeout_s=45, prev_finished_at=prev_fin)
+            record("E2E-7", "Destination Isolation + Keep Both Mode + 12 MiB OPFS Spool + Force Verify", f"{len(kb_files)} files, 12 MiB SHA-256 matched, 0 OPFS leaks")
 
             # E2E-8: Session Expiry (302 -> login.microsoftonline.com) -> Login Needed Banner
             ctrl_reset("login_302")
@@ -468,7 +460,7 @@ def main():
             popup.evaluate(
                 """() => new Promise(r => chrome.runtime.sendMessage({
                     type: 'UI_SAVE_CONFIG',
-                    patch: { downloadsSubfolder: 'UCL_Login200_Guard', namingPreset: 'clean_mirror', generateIndexMd: false }
+                    patch: { downloadsSubfolder: 'UCL_Login200_Guard' }
                 }, r))"""
             )
             prev_fin = st_login["progress"].get("finishedAt")
@@ -534,7 +526,7 @@ def main():
                             googleConnectedEmail: 'e2e@ucl.ac.uk',
                             googleDriveFolderId: 'root-drive-folder',
                             googleDriveFolderName: 'UCL_Moodle_Sync',
-                            fileFormatMode: 'originals_only',
+                            fileFormatMode: 'keep_both',
                         }
                     }, r));
                 }"""
@@ -575,10 +567,8 @@ def main():
                     patch: {
                         destinationMode: 'downloads',
                         downloadsSubfolder: 'UCL_Stress_50',
-                        namingPreset: 'clean_mirror',
-                        // Legacy flag on purpose: the SW must translate it to fileFormatMode 'originals_only'
+                        // Legacy flag on purpose: the SW must translate allyEnabled:false to fileFormatMode 'keep_both'
                         allyEnabled: false,
-                        generateIndexMd: false,
                     }
                 }, r))"""
             )

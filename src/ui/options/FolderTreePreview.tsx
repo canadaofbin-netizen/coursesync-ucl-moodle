@@ -6,7 +6,7 @@ import {
   MAX_LOCAL_RELATIVE_PATH_LENGTH,
   MAX_LOCAL_SEGMENT_LENGTH,
 } from '../../shared/constants';
-import { buildCourseRootFolder, organizeItemPath } from '../../core/fileOrganizer';
+import { organizeItemPath } from '../../core/fileOrganizer';
 import { mustKeepOriginalFilename } from '../../core/filenameNormalizer';
 import { clampCourseRootFolder } from '../../core/filenameResolver';
 import { buildSmartCourseRoot, smartCourseSegmentMaxFor } from '../../core/smartHierarchy';
@@ -14,10 +14,7 @@ import { downloadsMaxRelativePathLength, safeRootSubfolder } from '../../storage
 import type { DestinationMode, DiscoveredCourse, DiscoveredItem, SyncConfig } from '../../shared/types';
 
 /** Config fields that shape the preview (everything else is ignored). */
-export type PreviewConfig = Pick<
-  SyncConfig,
-  'namingPreset' | 'fileFormatMode' | 'normalizeFilenames' | 'yearGrouping' | 'readingsLayout'
-> &
+export type PreviewConfig = Pick<SyncConfig, 'fileFormatMode'> &
   Partial<
     Pick<
       SyncConfig,
@@ -25,7 +22,6 @@ export type PreviewConfig = Pick<
       | 'downloadsSubfolder'
       | 'fsaaFolderName'
       | 'googleDriveFolderName'
-      | 'generateIndexMd'
       | 'includeAssignmentFeedback'
     >
   >;
@@ -50,7 +46,7 @@ export function previewPathLimits(
   }
 }
 
-export type PreviewFileKind = 'original' | 'ally_pdf' | 'index';
+export type PreviewFileKind = 'original' | 'ally_pdf';
 
 export interface PreviewFile {
   path: string;
@@ -158,30 +154,18 @@ export const PREVIEW_SAMPLE_ITEMS: SampleItem[] = [
  * Throws if the organizer throws (the component catches it and shows a fallback).
  */
 export function buildFolderPreviewPaths(cfg: PreviewConfig, nowMs = Date.now()): PreviewFile[] {
-  const preset = cfg.namingPreset;
   const keepBoth = cfg.fileFormatMode === 'keep_both';
   const { maxRelativePathLength, maxSegmentLength } = previewPathLimits(cfg.destinationMode, cfg.downloadsSubfolder);
-  // Same switches as syncEngine: feedback is only fetched when enabled; INDEX.md for ucl_strict or when enabled
   const includeFeedback = cfg.includeAssignmentFeedback ?? false;
-  const writesIndex = Boolean(cfg.generateIndexMd) || preset === 'ucl_strict';
   const roots = new Map<number, string>();
-  let creditIdx = 0;
-  let supportIdx = 0;
   for (const course of PREVIEW_SAMPLE_COURSES) {
-    const cat = course.categoryType;
-    if (cat === 'credit') creditIdx++;
-    else supportIdx++;
-    const rawRoot =
-      preset === 'smart_hierarchy'
-        ? buildSmartCourseRoot({
-            course,
-            effectiveCategory: cat,
-            yearGrouping: cfg.yearGrouping,
-            pref: undefined,
-            nowMs,
-            maxCourseSegmentLength: smartCourseSegmentMaxFor(maxRelativePathLength),
-          })
-        : buildCourseRootFolder(course, preset, creditIdx, supportIdx, cat);
+    const rawRoot = buildSmartCourseRoot({
+      course,
+      effectiveCategory: course.categoryType,
+      pref: undefined,
+      nowMs,
+      maxCourseSegmentLength: smartCourseSegmentMaxFor(maxRelativePathLength),
+    });
     roots.set(
       course.id,
       clampCourseRootFolder(rawRoot, maxRelativePathLength, maxSegmentLength)
@@ -197,22 +181,17 @@ export function buildFolderPreviewPaths(cfg: PreviewConfig, nowMs = Date.now()):
       courseRootFolder: roots.get(course.id)!,
       item,
       resolvedFilename: filename,
-      preset,
-      candidateNumber: '',
       allyAlwaysKeepCopy: keepBoth,
       maxRelativePathLength,
       maxSegmentLength,
       effectiveCategory: course.categoryType,
-      normalizeFilenames: preset !== 'ucl_strict' && cfg.normalizeFilenames,
-      readingsLayout: cfg.readingsLayout,
     });
-    // Mirrors syncEngine.isPdfUnificationCandidate: templates, candidate copies and keep-original files stay as-is
+    // Mirrors syncEngine.isPdfUnificationCandidate: templates and keep-original files stay as-is
     const convertible =
       Boolean(plan.allyPdfRelativePath) &&
       !plan.isHomeworkBlankTemplate &&
-      !plan.candidateCopyRelativePath &&
       !mustKeepOriginalFilename(filename, item.activityName);
-    if (!convertible || cfg.fileFormatMode === 'originals_only') {
+    if (!convertible) {
       out.push({ path: plan.relativePath, kind: 'original' });
     } else if (cfg.fileFormatMode === 'keep_both') {
       out.push({ path: plan.relativePath, kind: 'original' });
@@ -220,11 +199,6 @@ export function buildFolderPreviewPaths(cfg: PreviewConfig, nowMs = Date.now()):
     } else {
       out.push({ path: plan.allyPdfRelativePath!, kind: 'ally_pdf' });
     }
-  }
-  if (writesIndex) {
-    for (const root of roots.values()) out.push({ path: `${root}/INDEX.md`, kind: 'index' });
-    out.push({ path: 'INDEX.md', kind: 'index' });
-    out.push({ path: '99_System_and_Reports/00_COURSE_MATERIALS_MASTER_MANIFEST.md', kind: 'index' });
   }
   return out;
 }
@@ -323,30 +297,20 @@ function rootLabel(cfg: PreviewConfig): string {
 
 export const FolderTreePreview: React.FC<{ config: PreviewConfig }> = ({ config }) => {
   const {
-    namingPreset,
     fileFormatMode,
-    normalizeFilenames,
-    yearGrouping,
-    readingsLayout,
     destinationMode,
     downloadsSubfolder,
     fsaaFolderName,
     googleDriveFolderName,
-    generateIndexMd,
     includeAssignmentFeedback,
   } = config;
 
   const result = useMemo(() => {
     try {
       const files = buildFolderPreviewPaths({
-        namingPreset,
         fileFormatMode,
-        normalizeFilenames,
-        yearGrouping,
-        readingsLayout,
         destinationMode,
         downloadsSubfolder,
-        generateIndexMd,
         includeAssignmentFeedback,
       });
       return { tree: buildTree(files), error: null as string | null };
@@ -354,23 +318,14 @@ export const FolderTreePreview: React.FC<{ config: PreviewConfig }> = ({ config 
       return { tree: null, error: err instanceof Error ? err.message : String(err) };
     }
   }, [
-    namingPreset,
     fileFormatMode,
-    normalizeFilenames,
-    yearGrouping,
-    readingsLayout,
     destinationMode,
     downloadsSubfolder,
-    generateIndexMd,
     includeAssignmentFeedback,
   ]);
 
   const label = rootLabel({
-    namingPreset,
     fileFormatMode,
-    normalizeFilenames,
-    yearGrouping,
-    readingsLayout,
     destinationMode,
     downloadsSubfolder,
     fsaaFolderName,

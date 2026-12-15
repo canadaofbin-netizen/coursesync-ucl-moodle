@@ -5,7 +5,11 @@ import type {
   MoodleBridgeEnsureResponse,
   MoodleRedirectResolveResponse,
 } from '../shared/types';
-import { SyncAuthError } from '../core/sessionDetector';
+import {
+  BridgeTabDisconnectedError,
+  ExternalRedirectError,
+  SyncAuthError,
+} from '../core/sessionDetector';
 
 const PORT_CONNECT_TIMEOUT_MS = 12_000;
 const REDIRECT_CACHE_TTL_MS = 10 * 60_000;
@@ -31,6 +35,7 @@ interface PendingBridgeRequest {
   rejectHead: (err: unknown) => void;
   headSettled: boolean;
   enqueue?: (chunk: Uint8Array) => void;
+  flushQueue?: () => void;
   closeStream?: () => void;
   errorStream?: (err: unknown) => void;
   cleanupAbort?: () => void;
@@ -180,9 +185,11 @@ export function createMoodleBridgeSession(deps: MoodleBridgeDeps = {}): MoodleBr
   let connectingPromise: Promise<chrome.runtime.Port> | null = null;
   let closed = false;
   let reqSeq = 0;
+  let proactiveRedirectResolveDisabled = false;
 
   const pending = new Map<string, PendingBridgeRequest>();
   const resolvedRedirectCache = new Map<string, { finalUrl: string; expiresAt: number }>();
+  const sameOriginDirectUrls = new Set<string>();
 
   function getCachedRedirectUrl(url: string): string | null {
     const hit = resolvedRedirectCache.get(url);
@@ -252,6 +259,19 @@ export function createMoodleBridgeSession(deps: MoodleBridgeDeps = {}): MoodleBr
         authErrorMessage(resolved.reason, resolved.error)
       );
     }
+    if (resolved.error === 'EXTERNAL_REDIRECT') {
+      throw new ExternalRedirectError(resolved.finalUrl || url);
+    }
+    if (resolved.error === 'NO_CROSS_ORIGIN_REDIRECT') {
+      if (sameOriginDirectUrls.size >= REDIRECT_CACHE_MAX_ENTRIES) {
+        const oldest = sameOriginDirectUrls.values().next().value;
+        if (oldest !== undefined) sameOriginDirectUrls.delete(oldest);
+      }
+      sameOriginDirectUrls.add(url);
+    } else if (resolved.error === 'TIMEOUT' || /USER_CANCELED/i.test(resolved.error ?? '')) {
+      // Circuit-break proactive chrome.downloads probes if a Save-As dialog or download manager blocked them.
+      proactiveRedirectResolveDisabled = true;
+    }
     return null;
   }
 
@@ -294,40 +314,81 @@ export function createMoodleBridgeSession(deps: MoodleBridgeDeps = {}): MoodleBr
       const isNullBodyStatus = msg.status === 204 || msg.status === 205 || msg.status === 304;
       let bodyStream: ReadableStream<Uint8Array> | null = null;
       if (!isNullBodyStatus) {
-        bodyStream = new ReadableStream<Uint8Array>({
-          start(controller) {
-            entry.enqueue = (chunk) => {
+        const queuedChunks: Uint8Array[] = [];
+        let streamClosed = false;
+        const sendPull = () => {
+          if (streamClosed) return;
+          try {
+            activePort?.postMessage({ type: 'PULL', reqId: msg.reqId });
+          } catch {
+            // Port already disconnected
+          }
+        };
+        bodyStream = new ReadableStream<Uint8Array>(
+          {
+            start(controller) {
+              const flushQueue = () => {
+                try {
+                  while (queuedChunks.length > 0 && (controller.desiredSize ?? 1) > 0) {
+                    const next = queuedChunks.shift()!;
+                    controller.enqueue(next);
+                    sendPull();
+                  }
+                  if (streamClosed && queuedChunks.length === 0) {
+                    controller.close();
+                  }
+                } catch {
+                  // Stream already closed/cancelled
+                }
+              };
+              entry.flushQueue = flushQueue;
+              entry.enqueue = (chunk) => {
+                try {
+                  if (queuedChunks.length === 0 && (controller.desiredSize ?? 1) > 0) {
+                    controller.enqueue(chunk);
+                    sendPull();
+                  } else {
+                    queuedChunks.push(chunk);
+                  }
+                } catch {
+                  // Stream already closed/cancelled
+                }
+              };
+              entry.closeStream = () => {
+                streamClosed = true;
+                if (queuedChunks.length === 0) {
+                  try {
+                    controller.close();
+                  } catch {
+                    // Already closed
+                  }
+                }
+              };
+              entry.errorStream = (err) => {
+                queuedChunks.length = 0;
+                try {
+                  controller.error(err);
+                } catch {
+                  // Already errored/closed
+                }
+              };
+            },
+            pull() {
+              entry.flushQueue?.();
+            },
+            cancel() {
+              queuedChunks.length = 0;
+              pending.delete(msg.reqId);
+              entry.cleanupAbort?.();
               try {
-                controller.enqueue(chunk);
+                activePort?.postMessage({ type: 'ABORT', reqId: msg.reqId });
               } catch {
-                // Stream already closed/cancelled
+                // Port already disconnected
               }
-            };
-            entry.closeStream = () => {
-              try {
-                controller.close();
-              } catch {
-                // Already closed
-              }
-            };
-            entry.errorStream = (err) => {
-              try {
-                controller.error(err);
-              } catch {
-                // Already errored/closed
-              }
-            };
+            },
           },
-          cancel() {
-            pending.delete(msg.reqId);
-            entry.cleanupAbort?.();
-            try {
-              activePort?.postMessage({ type: 'ABORT', reqId: msg.reqId });
-            } catch {
-              // Port already disconnected
-            }
-          },
-        });
+          new CountQueuingStrategy({ highWaterMark: 2 })
+        );
       }
 
       const resp = new Response(bodyStream, {
@@ -469,7 +530,7 @@ export function createMoodleBridgeSession(deps: MoodleBridgeDeps = {}): MoodleBr
         if (activePort === port) {
           activePort = null;
         }
-        failAllPending(new TypeError('UCL Moodle bridge tab disconnected'));
+        failAllPending(new BridgeTabDisconnectedError());
       });
       activePort = port;
       return port;
@@ -573,7 +634,12 @@ export function createMoodleBridgeSession(deps: MoodleBridgeDeps = {}): MoodleBr
     }
 
     let triedRedirectResolve = false;
-    if (canResolveRedirect && isLikelyMoodleRedirectDownloadUrl(url)) {
+    if (
+      canResolveRedirect &&
+      !proactiveRedirectResolveDisabled &&
+      !sameOriginDirectUrls.has(url) &&
+      isLikelyMoodleRedirectDownloadUrl(url)
+    ) {
       triedRedirectResolve = true;
       const redirectedResp = await tryResolveCrossOriginRedirect(url, method, redirect, signal);
       if (redirectedResp) {
@@ -592,12 +658,16 @@ export function createMoodleBridgeSession(deps: MoodleBridgeDeps = {}): MoodleBr
     try {
       return await portFetch(url, method, headers, body, credentials, redirect, signal);
     } catch (err) {
+      if (err instanceof BridgeTabDisconnectedError && !closed && !signal?.aborted) {
+        return await portFetch(url, method, headers, body, credentials, redirect, signal);
+      }
       // Cross-origin redirect from a Moodle download URL (e.g. objectfs -> S3 without CORS headers)
       // rejects MAIN-world fetch with TypeError; resolve the final S3 URL via SW and stream directly.
       if (
         !triedRedirectResolve &&
         canResolveRedirect &&
         err instanceof TypeError &&
+        !(err instanceof BridgeTabDisconnectedError) &&
         !signal?.aborted
       ) {
         const redirectedResp = await tryResolveCrossOriginRedirect(url, method, redirect, signal);
@@ -613,6 +683,7 @@ export function createMoodleBridgeSession(deps: MoodleBridgeDeps = {}): MoodleBr
     if (closed) return;
     closed = true;
     resolvedRedirectCache.clear();
+    sameOriginDirectUrls.clear();
     const port = activePort;
     activePort = null;
     if (port) {

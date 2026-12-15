@@ -7,12 +7,11 @@ vi.mock('../../src/core/smartHierarchy', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/core/smartHierarchy')>();
   return {
     ...actual,
-    buildSmartCourseRoot: vi.fn(() => {
-      throw new Error('not implemented');
-    }),
+    buildSmartCourseRoot: vi.fn(actual.buildSmartCourseRoot),
   };
 });
 
+import { buildSmartCourseRoot } from '../../src/core/smartHierarchy';
 import { FolderTreePreview } from '../../src/ui/options/FolderTreePreview';
 
 describe('FolderTreePreview', () => {
@@ -34,16 +33,19 @@ describe('FolderTreePreview', () => {
   });
 
   it('falls back to a short message when the organizer throws', async () => {
+    vi.mocked(buildSmartCourseRoot).mockImplementationOnce(() => {
+      throw new Error('not implemented');
+    });
     await act(async () => {
-      root.render(<FolderTreePreview config={{ ...DEFAULT_CONFIG, namingPreset: 'smart_hierarchy' }} />);
+      root.render(<FolderTreePreview config={{ ...DEFAULT_CONFIG }} />);
     });
     expect(container.querySelector('[role="tree"]')).toBeNull();
     expect(container.textContent).toContain('Preview unavailable');
   });
 
-  it('still renders legacy presets (which do not use the smart builder) as an accessible tree', async () => {
+  it('renders the 6-folder Smart Hierarchy as an accessible tree', async () => {
     await act(async () => {
-      root.render(<FolderTreePreview config={{ ...DEFAULT_CONFIG, namingPreset: 'clean_mirror' }} />);
+      root.render(<FolderTreePreview config={{ ...DEFAULT_CONFIG }} />);
     });
     const tree = container.querySelector('[role="tree"]');
     expect(tree?.getAttribute('aria-label')).toBe('Folder structure preview');
@@ -51,24 +53,20 @@ describe('FolderTreePreview', () => {
     expect(container.textContent).toContain('UCL_Moodle_Sync');
   });
 
-  it('reflects destination root label, INDEX.md and feedback switches', async () => {
+  it('reflects destination root label and feedback switches', async () => {
     await act(async () => {
       root.render(
         <FolderTreePreview
           config={{
             ...DEFAULT_CONFIG,
-            namingPreset: 'clean_mirror',
             destinationMode: 'local_fsaa',
             fsaaFolderName: null,
-            generateIndexMd: true,
             includeAssignmentFeedback: false,
           }}
         />
       );
     });
     expect(container.textContent).toContain('Selected local folder');
-    expect(container.textContent).toContain('INDEX.md');
-    expect(container.textContent).toContain('00_COURSE_MATERIALS_MASTER_MANIFEST.md');
     expect(container.textContent).not.toContain('Feedback');
     expect(container.textContent).toContain('Student Handbook.pdf');
 
@@ -77,17 +75,14 @@ describe('FolderTreePreview', () => {
         <FolderTreePreview
           config={{
             ...DEFAULT_CONFIG,
-            namingPreset: 'clean_mirror',
             destinationMode: 'google_drive',
             googleDriveFolderName: null,
-            generateIndexMd: false,
             includeAssignmentFeedback: true,
           }}
         />
       );
     });
     expect(container.textContent).toContain('Google Drive folder');
-    expect(container.textContent).not.toContain('INDEX.md');
     expect(container.textContent).toContain('Feedback');
   });
 });

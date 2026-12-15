@@ -6,7 +6,10 @@ import {
   INITIAL_PROGRESS,
   STORAGE_KEYS,
 } from '../../shared/constants';
+import { isCourseEnabledByConfig } from '../../shared/configMigration';
+import { computeDestinationKey, normalizeCourseFileRefs } from '../../shared/destinationKey';
 import { sendUiMessage } from '../../shared/messaging';
+import { safeRootSubfolder } from '../../storage/downloadsAdapter';
 import type {
   CoursePreference,
   CourseSyncSummary,
@@ -14,6 +17,8 @@ import type {
   DiscoveredCourse,
   SyncConfig,
   SyncProgressState,
+  SyncedFileRef,
+  UiOpenFileResponse,
   UiTriggerResponse,
 } from '../../shared/types';
 
@@ -27,12 +32,16 @@ const STEP_LABELS: Record<OnboardingStep, string> = {
 };
 
 function sanitizeSubfolderDraft(raw: string): string {
-  return raw
+  const hasValidSegment = raw
     .replace(/\\/g, '/')
     .split('/')
-    .map((seg) => seg.trim().replace(/[<>:"|?*\x00-\x1f]/g, '_'))
-    .filter((seg) => seg.length > 0 && seg !== '.' && seg !== '..')
-    .join('/');
+    .some((seg) => {
+      const trimmed = seg.trim();
+      if (!trimmed || trimmed === '.' || trimmed === '..') return false;
+      return trimmed.replace(/\.+$/g, '').length > 0;
+    });
+  if (!hasValidSegment) return '';
+  return safeRootSubfolder(raw);
 }
 
 function describeScheduleSummary(config: SyncConfig): string {
@@ -86,20 +95,23 @@ function deriveCourseSummaries(progress: SyncProgressState): CourseSyncSummary[]
     });
   }
   if (!progress.recentFiles.length) return [];
-  const grouped = new Map<string, string[]>();
+  const grouped = new Map<string, SyncedFileRef[]>();
   for (const f of progress.recentFiles) {
     const codeMatch = f.path.match(/\b([A-Z]{3,5}\d{3,4}[A-Z]?|[A-Z]{3,5}TUT\d+)\b/);
     const key = codeMatch ? codeMatch[1] : f.path.split('/').filter(Boolean)[0] ?? 'Synced';
     const list = grouped.get(key) ?? [];
-    if (!list.includes(f.path)) list.push(f.path);
+    if (!list.some((r) => r.path === f.path)) {
+      list.push(f.remoteId ? { path: f.path, remoteId: f.remoteId } : { path: f.path });
+    }
     grouped.set(key, list);
   }
-  return Array.from(grouped.entries()).map(([code, files], idx) => ({
+  return Array.from(grouped.entries()).map(([code, refs], idx) => ({
     courseId: -(idx + 1),
     courseCode: code,
     courseTitle: code,
-    newFilesCount: files.length,
-    files,
+    newFilesCount: refs.length,
+    files: refs.map((r) => r.path),
+    fileRefs: refs,
   }));
 }
 
@@ -113,18 +125,13 @@ function getBrandIconUrl(): string | null {
   }
 }
 
-function renderStatusBadge(status: SyncProgressState['status']) {
+function renderStatusBadge(status: SyncProgressState['status'], mode?: SyncProgressState['mode']) {
   switch (status) {
     case 'running':
       return (
         <span className="badge badge-running" role="status">
-          <Loader2 size={11} className="spin" aria-hidden="true" /> Syncing
-        </span>
-      );
-    case 'scanning':
-      return (
-        <span className="badge badge-running" role="status">
-          <Loader2 size={11} className="spin" aria-hidden="true" /> Scanning
+          <Loader2 size={11} className="spin" aria-hidden="true" />{' '}
+          {mode === 'discover' ? 'Scanning' : 'Syncing'}
         </span>
       );
     case 'up_to_date':
@@ -194,19 +201,22 @@ export const PopupApp: React.FC = () => {
   const [hydrated, setHydrated] = useState(false);
   const [busy, setBusy] = useState(false);
   const [expandedCourseId, setExpandedCourseId] = useState<number | null>(null);
-  const [notice, setNotice] = useState<{ kind: 'warn' | 'danger'; text: string } | null>(null);
+  const [notice, setNotice] = useState<{ kind: 'info' | 'warn' | 'danger'; text: string } | null>(null);
   const [selectedCourseIds, setSelectedCourseIds] = useState<Set<number>>(() => new Set());
   const [wizardStep, setWizardStep] = useState<OnboardingStep>(1);
   const [subfolderDraft, setSubfolderDraft] = useState<string>(DEFAULT_CONFIG.downloadsSubfolder);
   const [dailyTimeDraft, setDailyTimeDraft] = useState<string>(DEFAULT_CONFIG.dailyTime);
   const initializedCoursesKeyRef = useRef<string>('');
   const hydratedStepRef = useRef(false);
+  const subfolderDirtyRef = useRef(false);
+  const dailyTimeDirtyRef = useRef(false);
   const configReqRef = useRef(0);
   const progressReqRef = useRef(0);
   const [isOnline, setIsOnline] = useState<boolean>(
     typeof navigator === 'undefined' ? true : navigator.onLine
   );
 
+  const isGDriveEnabled = typeof __ENABLE_GDRIVE__ === 'undefined' ? true : __ENABLE_GDRIVE__;
   const brandIconUrl = getBrandIconUrl();
 
   const refresh = useCallback(async () => {
@@ -218,15 +228,28 @@ export const PopupApp: React.FC = () => {
         if (res?.config) {
           const nextCfg = res.config;
           setConfig(nextCfg);
-          setSubfolderDraft(nextCfg.downloadsSubfolder);
-          setDailyTimeDraft(nextCfg.dailyTime);
+          if (!subfolderDirtyRef.current) {
+            setSubfolderDraft(nextCfg.downloadsSubfolder);
+          }
+          if (!dailyTimeDirtyRef.current) {
+            setDailyTimeDraft(nextCfg.dailyTime);
+          }
           if (!nextCfg.courseSelectionConfirmed) {
             const persistedStep = nextCfg.onboardingStep ?? 1;
+            const destReady =
+              nextCfg.destinationMode === 'downloads' ||
+              (nextCfg.destinationMode === 'local_fsaa' && Boolean(nextCfg.fsaaFolderName)) ||
+              (nextCfg.destinationMode === 'google_drive' &&
+                nextCfg.googleConnected &&
+                Boolean(nextCfg.googleDriveFolderId));
+            const safeStep: OnboardingStep = !destReady
+              ? 1
+              : persistedStep === 4 && nextCfg.discoveredCourses.length === 0
+                ? 3
+                : persistedStep;
             if (!hydratedStepRef.current) {
               hydratedStepRef.current = true;
-              setWizardStep(
-                nextCfg.discoveredCourses.length > 0 && persistedStep < 3 ? 3 : persistedStep
-              );
+              setWizardStep(safeStep);
             } else if (persistedStep === 1 && nextCfg.discoveredCourses.length === 0) {
               // Reset wizard cleanly when user restarts Day-0 setup (e.g. demo scenario or reset)
               setWizardStep(1);
@@ -245,7 +268,7 @@ export const PopupApp: React.FC = () => {
     }
   }, []);
 
-  const isRunning = progress.status === 'running' || progress.status === 'scanning';
+  const isRunning = progress.status === 'running';
 
   useEffect(() => {
     void refresh();
@@ -294,12 +317,26 @@ export const PopupApp: React.FC = () => {
     }
     if (initializedCoursesKeyRef.current === discoveredKey) return;
     initializedCoursesKeyRef.current = discoveredKey;
+    const validIds = new Set(config.discoveredCourses.map((c) => c.id));
+    if (Array.isArray(config.onboardingSelectedCourseIds)) {
+      const restored = new Set<number>();
+      for (const id of config.onboardingSelectedCourseIds) {
+        if (validIds.has(id)) restored.add(id);
+      }
+      setSelectedCourseIds(restored);
+      return;
+    }
     const initial = new Set<number>();
     for (const c of config.discoveredCourses) {
       if (isActiveCreditCourse(c)) initial.add(c.id);
     }
     setSelectedCourseIds(initial);
-  }, [config.courseSelectionConfirmed, config.discoveredCourses, discoveredKey]);
+  }, [
+    config.courseSelectionConfirmed,
+    config.discoveredCourses,
+    config.onboardingSelectedCourseIds,
+    discoveredKey,
+  ]);
 
   const pct =
     progress.totalItems > 0
@@ -343,13 +380,28 @@ export const PopupApp: React.FC = () => {
     }
   };
 
+  const persistDraftCourseSelection = (nextSet: Set<number>) => {
+    const ids = [...nextSet];
+    setConfig((prev) => ({ ...prev, onboardingSelectedCourseIds: ids }));
+    void sendUiMessage<{ ok?: boolean; config?: SyncConfig }>({
+      type: 'UI_SAVE_CONFIG',
+      patch: { onboardingSelectedCourseIds: ids },
+    })
+      .then((res) => {
+        if (res?.config) {
+          configReqRef.current++;
+          setConfig(res.config);
+        }
+      })
+      .catch(() => {});
+  };
+
   const toggleDraftCourse = (courseId: number, checked: boolean) => {
-    setSelectedCourseIds((prev) => {
-      const next = new Set(prev);
-      if (checked) next.add(courseId);
-      else next.delete(courseId);
-      return next;
-    });
+    const next = new Set(selectedCourseIds);
+    if (checked) next.add(courseId);
+    else next.delete(courseId);
+    setSelectedCourseIds(next);
+    persistDraftCourseSelection(next);
   };
 
   const selectActiveDraftCourses = () => {
@@ -358,10 +410,13 @@ export const PopupApp: React.FC = () => {
       if (isActiveCreditCourse(c)) next.add(c.id);
     }
     setSelectedCourseIds(next);
+    persistDraftCourseSelection(next);
   };
 
   const clearDraftCourses = () => {
-    setSelectedCourseIds(new Set());
+    const next = new Set<number>();
+    setSelectedCourseIds(next);
+    persistDraftCourseSelection(next);
   };
 
   const saveConfigPatch = async (patch: Partial<SyncConfig>): Promise<boolean> => {
@@ -379,9 +434,11 @@ export const PopupApp: React.FC = () => {
         configReqRef.current++;
         setConfig(res.config);
         if (patch.downloadsSubfolder !== undefined) {
+          subfolderDirtyRef.current = false;
           setSubfolderDraft(res.config.downloadsSubfolder);
         }
         if (patch.dailyTime !== undefined) {
+          dailyTimeDirtyRef.current = false;
           setDailyTimeDraft(res.config.dailyTime);
         }
       }
@@ -501,6 +558,56 @@ export const PopupApp: React.FC = () => {
     await sendUiMessage({ type: 'UI_OPEN_DESTINATION' });
   };
 
+  const handleOpenFile = async (ref: SyncedFileRef) => {
+    setNotice(null);
+    try {
+      const res = await sendUiMessage<UiOpenFileResponse>({
+        type: 'UI_OPEN_FILE',
+        path: ref.path,
+        remoteId: ref.remoteId,
+      });
+      if (!res?.ok) {
+        setNotice({ kind: 'warn', text: res?.error ?? 'Could not open this file.' });
+        return;
+      }
+      if (res.action === 'fsaa_local_only') {
+        const displayPath = res.displayPath || ref.path;
+        let copied = false;
+        try {
+          if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(displayPath);
+            copied = true;
+          }
+        } catch {
+          copied = false;
+        }
+        setNotice({
+          kind: 'info',
+          text: copied
+            ? `Copied path: ${displayPath}`
+            : `Saved in your folder at: ${displayPath}`,
+        });
+        return;
+      }
+      if (res.message) {
+        setNotice({ kind: 'info', text: res.message });
+      }
+    } catch (err) {
+      setNotice({ kind: 'warn', text: `Could not open file: ${String(err)}` });
+    }
+  };
+
+  const fileActionTooltip = (relPath: string): string => {
+    if (config.destinationMode === 'google_drive') {
+      return `Open in Google Drive: ${relPath}`;
+    }
+    if (config.destinationMode === 'local_fsaa') {
+      const full = config.fsaaFolderName ? `${config.fsaaFolderName}/${relPath}` : relPath;
+      return `Copy file path: ${full}`;
+    }
+    return `Show in folder: ${relPath}`;
+  };
+
   const destLabel =
     config.destinationMode === 'downloads'
       ? `Downloads/${config.downloadsSubfolder}/`
@@ -509,6 +616,13 @@ export const PopupApp: React.FC = () => {
         : config.googleDriveFolderName
           ? `Drive: ${config.googleDriveFolderName}`
           : 'Google Drive (not set)';
+
+  const destKey = computeDestinationKey(config);
+
+  useEffect(() => {
+    setExpandedCourseId(null);
+    setNotice(null);
+  }, [destKey]);
 
   const canQuickOpenDestination =
     config.destinationMode === 'downloads' ||
@@ -523,6 +637,11 @@ export const PopupApp: React.FC = () => {
     progress.status === 'needs_verification' ||
     progress.status === 'needs_action';
   const showSetupWizard = !isRunning && !config.courseSelectionConfirmed;
+  const enabledCoursesCount = config.discoveredCourses.filter((c) =>
+    isCourseEnabledByConfig(c, config)
+  ).length;
+  const hasNoSelectedCourses =
+    !showSetupWizard && config.discoveredCourses.length > 0 && enabledCoursesCount === 0;
   const showScanOnboarding = showSetupWizard && config.discoveredCourses.length === 0;
   const activeCreditCourses = showSetupWizard
     ? config.discoveredCourses.filter(isActiveCreditCourse)
@@ -578,6 +697,7 @@ export const PopupApp: React.FC = () => {
   const hasSyncSummary =
     !isRunning &&
     !showSetupWizard &&
+    !hasNoSelectedCourses &&
     (progress.lastSuccessAt !== null ||
       totalNew > 0 ||
       progress.bytesDownloaded > 0);
@@ -599,7 +719,7 @@ export const PopupApp: React.FC = () => {
           </div>
         </div>
         <div className="row" style={{ gap: 4, flexShrink: 0 }}>
-          {renderStatusBadge(progress.status)}
+          {renderStatusBadge(progress.status, progress.mode)}
           {canQuickOpenDestination && (
             <button
               type="button"
@@ -632,8 +752,35 @@ export const PopupApp: React.FC = () => {
       )}
 
       {notice && (
-        <div className={`alert ${notice.kind === 'warn' ? 'alert-warn' : 'alert-danger'}`} role="status">
+        <div
+          className={`alert ${
+            notice.kind === 'info'
+              ? 'alert-info'
+              : notice.kind === 'warn'
+                ? 'alert-warn'
+                : 'alert-danger'
+          }`}
+          role="status"
+        >
           <span>{notice.text}</span>
+        </div>
+      )}
+
+      {hasNoSelectedCourses && !isRunning && (
+        <div className="alert alert-warn" role="status">
+          <div>
+            <strong>No courses selected</strong>
+            <div style={{ marginTop: 2 }}>
+              Select at least one course in Settings → Courses to resume syncing.
+            </div>
+          </div>
+          <button
+            type="button"
+            className="alert-action-link"
+            onClick={() => chrome.runtime.openOptionsPage()}
+          >
+            Open Settings
+          </button>
         </div>
       )}
 
@@ -819,27 +966,23 @@ export const PopupApp: React.FC = () => {
 
               <div className="col" style={{ gap: 6 }} role="radiogroup" aria-label="Save location">
                 <div
-                  role="radio"
-                  aria-checked={config.destinationMode === 'downloads'}
-                  tabIndex={0}
                   className={`wizard-option${config.destinationMode === 'downloads' ? ' selected' : ''}`}
                   onClick={() => void handleWizardSelectDest('downloads')}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      void handleWizardSelectDest('downloads');
-                    }
-                  }}
                 >
-                  <div className="wizard-option-head">
+                  <div
+                    role="radio"
+                    aria-checked={config.destinationMode === 'downloads'}
+                    tabIndex={0}
+                    className="wizard-option-head"
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        void handleWizardSelectDest('downloads');
+                      }
+                    }}
+                  >
                     <div className="row" style={{ gap: 6 }}>
-                      <input
-                        type="radio"
-                        name="wizard-dest"
-                        checked={config.destinationMode === 'downloads'}
-                        onChange={() => void handleWizardSelectDest('downloads')}
-                        tabIndex={-1}
-                      />
+                      <span className="radio-dot" aria-hidden="true" />
                       <strong>Downloads folder</strong>
                     </div>
                     <span className="muted" style={{ fontSize: 10.5 }}>
@@ -850,6 +993,7 @@ export const PopupApp: React.FC = () => {
                     <div
                       className="wizard-option-body"
                       onClick={(e) => e.stopPropagation()}
+                      onKeyDown={(e) => e.stopPropagation()}
                     >
                       <div className="row" style={{ gap: 5 }}>
                         <span className="muted mono" style={{ fontSize: 11, flexShrink: 0 }}>
@@ -861,11 +1005,17 @@ export const PopupApp: React.FC = () => {
                           aria-label="Downloads subfolder name"
                           style={{ padding: '4px 7px', fontSize: 12 }}
                           value={subfolderDraft}
-                          onChange={(e) => setSubfolderDraft(e.target.value)}
+                          onChange={(e) => {
+                            subfolderDirtyRef.current = true;
+                            setSubfolderDraft(e.target.value);
+                          }}
                           onBlur={() => {
                             const cleaned = sanitizeSubfolderDraft(subfolderDraft);
                             if (cleaned && cleaned !== config.downloadsSubfolder) {
                               void saveConfigPatch({ downloadsSubfolder: cleaned });
+                            } else if (cleaned) {
+                              subfolderDirtyRef.current = false;
+                              setSubfolderDraft(config.downloadsSubfolder);
                             }
                           }}
                         />
@@ -878,27 +1028,23 @@ export const PopupApp: React.FC = () => {
                 </div>
 
                 <div
-                  role="radio"
-                  aria-checked={config.destinationMode === 'local_fsaa'}
-                  tabIndex={0}
                   className={`wizard-option${config.destinationMode === 'local_fsaa' ? ' selected' : ''}`}
                   onClick={() => void handleWizardSelectDest('local_fsaa')}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      void handleWizardSelectDest('local_fsaa');
-                    }
-                  }}
                 >
-                  <div className="wizard-option-head">
+                  <div
+                    role="radio"
+                    aria-checked={config.destinationMode === 'local_fsaa'}
+                    tabIndex={0}
+                    className="wizard-option-head"
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        void handleWizardSelectDest('local_fsaa');
+                      }
+                    }}
+                  >
                     <div className="row" style={{ gap: 6 }}>
-                      <input
-                        type="radio"
-                        name="wizard-dest"
-                        checked={config.destinationMode === 'local_fsaa'}
-                        onChange={() => void handleWizardSelectDest('local_fsaa')}
-                        tabIndex={-1}
-                      />
+                      <span className="radio-dot" aria-hidden="true" />
                       <strong>Custom local folder</strong>
                     </div>
                   </div>
@@ -906,6 +1052,7 @@ export const PopupApp: React.FC = () => {
                     <div
                       className="wizard-option-body"
                       onClick={(e) => e.stopPropagation()}
+                      onKeyDown={(e) => e.stopPropagation()}
                     >
                       {config.fsaaFolderName ? (
                         <div className="row-between">
@@ -934,28 +1081,25 @@ export const PopupApp: React.FC = () => {
                   )}
                 </div>
 
+                {isGDriveEnabled && (
                 <div
-                  role="radio"
-                  aria-checked={config.destinationMode === 'google_drive'}
-                  tabIndex={0}
                   className={`wizard-option${config.destinationMode === 'google_drive' ? ' selected' : ''}`}
                   onClick={() => void handleWizardSelectDest('google_drive')}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      void handleWizardSelectDest('google_drive');
-                    }
-                  }}
                 >
-                  <div className="wizard-option-head">
+                  <div
+                    role="radio"
+                    aria-checked={config.destinationMode === 'google_drive'}
+                    tabIndex={0}
+                    className="wizard-option-head"
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        void handleWizardSelectDest('google_drive');
+                      }
+                    }}
+                  >
                     <div className="row" style={{ gap: 6 }}>
-                      <input
-                        type="radio"
-                        name="wizard-dest"
-                        checked={config.destinationMode === 'google_drive'}
-                        onChange={() => void handleWizardSelectDest('google_drive')}
-                        tabIndex={-1}
-                      />
+                      <span className="radio-dot" aria-hidden="true" />
                       <strong>Google Drive</strong>
                     </div>
                   </div>
@@ -963,6 +1107,7 @@ export const PopupApp: React.FC = () => {
                     <div
                       className="wizard-option-body"
                       onClick={(e) => e.stopPropagation()}
+                      onKeyDown={(e) => e.stopPropagation()}
                     >
                       {!config.googleConnected ? (
                         <button
@@ -1023,6 +1168,7 @@ export const PopupApp: React.FC = () => {
                     </div>
                   )}
                 </div>
+                )}
               </div>
             </div>
           )}
@@ -1039,36 +1185,27 @@ export const PopupApp: React.FC = () => {
 
               <div className="col" style={{ gap: 6 }} role="radiogroup" aria-label="Sync schedule">
                 <div
-                  role="radio"
-                  aria-checked={config.scheduleEnabled && config.scheduleMode === 'once_daily'}
-                  tabIndex={0}
                   className={`wizard-option${
                     config.scheduleEnabled && config.scheduleMode === 'once_daily' ? ' selected' : ''
                   }`}
                   onClick={() =>
                     void saveConfigPatch({ scheduleEnabled: true, scheduleMode: 'once_daily' })
                   }
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      void saveConfigPatch({ scheduleEnabled: true, scheduleMode: 'once_daily' });
-                    }
-                  }}
                 >
-                  <div className="wizard-option-head">
+                  <div
+                    role="radio"
+                    aria-checked={config.scheduleEnabled && config.scheduleMode === 'once_daily'}
+                    tabIndex={0}
+                    className="wizard-option-head"
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        void saveConfigPatch({ scheduleEnabled: true, scheduleMode: 'once_daily' });
+                      }
+                    }}
+                  >
                     <div className="row" style={{ gap: 6 }}>
-                      <input
-                        type="radio"
-                        name="wizard-sched"
-                        checked={config.scheduleEnabled && config.scheduleMode === 'once_daily'}
-                        onChange={() =>
-                          void saveConfigPatch({
-                            scheduleEnabled: true,
-                            scheduleMode: 'once_daily',
-                          })
-                        }
-                        tabIndex={-1}
-                      />
+                      <span className="radio-dot" aria-hidden="true" />
                       <strong>Auto</strong>
                     </div>
                     <span className="muted" style={{ fontSize: 10.5 }}>
@@ -1081,36 +1218,27 @@ export const PopupApp: React.FC = () => {
                 </div>
 
                 <div
-                  role="radio"
-                  aria-checked={config.scheduleEnabled && config.scheduleMode === 'daily_time'}
-                  tabIndex={0}
                   className={`wizard-option${
                     config.scheduleEnabled && config.scheduleMode === 'daily_time' ? ' selected' : ''
                   }`}
                   onClick={() =>
                     void saveConfigPatch({ scheduleEnabled: true, scheduleMode: 'daily_time' })
                   }
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      void saveConfigPatch({ scheduleEnabled: true, scheduleMode: 'daily_time' });
-                    }
-                  }}
                 >
-                  <div className="wizard-option-head">
+                  <div
+                    role="radio"
+                    aria-checked={config.scheduleEnabled && config.scheduleMode === 'daily_time'}
+                    tabIndex={0}
+                    className="wizard-option-head"
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        void saveConfigPatch({ scheduleEnabled: true, scheduleMode: 'daily_time' });
+                      }
+                    }}
+                  >
                     <div className="row" style={{ gap: 6 }}>
-                      <input
-                        type="radio"
-                        name="wizard-sched"
-                        checked={config.scheduleEnabled && config.scheduleMode === 'daily_time'}
-                        onChange={() =>
-                          void saveConfigPatch({
-                            scheduleEnabled: true,
-                            scheduleMode: 'daily_time',
-                          })
-                        }
-                        tabIndex={-1}
-                      />
+                      <span className="radio-dot" aria-hidden="true" />
                       <strong>Daily time</strong>
                     </div>
                   </div>
@@ -1118,6 +1246,7 @@ export const PopupApp: React.FC = () => {
                     <div
                       className="wizard-option-body"
                       onClick={(e) => e.stopPropagation()}
+                      onKeyDown={(e) => e.stopPropagation()}
                     >
                       <div className="row" style={{ gap: 8 }}>
                         <label
@@ -1135,9 +1264,16 @@ export const PopupApp: React.FC = () => {
                           value={dailyTimeDraft}
                           onChange={(e) => {
                             const v = e.target.value;
+                            dailyTimeDirtyRef.current = true;
                             setDailyTimeDraft(v);
                             if (isValidDailyTime(v)) {
                               void saveConfigPatch({ dailyTime: v });
+                            }
+                          }}
+                          onBlur={() => {
+                            if (!isValidDailyTime(dailyTimeDraft)) {
+                              dailyTimeDirtyRef.current = false;
+                              setDailyTimeDraft(config.dailyTime);
                             }
                           }}
                         />
@@ -1154,27 +1290,23 @@ export const PopupApp: React.FC = () => {
                 </div>
 
                 <div
-                  role="radio"
-                  aria-checked={!config.scheduleEnabled}
-                  tabIndex={0}
                   className={`wizard-option${!config.scheduleEnabled ? ' selected' : ''}`}
                   onClick={() => void saveConfigPatch({ scheduleEnabled: false })}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      void saveConfigPatch({ scheduleEnabled: false });
-                    }
-                  }}
                 >
-                  <div className="wizard-option-head">
+                  <div
+                    role="radio"
+                    aria-checked={!config.scheduleEnabled}
+                    tabIndex={0}
+                    className="wizard-option-head"
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        void saveConfigPatch({ scheduleEnabled: false });
+                      }
+                    }}
+                  >
                     <div className="row" style={{ gap: 6 }}>
-                      <input
-                        type="radio"
-                        name="wizard-sched"
-                        checked={!config.scheduleEnabled}
-                        onChange={() => void saveConfigPatch({ scheduleEnabled: false })}
-                        tabIndex={-1}
-                      />
+                      <span className="radio-dot" aria-hidden="true" />
                       <strong>Manual only</strong>
                     </div>
                   </div>
@@ -1411,7 +1543,7 @@ export const PopupApp: React.FC = () => {
               type="button"
               className="btn btn-primary"
               style={{ flex: 1 }}
-              disabled={busy || !isOnline}
+              disabled={busy || !isOnline || hasNoSelectedCourses}
               onClick={() => void handleSync()}
             >
               Sync Now
@@ -1454,6 +1586,7 @@ export const PopupApp: React.FC = () => {
       {hydrated &&
         !isRunning &&
         !showSetupWizard &&
+        !hasNoSelectedCourses &&
         !isAuthError &&
         progress.status === 'idle' &&
         progress.lastSuccessAt === null && (
@@ -1486,15 +1619,15 @@ export const PopupApp: React.FC = () => {
           </div>
           <ul className="course-summary-list">
             {courseRows.map((c) => {
-              const files = c.files ?? [];
-              const expandable = c.newFilesCount > 0 && files.length > 0;
+              const fileRefs = normalizeCourseFileRefs(c);
+              const expandable = c.newFilesCount > 0 && fileRefs.length > 0;
               const isExpanded = expandable && expandedCourseId === c.courseId;
               const labelTitle =
                 c.courseTitle && c.courseTitle !== c.courseCode
                   ? `${c.courseCode} — ${c.courseTitle}`
                   : c.courseCode;
-              const visibleFiles = files.slice(0, MAX_EXPANDED_FILES);
-              const overflowCount = Math.max(files.length, c.newFilesCount) - visibleFiles.length;
+              const visibleFiles = fileRefs.slice(0, MAX_EXPANDED_FILES);
+              const overflowCount = Math.max(fileRefs.length, c.newFilesCount) - visibleFiles.length;
 
               return (
                 <li key={c.courseId}>
@@ -1545,13 +1678,20 @@ export const PopupApp: React.FC = () => {
                   )}
                   {isExpanded && (
                     <ul className="course-sublist" aria-label={`New files in ${c.courseCode}`}>
-                      {visibleFiles.map((filePath) => (
-                        <li key={filePath} className="truncate" title={filePath}>
-                          {basenameOf(filePath)}
+                      {visibleFiles.map((fileRef) => (
+                        <li key={fileRef.path}>
+                          <button
+                            type="button"
+                            className="course-subfile-btn"
+                            title={fileActionTooltip(fileRef.path)}
+                            onClick={() => void handleOpenFile(fileRef)}
+                          >
+                            <span className="truncate">{basenameOf(fileRef.path)}</span>
+                          </button>
                         </li>
                       ))}
                       {overflowCount > 0 && (
-                        <li className="muted">+{overflowCount} more</li>
+                        <li className="muted course-sublist-more">+{overflowCount} more</li>
                       )}
                     </ul>
                   )}
@@ -1572,11 +1712,13 @@ export const PopupApp: React.FC = () => {
         <footer className="muted popup-footer-bar tnum">
           {progress.lastSuccessAt ? `Last: ${formatTime(progress.lastSuccessAt)} · ` : ''}
           Next:{' '}
-          {!config.scheduleEnabled
-            ? 'Off'
-            : config.scheduleMode === 'once_daily' && nextScheduledAt
-              ? `${formatTime(nextScheduledAt)} (once/day)`
-              : formatTime(nextScheduledAt)}
+          {hasNoSelectedCourses
+            ? 'Paused (no courses)'
+            : !config.scheduleEnabled
+              ? 'Off'
+              : config.scheduleMode === 'once_daily' && nextScheduledAt
+                ? `${formatTime(nextScheduledAt)} (once/day)`
+                : formatTime(nextScheduledAt)}
         </footer>
       )}
     </main>

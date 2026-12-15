@@ -62,9 +62,15 @@ export const STORAGE_KEYS = {
   PENDING_DOWNLOADS: 'coursesync_pending_downloads_v1',
   RETRY_ATTEMPT: 'coursesync_retry_attempt_v1',
   LAST_SUCCESS_AT: 'coursesync_last_success_at_v1',
+  LAST_SUCCESS_BY_DEST: 'coursesync_last_success_by_dest_v1',
+  DAILY_SUMMARY: 'coursesync_daily_summary_v1',
+  DAILY_SUMMARIES_BY_DEST: 'coursesync_daily_summaries_by_dest_v1',
+  CACHE_CLEARED_AT_BY_DEST: 'coursesync_cache_cleared_by_dest_v1',
+  RESOLVING_DOWNLOAD_IDS: 'coursesync_resolving_dl_ids_v1',
   LAST_SCHEDULED_ATTEMPT_AT: 'coursesync_last_scheduled_attempt_at_v1',
   LAST_AUTH_NOTIF_AT: 'coursesync_last_auth_notif_at_v1',
   NOTIF_EPISODE_STATE: 'coursesync_notif_episode_v1',
+  PENDING_AUTH_RESUME: 'coursesync_pending_auth_resume_v1',
   WEB_AUTH_TOKEN: 'coursesync_web_auth_token_v1',
   PICKER_NONCES: 'coursesync_picker_nonces_v1',
   BRIDGE_TAB_ID: 'coursesync_bridge_tab_id_v1',
@@ -308,7 +314,10 @@ export const DEFAULT_CONFIG: SyncConfig = {
   googleConnected: false,
   googleConnectedEmail: null,
   googleConnectedName: null,
-  googleWebClientId: '293867263851-hohbfqmbjavlqit59otllqka40tskhsf.apps.googleusercontent.com',
+  googleWebClientId:
+    typeof __DEFAULT_WEB_OAUTH_CLIENT_ID__ !== 'undefined' && __DEFAULT_WEB_OAUTH_CLIENT_ID__
+      ? __DEFAULT_WEB_OAUTH_CLIENT_ID__
+      : '293867263851-hohbfqmbjavlqit59otllqka40tskhsf.apps.googleusercontent.com',
   googlePickerBaseUrl: 'https://coursesync.me/picker.html',
   googleGcpProjectNumber: '293867263851',
   googlePickerApiKey:
@@ -323,19 +332,10 @@ export const DEFAULT_CONFIG: SyncConfig = {
   notificationsEnabled: true,
   revisionCheckWindow: 'manual_only',
 
-  namingPreset: 'smart_hierarchy',
-  generateIndexMd: false,
   fileFormatMode: 'pdf_unified',
-  normalizeFilenames: true,
-  yearGrouping: 'academic_year',
-  readingsLayout: 'flat_tagged',
   allyEnabled: true,
   allyAlwaysKeepCopy: false,
-  candidateNumber: '',
   includeAssignmentFeedback: false,
-  exportPagesAndBooks: false,
-  maxMediaSizeBytes: 100 * 1024 * 1024,
-  skipLargeMedia: true,
 
   courseSelectionConfirmed: false,
   onboardingStep: 1,
@@ -364,7 +364,6 @@ export const INITIAL_PROGRESS: SyncProgressState = {
   courseSummaries: [],
   authUrl: null,
   errorMessage: null,
-  scanPreview: null,
 };
 
 /**

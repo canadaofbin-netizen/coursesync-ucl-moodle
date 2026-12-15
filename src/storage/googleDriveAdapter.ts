@@ -9,7 +9,6 @@ import {
   clearDriveCacheStore,
   deleteDriveCacheEntry,
   getDriveCacheEntry,
-  hasCandidateCopy,
   putDriveCacheEntry,
 } from '../shared/db';
 import { callSwRpc } from '../shared/messaging';
@@ -24,6 +23,7 @@ import type {
   AdapterReadyCheck,
   DeleteOwnedFileOptions,
   DeleteOwnedFileResult,
+  ExistingFileProbe,
   StorageAdapter,
   StreamSource,
   WriteResult,
@@ -354,6 +354,9 @@ export class GoogleDriveAdapter implements StorageAdapter {
   private readonly tokenProvider: GoogleTokenProvider;
   private readonly fetchImpl: typeof fetch;
   private readonly inflightFolderCreates = new Map<string, Promise<string>>();
+  private inBatch = false;
+  private readonly batchVerifiedAliveIds = new Set<string>();
+  private readonly batchFolderChildCache = new Map<string, { id: string; name: string } | null>();
   /**
    * Shared drive containing `rootFolderId` (null for My Drive). Taken from the constructor
    * (`config.googleDriveSharedDriveId`) or learned from the root folder's `driveId` in `checkReady()`.
@@ -370,6 +373,27 @@ export class GoogleDriveAdapter implements StorageAdapter {
     this.sharedDriveId = options.sharedDriveId || null;
     this.tokenProvider = options.tokenProvider;
     this.fetchImpl = resolveFetch(options.fetchImpl);
+  }
+
+  async beginBatch(): Promise<void> {
+    this.inBatch = true;
+    this.batchVerifiedAliveIds.clear();
+    this.batchFolderChildCache.clear();
+  }
+
+  async endBatch(): Promise<void> {
+    this.inBatch = false;
+    this.batchVerifiedAliveIds.clear();
+    this.batchFolderChildCache.clear();
+  }
+
+  private childCacheKey(parentId: string, name: string, mimeTypeFilter?: string): string {
+    return `${parentId}::${mimeTypeFilter ?? '*'}::${name}`;
+  }
+
+  private invalidateChildCacheForName(parentId: string, name: string): void {
+    this.batchFolderChildCache.delete(this.childCacheKey(parentId, name, undefined));
+    this.batchFolderChildCache.delete(this.childCacheKey(parentId, name, DRIVE_FOLDER_MIME));
   }
 
   async checkReady(): Promise<AdapterReadyCheck> {
@@ -462,6 +486,9 @@ export class GoogleDriveAdapter implements StorageAdapter {
   }
 
   private async verifyDriveEntityNotTrashed(driveId: string, signal?: AbortSignal): Promise<boolean> {
+    if (this.inBatch && this.batchVerifiedAliveIds.has(driveId)) {
+      return true;
+    }
     const resp = await this.driveFetch(
       `${DRIVE_API_BASE}/files/${encodeURIComponent(driveId)}?fields=id,trashed&supportsAllDrives=true`,
       (token) => ({
@@ -472,12 +499,21 @@ export class GoogleDriveAdapter implements StorageAdapter {
     );
     // Only a definitive 404 / trashed=true means "gone"; 403 rate limits, 5xx, etc. must not
     // evict the cache (that would trigger duplicate folder/file creation).
-    if (resp.status === 404) return false;
+    if (resp.status === 404) {
+      this.batchVerifiedAliveIds.delete(driveId);
+      return false;
+    }
     if (!resp.ok) {
       throw new Error(`Google Drive metadata lookup failed for ${driveId} (HTTP ${resp.status})`);
     }
     const data = (await resp.json()) as { id?: string; trashed?: boolean };
-    return Boolean(data.id && !data.trashed);
+    const alive = Boolean(data.id && !data.trashed);
+    if (alive && this.inBatch) {
+      this.batchVerifiedAliveIds.add(driveId);
+    } else if (!alive) {
+      this.batchVerifiedAliveIds.delete(driveId);
+    }
+    return alive;
   }
 
   private async findChildInFolder(
@@ -486,6 +522,11 @@ export class GoogleDriveAdapter implements StorageAdapter {
     mimeTypeFilter?: string,
     signal?: AbortSignal
   ): Promise<{ id: string; name: string } | null> {
+    const cacheKey = this.childCacheKey(parentId, name, mimeTypeFilter);
+    if (this.inBatch && this.batchFolderChildCache.has(cacheKey)) {
+      return this.batchFolderChildCache.get(cacheKey) ?? null;
+    }
+
     let q = `name = '${escapeDriveQueryValue(name)}' and '${escapeDriveQueryValue(parentId)}' in parents and trashed = false`;
     if (mimeTypeFilter) {
       q += ` and mimeType = '${escapeDriveQueryValue(mimeTypeFilter)}'`;
@@ -516,7 +557,10 @@ export class GoogleDriveAdapter implements StorageAdapter {
         signal
       );
 
-      if (resp.status === 404) return null;
+      if (resp.status === 404) {
+        if (this.inBatch) this.batchFolderChildCache.set(cacheKey, null);
+        return null;
+      }
       if (!resp.ok) {
         throw new Error(`Google Drive files.list failed (HTTP ${resp.status})`);
       }
@@ -526,12 +570,18 @@ export class GoogleDriveAdapter implements StorageAdapter {
         nextPageToken?: string;
       };
       if (data.files && data.files.length > 0) {
-        return data.files[0];
+        const hit = data.files[0];
+        if (this.inBatch) {
+          this.batchVerifiedAliveIds.add(hit.id);
+          this.batchFolderChildCache.set(cacheKey, hit);
+        }
+        return hit;
       }
       if (!data.nextPageToken) break;
       pageToken = data.nextPageToken;
     }
 
+    if (this.inBatch) this.batchFolderChildCache.set(cacheKey, null);
     return null;
   }
 
@@ -564,11 +614,19 @@ export class GoogleDriveAdapter implements StorageAdapter {
           throw new Error(msg);
         }
         const created = (await createResp.json()) as { id: string };
+        if (this.inBatch) {
+          this.batchVerifiedAliveIds.add(created.id);
+          this.batchFolderChildCache.set(
+            this.childCacheKey(parentId, name, DRIVE_FOLDER_MIME),
+            { id: created.id, name }
+          );
+        }
         return created.id;
       } catch (err) {
         const retryable = err instanceof DriveServerError || isTransientDriveNetworkError(err, signal);
         if (attempt >= MAX_DRIVE_RETRIES || !retryable) throw err;
         await sleep(computeBackoffMs(attempt), signal);
+        this.invalidateChildCacheForName(parentId, name);
         const existing = await this.findChildInFolder(parentId, name, DRIVE_FOLDER_MIME, signal);
         if (existing) return existing.id;
       }
@@ -674,20 +732,32 @@ export class GoogleDriveAdapter implements StorageAdapter {
       if (alive) return true;
       await deleteDriveCacheEntry(`file:${relativePath}`);
     }
+    const probe = await this.probeExistingFile(relativePath, signal);
+    return probe.exists;
+  }
+
+  async probeExistingFile(relativePath: string, signal?: AbortSignal): Promise<ExistingFileProbe> {
     const cached = await getDriveCacheEntry(`file:${relativePath}`);
     if (cached) {
       const alive = await this.verifyDriveEntityNotTrashed(cached.driveId, signal);
-      if (alive) return true;
+      if (alive) return { exists: true, remoteId: cached.driveId };
       await deleteDriveCacheEntry(`file:${relativePath}`);
     }
     const parts = relativePath.split('/').filter(Boolean);
     const filename = parts.pop();
-    if (!filename) return false;
+    if (!filename) return { exists: false };
     // Resolve the parent via Drive even when the `dir:` cache was reset (never creates folders)
     const parentId = await this.resolveDirectoryReadOnly(parts.join('/'), signal);
-    if (!parentId) return false;
+    if (!parentId) return { exists: false };
     const found = await this.findChildInFolder(parentId, filename, undefined, signal);
-    return Boolean(found);
+    if (!found) return { exists: false };
+    await putDriveCacheEntry({
+      path: `file:${relativePath}`,
+      driveId: found.id,
+      mimeType: 'application/octet-stream',
+      updatedAt: Date.now(),
+    }).catch(() => {});
+    return { exists: true, remoteId: found.id };
   }
 
   /**
@@ -1089,37 +1159,13 @@ export class GoogleDriveAdapter implements StorageAdapter {
     source: StreamSource,
     signal?: AbortSignal
   ): Promise<WriteResult> {
-    return this.writeStreamInternal(relativePath, source, signal, false);
-  }
-
-  /**
-   * @param createOnly when true, never updates an existing Drive file: re-checks the target
-   *   folder for a same-named file right before uploading and skips if one exists.
-   */
-  private async writeStreamInternal(
-    relativePath: string,
-    source: StreamSource,
-    signal: AbortSignal | undefined,
-    createOnly: boolean
-  ): Promise<WriteResult> {
     const parts = relativePath.split('/').filter(Boolean);
     const filename = parts.pop();
     if (!filename) throw new Error(`Invalid relativePath: ${relativePath}`);
 
     const dirPath = parts.join('/');
     const parentId = await this.ensureDirectory(dirPath, signal);
-
-    let existingFileId: string | null;
-    if (createOnly) {
-      const existing = await this.findChildInFolder(parentId, filename, undefined, signal);
-      if (existing) {
-        await source.restStream?.cancel().catch(() => {});
-        return { path: relativePath, bytesWritten: 0, sha256: '', skippedExisting: true };
-      }
-      existingFileId = null;
-    } else {
-      existingFileId = await this.resolveExistingFileId(relativePath, parentId, filename, signal);
-    }
+    const existingFileId = await this.resolveExistingFileId(relativePath, parentId, filename, signal);
 
     let fileId: string;
     let sha256: string;
@@ -1166,6 +1212,14 @@ export class GoogleDriveAdapter implements StorageAdapter {
       bytesWritten = res.bytesWritten;
     }
 
+    if (this.inBatch) {
+      this.batchVerifiedAliveIds.add(fileId);
+      this.batchFolderChildCache.set(
+        this.childCacheKey(parentId, filename, undefined),
+        { id: fileId, name: filename }
+      );
+    }
+
     await putDriveCacheEntry({
       path: `file:${relativePath}`,
       driveId: fileId,
@@ -1179,24 +1233,6 @@ export class GoogleDriveAdapter implements StorageAdapter {
       bytesWritten,
       sha256,
     };
-  }
-
-  async createIfNotExistsStream(
-    relativePath: string,
-    source: StreamSource,
-    signal?: AbortSignal
-  ): Promise<WriteResult> {
-    if ((await hasCandidateCopy(relativePath)) || (await this.fileExists(relativePath, undefined, signal))) {
-      await source.restStream?.cancel().catch(() => {});
-      return {
-        path: relativePath,
-        bytesWritten: 0,
-        sha256: '',
-        skippedExisting: true,
-      };
-    }
-    // Create-once: never PATCH an existing file (e.g. a user-edited candidate copy)
-    return this.writeStreamInternal(relativePath, source, signal, true);
   }
 
   /**
@@ -1220,8 +1256,9 @@ export class GoogleDriveAdapter implements StorageAdapter {
     const filename = parts.pop();
     if (!filename) return { removed: false, reason: 'invalid relative path' };
 
-    const evictCacheIfOurs = async (): Promise<void> => {
-      // Best effort: a cache/IndexedDB hiccup must never turn a completed trash into a failure
+    const evictCacheIfOurs = async (knownParentId?: string): Promise<void> => {
+      this.batchVerifiedAliveIds.delete(remoteId);
+      if (knownParentId) this.invalidateChildCacheForName(knownParentId, filename);
       try {
         const cached = await getDriveCacheEntry(`file:${relativePath}`);
         if (cached?.driveId === remoteId) await deleteDriveCacheEntry(`file:${relativePath}`);
@@ -1299,7 +1336,7 @@ export class GoogleDriveAdapter implements StorageAdapter {
       signal
     );
     if (trashResp.status === 404) {
-      await evictCacheIfOurs();
+      await evictCacheIfOurs(parentId);
       return { removed: false, reason: 'file not found in Drive' };
     }
     if (trashResp.status === 403) {
@@ -1313,7 +1350,7 @@ export class GoogleDriveAdapter implements StorageAdapter {
     if (!trashResp.ok) {
       throw new Error(`Google Drive trash failed for ${remoteId} (HTTP ${trashResp.status})`);
     }
-    await evictCacheIfOurs().catch(() => {});
+    await evictCacheIfOurs(parentId).catch(() => {});
     return { removed: true };
   }
 

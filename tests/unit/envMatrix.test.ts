@@ -118,7 +118,7 @@ describe('Multi-Environment Matrix — Storage Modes, Presets, Browsers, OS, and
     }
   });
 
-  it('Mode B (Downloads) x clean_mirror & ucl_strict: lazily suppresses downloads.ui ONLY when actual files write (0 calls on 0-new-file day)', async () => {
+  it('Mode B (Downloads) x Smart Hierarchy: lazily suppresses downloads.ui ONLY when actual files write (0 calls on 0-new-file day)', async () => {
     const uiCalls: boolean[] = [];
     const downloaded: Array<{ filename: string; conflictAction: string }> = [];
     const transport: DownloadsRpcTransport = {
@@ -140,8 +140,7 @@ describe('Multi-Environment Matrix — Storage Modes, Presets, Browsers, OS, and
       config: {
         ...DEFAULT_CONFIG,
         destinationMode: 'downloads',
-        namingPreset: 'clean_mirror',
-        normalizeFilenames: false,
+        courseSelectionConfirmed: true,
         allyEnabled: false,
       },
       adapter,
@@ -153,7 +152,9 @@ describe('Multi-Environment Matrix — Storage Modes, Presets, Browsers, OS, and
     const r1 = await engine.run({ mode: 'sync' });
     expect(r1.status).toBe('up_to_date');
     expect(r1.newFilesCount).toBe(1);
-    expect(downloaded[0].filename).toBe('UCL_Moodle_Sync/BASC0047 - Machine Reasoning/01_Week 1_ Logic/Week 1 Slides.pdf');
+    expect(downloaded[0].filename).toBe(
+      'UCL_Moodle_Sync/2026-27/BASC0047 - Machine Reasoning/01 Lectures/Week 01 - BASC0047 - Slides.pdf'
+    );
     expect(uiCalls).toEqual([false, true]);
 
     // Day 2: 0 new files (Append-Only) -> downloads.ui NEVER touched!

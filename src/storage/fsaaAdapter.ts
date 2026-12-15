@@ -2,7 +2,8 @@ import {
   MAX_LOCAL_RELATIVE_PATH_LENGTH,
   MAX_LOCAL_SEGMENT_LENGTH,
 } from '../shared/constants';
-import { getFsaaRootHandle, hasCandidateCopy } from '../shared/db';
+import { getFsaaRootHandle } from '../shared/db';
+import { isZeroByteAllowedFilename } from '../core/magicByteValidator';
 import {
   IncrementalSha256,
   computeStringSha256,
@@ -12,6 +13,7 @@ import {
   type AdapterReadyCheck,
   type DeleteOwnedFileOptions,
   type DeleteOwnedFileResult,
+  type ExistingFileProbe,
   LocalDiskFullError,
   type StorageAdapter,
   type StreamSource,
@@ -113,19 +115,26 @@ export class FsaaAdapter implements StorageAdapter {
   }
 
   async fileExists(relativePath: string): Promise<boolean> {
+    const res = await this.probeExistingFile(relativePath);
+    return res.exists;
+  }
+
+  async probeExistingFile(relativePath: string): Promise<ExistingFileProbe> {
     const parts = relativePath.split('/').filter(Boolean);
     const filename = parts.pop();
-    if (!filename) return false;
+    if (!filename) return { exists: false };
     const dir = await this.navigateDir(parts, false);
-    if (!dir) return false;
+    if (!dir) return { exists: false };
     try {
       const fh = await dir.getFileHandle(filename, { create: false });
       const file = await fh.getFile();
-      return file.size > 0;
+      return file.size > 0 || isZeroByteAllowedFilename(filename)
+        ? { exists: true, bytes: file.size }
+        : { exists: false };
     } catch (err) {
       const name = (err as { name?: string } | null)?.name ?? '';
       if (name === 'NotAllowedError') throw err;
-      return false;
+      return { exists: false };
     }
   }
 
@@ -171,27 +180,6 @@ export class FsaaAdapter implements StorageAdapter {
       }
       throw err;
     }
-  }
-
-  /**
-   * True filesystem-level create-once guard for Candidate Number coursework copies.
-   * Checks BOTH IndexedDB registry and actual on-disk existence before creating.
-   */
-  async createIfNotExistsStream(
-    relativePath: string,
-    source: StreamSource,
-    signal?: AbortSignal
-  ): Promise<WriteResult> {
-    if ((await hasCandidateCopy(relativePath)) || (await this.fileExists(relativePath))) {
-      await source.restStream?.cancel().catch(() => {});
-      return {
-        path: relativePath,
-        bytesWritten: 0,
-        sha256: '',
-        skippedExisting: true,
-      };
-    }
-    return this.writeStream(relativePath, source, signal);
   }
 
   /**

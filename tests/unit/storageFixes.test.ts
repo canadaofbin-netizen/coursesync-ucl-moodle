@@ -79,50 +79,6 @@ describe('GoogleDriveAdapter fixes', () => {
     expect(calls.filter((c) => c.method !== 'GET')).toHaveLength(0);
   });
 
-  it('createIfNotExistsStream never PATCHes: a file appearing between the check and the upload is skipped', async () => {
-    let fileListCalls = 0;
-    const { adapter, calls } = makeAdapter((url, init) => {
-      const method = init.method ?? 'GET';
-      if (method === 'GET' && url.includes('/drive/v3/files?')) {
-        if (queriedName(url) === 'Candidate.pdf') {
-          fileListCalls++;
-          // First (fileExists) sees nothing, re-check right before creating sees the file
-          return json({ files: fileListCalls === 1 ? [] : [{ id: 'user_edited_1', name: 'Candidate.pdf' }] });
-        }
-        return json({ files: [] });
-      }
-      throw new Error(`Unexpected ${method} ${url}`);
-    });
-
-    const res = await adapter.createIfNotExistsStream('Candidate.pdf', {
-      headerChunk: new TextEncoder().encode('%PDF-1.7'),
-      restStream: null,
-      expectedBytes: 8,
-      mimeType: 'application/pdf',
-    });
-    expect(res.skippedExisting).toBe(true);
-    expect(calls.some((c) => c.method === 'PATCH' || c.method === 'POST')).toBe(false);
-  });
-
-  it('createIfNotExistsStream creates via POST (never PATCH) even when a stale file: cache entry exists', async () => {
-    await putDriveCacheEntry({ path: 'file:New.pdf', driveId: 'gone_file_1', mimeType: 'application/pdf', updatedAt: 1 });
-    const { adapter, calls } = makeAdapter((url, init) => {
-      const method = init.method ?? 'GET';
-      if (method === 'GET' && url.includes('/files/gone_file_1')) return new Response('', { status: 404 });
-      if (method === 'GET') return json({ files: [] });
-      if (method === 'POST' && url.includes('uploadType=multipart')) return json({ id: 'created_1' });
-      throw new Error(`Unexpected ${method} ${url}`);
-    });
-    const res = await adapter.createIfNotExistsStream('New.pdf', {
-      headerChunk: new TextEncoder().encode('%PDF-1.7'),
-      restStream: null,
-      expectedBytes: 8,
-      mimeType: 'application/pdf',
-    });
-    expect(res.remoteId).toBe('created_1');
-    expect(calls.some((c) => c.method === 'PATCH')).toBe(false);
-  });
-
   it('retries idempotent GETs after a network TypeError', async () => {
     let attempts = 0;
     const { adapter } = makeAdapter((url, init) => {

@@ -235,6 +235,29 @@ export function extractAllyContextFromHtml(html: string, courseId: number): Ally
         const h = extractHash(v);
         if (h) ctx.assignmentFiles[String(k)] = h;
       }
+      // Capture additional Moodle module maps (page_files, book_files, label_files, section_files, etc.)
+      for (const [groupName, groupMap] of Object.entries(parsed)) {
+        if (
+          groupName === 'file_resources' ||
+          groupName === 'folder_files' ||
+          groupName === 'assignment_files' ||
+          !groupMap ||
+          typeof groupMap !== 'object'
+        ) {
+          continue;
+        }
+        for (const [k, v] of Object.entries(groupMap)) {
+          const h = extractHash(v);
+          if (!h) continue;
+          // Non-resource module maps (`page_files`, `book_files`, `label_files`, `section_files`)
+          // belong in `folderFiles` (content/pathname lookup for `rid === null` pluginfile items),
+          // even when Moodle keys them by numeric Moodle file entry ID, so they never collide with
+          // `fileResources` (`mod_resource` cmid keys) or get skipped when `item.rid === null`.
+          if (!ctx.folderFiles[String(k)]) {
+            ctx.folderFiles[String(k)] = h;
+          }
+        }
+      }
     } catch {
       // Malformed JSON fragment; ignore safely
     }
@@ -422,10 +445,31 @@ export function resolveAllyContentHash(
   }
   if (opts.domHash) return opts.domHash;
   const cleanPath = opts.url.split('?')[0];
+  let decodedPath = cleanPath;
+  try {
+    decodedPath = decodeURIComponent(cleanPath);
+  } catch {
+    decodedPath = cleanPath;
+  }
   const matchesKeyBoundary = (path: string, key: string): boolean => {
     const normKey = key.replace(/^\/+/, '');
     if (!normKey) return false;
-    return path === normKey || path.endsWith(`/${normKey}`) || path.includes(`/${normKey}/`);
+    // Never match single-digit Moodle `/content/0/` revision numbers against unrelated pluginfile URLs
+    if (/^\d+$/.test(normKey) && Number(normKey) <= 9) return false;
+    let decodedKey = normKey;
+    try {
+      decodedKey = decodeURIComponent(normKey);
+    } catch {
+      decodedKey = normKey;
+    }
+    return (
+      path === normKey ||
+      path.endsWith(`/${normKey}`) ||
+      path.includes(`/${normKey}/`) ||
+      decodedPath === decodedKey ||
+      decodedPath.endsWith(`/${decodedKey}`) ||
+      decodedPath.includes(`/${decodedKey}/`)
+    );
   };
   for (const [k, h] of Object.entries(ctx.folderFiles)) {
     if (matchesKeyBoundary(cleanPath, k)) return h;

@@ -13,6 +13,8 @@ import type { StreamSource } from '../storage/adapter';
 import { extractS3ObjectKey, resolveFilenameFromResponse, splitFilenameExt } from './filenameResolver';
 import { validateHeaderBytes } from './magicByteValidator';
 import {
+  BridgeTabDisconnectedError,
+  ExternalRedirectError,
   SyncAuthError,
   SyncNetworkError,
   createTimeoutController,
@@ -460,6 +462,21 @@ export async function probeResourceMetadata(
   } catch (err) {
     if (err instanceof SyncAuthError || err instanceof SyncNetworkError) throw err;
     if (parentSignal?.aborted) throw err;
+    if (err instanceof ExternalRedirectError) {
+      return {
+        status: 'external_redirect',
+        finalUrl: err.targetUrl || url,
+        resolvedFilename: null,
+        s3ObjectKey: null,
+        etag: null,
+        lastModified: null,
+        httpContentLength: null,
+        mimeType: 'text/html',
+      };
+    }
+    if (err instanceof BridgeTabDisconnectedError) {
+      throw new SyncNetworkError(err.message);
+    }
 
     // Catch-path MV3 disambiguation for unpermitted cross-origin redirect TypeErrors
     const disambig = await disambiguateFetchError(url, safeFetch, parentSignal);
@@ -500,10 +517,6 @@ export function detectInPlaceRevision(
   probe: ResourceProbeResult
 ): boolean {
   if (probe.status !== 'ok') return false;
-  if (existing.source === 'legacy_import') {
-    // Legacy import lacks ETag/S3 key; only trigger revision if filename itself changed
-    return Boolean(probe.resolvedFilename && probe.resolvedFilename !== existing.finalFilename);
-  }
   if (existing.s3ObjectKey && probe.s3ObjectKey && existing.s3ObjectKey !== probe.s3ObjectKey) {
     return true;
   }
@@ -560,6 +573,12 @@ export async function openValidatedDownloadStream(options: {
     requestCtl.cleanup();
     if (options.signal?.aborted) throw err;
     if (err instanceof SyncAuthError || err instanceof SyncNetworkError) throw err;
+    if (err instanceof ExternalRedirectError) {
+      return { skipped: 'external_redirect', reason: err.message };
+    }
+    if (err instanceof BridgeTabDisconnectedError) {
+      throw new SyncNetworkError(err.message);
+    }
     if ((options.credentials ?? 'include') === 'include') {
       const disambig = await disambiguateFetchError(options.url, fetchImpl, options.signal);
       if (disambig.status === 'NEEDS_LOGIN' || disambig.status === 'NEEDS_ACTION') {

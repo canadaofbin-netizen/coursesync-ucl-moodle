@@ -38,14 +38,6 @@ class InMemoryStorageAdapter implements StorageAdapter {
     return { path: relativePath, bytesWritten, sha256 };
   }
 
-  async createIfNotExistsStream(relativePath: string, source: StreamSource): Promise<WriteResult> {
-    if (this.files.has(relativePath)) {
-      await source.restStream?.cancel().catch(() => {});
-      return { path: relativePath, bytesWritten: 0, sha256: '', skippedExisting: true };
-    }
-    return this.writeStream(relativePath, source);
-  }
-
   async writeText(relativePath: string, content: string): Promise<WriteResult> {
     const bytes = new TextEncoder().encode(content);
     this.files.set(relativePath, bytes);
@@ -59,7 +51,7 @@ describe('SyncEngine full 2-phase per-section pipeline integration', () => {
     await clearAllDbStores();
   });
 
-  it('runs discovery -> 2-phase Ally dedup -> create-once Candidate copy -> dirty-hash INDEX.md skip on unchanged 2nd run -> preserves student edits on template revision', async () => {
+  it('runs discovery -> 2-phase Ally dedup -> zero-churn unchanged 2nd run -> lecturer revision update on 3rd run', async () => {
     const adapter = new InMemoryStorageAdapter();
     const fakeJwt = `eyJhbGciOiJIUzI1NiJ9.${btoa(JSON.stringify({ exp: 4700000000 })).replace(/=+$/, '')}.sig`;
     let hwVersion = 1;
@@ -176,10 +168,8 @@ describe('SyncEngine full 2-phase per-section pipeline integration', () => {
 
     const config = {
       ...DEFAULT_CONFIG,
-      namingPreset: 'ucl_strict' as const,
-      generateIndexMd: true,
+      courseSelectionConfirmed: true,
       allyEnabled: true,
-      candidateNumber: 'ABCD1',
       revisionCheckWindow: 'all_active' as const,
     };
 
@@ -202,33 +192,25 @@ describe('SyncEngine full 2-phase per-section pipeline integration', () => {
     const entry102 = await getJournalEntry('rid:102');
     expect(entry101?.allyPdfStatus).toBe('synced');
     expect(entry101?.pdfUnification).toBe('unified_by_ally_pdf');
-    expect(entry101?.relativePath).toMatch(/DeckA\.pdf$/);
+    expect(entry101?.relativePath).toMatch(/\.pdf$/);
     expect(entry102?.allyPdfStatus).toBe('skipped_native_pdf');
     expect(entry102?.pdfUnification).toBe('unified_by_native_pdf');
     expect(Array.from(adapter.files.keys()).some((k) => /\.pptx$/.test(k))).toBe(false);
 
-    // Verify Candidate Number copy ABCD1.Rmd was created once
-    const candKey = Array.from(adapter.files.keys()).find((k) => /\/ABCD1(_[^/]*)?\.Rmd$/.test(k));
-    expect(candKey).toBeDefined();
-    expect(new TextDecoder().decode(adapter.files.get(candKey!)!)).toBe('# Blank HW v1');
+    const tplKey = Array.from(adapter.files.keys()).find((k) => k.endsWith('Week1_homework_blank.Rmd'));
+    expect(tplKey).toBeDefined();
+    expect(new TextDecoder().decode(adapter.files.get(tplKey!)!)).toBe('# Blank HW v1');
 
-    // Simulate student editing ABCD1.Rmd
-    adapter.files.set(candKey!, new TextEncoder().encode('# MY GRADED WORK - DO NOT TOUCH'));
-    const idxWritesAfterRun1 = adapter.writeCounts.get('INDEX.md');
-    expect(idxWritesAfterRun1).toBe(1);
-
-    // --- RUN 2: Unchanged Re-sync (dirty-hash MUST skip rewriting INDEX.md!) ---
+    // --- RUN 2: Unchanged Re-sync (zero writes) ---
     const run2 = await engine.run({ mode: 'sync' });
     expect(run2.newFilesCount).toBe(0);
     expect(run2.updatedFilesCount).toBe(0);
-    expect(adapter.writeCounts.get('INDEX.md')).toBe(1); // Still 1 — zero churn!
+    expect(adapter.writeCounts.get(tplKey!)).toBe(1);
 
-    // --- RUN 3: Lecturer updates homework blank template -> template updates, ABCD1.Rmd MUST stay untouched! ---
+    // --- RUN 3: Lecturer updates homework blank template -> template updates in place ---
     hwVersion = 2;
     const run3 = await engine.run({ mode: 'sync' });
     expect(run3.updatedFilesCount).toBe(1);
-    expect(new TextDecoder().decode(adapter.files.get(candKey!)!)).toBe('# MY GRADED WORK - DO NOT TOUCH');
-    const tplKey = Array.from(adapter.files.keys()).find((k) => k.endsWith('Week1_homework_blank.Rmd'));
     expect(new TextDecoder().decode(adapter.files.get(tplKey!)!)).toBe('# Updated Blank HW v2 from lecturer');
   });
 });

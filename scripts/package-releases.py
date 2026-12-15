@@ -2,6 +2,7 @@
 import os
 import sys
 import json
+import shutil
 import argparse
 import zipfile
 import subprocess
@@ -10,7 +11,7 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD_DIR = os.environ.get("COURSESYNC_BUILD_DIR", ROOT_DIR)
 RELEASE_DIR = os.path.join(ROOT_DIR, "release")
 
-with open(os.path.join(ROOT_DIR, "package.json"), "r", encoding="utf-8") as f:
+with open(os.path.join(BUILD_DIR, "package.json"), "r", encoding="utf-8") as f:
     VERSION = json.load(f)["version"]
 
 NPM = "npm.cmd" if os.name == "nt" else "npm"
@@ -64,7 +65,15 @@ def restore_dev_build() -> bool:
     if build.returncode != 0:
         return False
     verify = subprocess.run(["node", "scripts/verify-build.mjs", "--target=dev"], cwd=BUILD_DIR)
-    return verify.returncode == 0
+    if verify.returncode != 0:
+        return False
+    if os.path.abspath(BUILD_DIR) != os.path.abspath(ROOT_DIR):
+        src_dist = os.path.join(BUILD_DIR, "dist")
+        dst_dist = os.path.join(ROOT_DIR, "dist")
+        if os.path.isdir(src_dist):
+            shutil.rmtree(dst_dist, ignore_errors=True)
+            shutil.copytree(src_dist, dst_dist)
+    return True
 
 
 def parse_args() -> argparse.Namespace:

@@ -19,16 +19,17 @@ UCL_Moodle_Sync/
 ├── 2026-27/
 │   └── MODU0001 - Research Methods/
 │       ├── 00 Course Info/Module Syllabus.pdf
-│       ├── 01 Lectures/W01 - Lecture 01.pdf
-│       ├── 02 Readings/W01 - Seminar Reading.pdf
-│       ├── 03 Labs & Data/Week 01 - Practical/dataset.csv
-│       └── 04 Assessments/Coursework 1/Coursework 1 Brief.pdf
+│       ├── 01 Lectures/Week 01 - MODU0001 - Course Overview.pdf
+│       ├── 02 Seminars & Labs/Week 01 - Practical/dataset.csv
+│       ├── 03 Readings/Week 01 - Seminar Reading.pdf
+│       ├── 04 Assessments/Coursework 1/Coursework 1 Brief.pdf
+│       └── 05 Exams & Revision/Past Paper 2025.pdf
 └── 99 Department & Hubs/
     └── Department Student Hub/Student Handbook.pdf
 ```
 
 - **One PDF per lecture (default):** Keeps the lecturer's PDF if one is uploaded, or fetches a Blackboard Ally Tagged PDF for `.pptx`/`.docx` decks so you don't get duplicates. Editable templates, code, and datasets always keep their original format.
-- **Tidy file names (default):** Cleans up inconsistent lecturer filenames (e.g., `L2_core_concepts_v2_FINAL.pptx` → `W02 - Lecture 02 - Core Concepts.pdf`) while preserving script-referenced code and data names.
+- **Tidy file names (default):** Cleans up inconsistent lecturer filenames (e.g., `L2_core_concepts_v2_FINAL.pptx` → `Week 02 - MODU0001 - Core Concepts.pdf`) while preserving script-referenced code and data names.
 - **Flexible destinations:** Save to your browser's `Downloads/UCL_Moodle_Sync/` folder (default), pick any local folder via the File System Access API, or optionally connect Google Drive (`drive.file` scope).
 - **Automatic once-a-day sync (default):** Runs quietly once a day when you open your browser or wake your laptop after 5:00 AM, then stops for the rest of the day (with optional Daily time or multi-check interval modes in Settings). Only adds new materials, so your edits and annotations stay untouched.
 
@@ -41,7 +42,7 @@ UCL_Moodle_Sync/
 ## FAQ
 
 - **Chrome/Edge asks where to save every file:** In browser settings (`chrome://settings/downloads` or `edge://settings/downloads`), turn off **"Ask where to save each file before downloading"** when using the `Downloads` destination.
-- **Sync paused with "Sign in" or "Verify Moodle":** UCL Moodle SSO expired or asked for MFA/Cloudflare verification. Click **Open UCL Moodle** in the popup, sign in normally, then click **Sync Now**. CourseSync never attempts to bypass login or verification screens.
+- **Sync paused with "Sign in" or "Verify Moodle":** UCL Moodle SSO expired or asked for MFA/Cloudflare verification. Click **Open UCL Moodle** in the popup and sign in normally — CourseSync automatically resumes once Moodle loads (or click **Sync Now** anytime). CourseSync never attempts to bypass login or verification screens.
 - **Why did a `.pptx` save as a `.pdf`?** By default, CourseSync keeps one clean PDF per lecture so slides are ready for annotation without duplicates. To also keep original `.pptx`/`.docx` files, tick **Keep original slides (.pptx / .docx) alongside PDF** under **Settings → Files**.
 
 ---

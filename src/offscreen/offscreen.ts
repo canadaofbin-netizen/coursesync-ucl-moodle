@@ -97,7 +97,7 @@ function waitForDownloadCompletion(
 
 function buildAdapterForConfig(config: SyncConfig): StorageAdapter {
   if (config.destinationMode === 'local_fsaa') {
-    return new FsaaAdapter();
+    return new FsaaAdapter(null);
   }
   if (config.destinationMode === 'google_drive') {
     return new GoogleDriveAdapter({
@@ -159,7 +159,7 @@ async function runWithWebLock(
   return { acquired };
 }
 
-function buildFailedState(mode: 'sync' | 'scan', errMsg: string, isAbort: boolean): SyncProgressState {
+function buildFailedState(mode: 'sync', errMsg: string, isAbort: boolean): SyncProgressState {
   return {
     status: isAbort ? 'idle' : 'error',
     mode,
@@ -180,7 +180,6 @@ function buildFailedState(mode: 'sync' | 'scan', errMsg: string, isAbort: boolea
     courseSummaries: [],
     authUrl: null,
     errorMessage: isAbort ? null : errMsg,
-    scanPreview: null,
   };
 }
 
@@ -233,7 +232,6 @@ async function handleStartSync(
         mode: cmd.mode,
         courseIds: cmd.courseIds,
         forceVerify: cmd.forceVerify,
-        forceRebuildIndex: cmd.forceRebuildIndex,
         signal,
       });
 
@@ -315,7 +313,7 @@ async function handleStartSync(
 
       await sendTerminal({
         type: 'RPC_SYNC_FINISHED',
-        result: buildFailedState(cmd.mode, errMsg, isAbort),
+        result: buildFailedState(cmd.mode ?? 'sync', errMsg, isAbort),
         hadNetworkError:
           !isAbort &&
           (err instanceof SyncNetworkError ||
@@ -332,7 +330,7 @@ async function handleStartSync(
           await callSwRpc({
             type: 'RPC_SYNC_FINISHED',
             result: buildFailedState(
-              cmd.mode,
+              cmd.mode ?? 'sync',
               'Sync stopped unexpectedly. Check the Activity Log and try again.',
               false
             ),
@@ -380,12 +378,11 @@ async function handleDiscoverCourses(onLockDecision?: (acquired: boolean) => voi
       await callSwRpc({
         type: 'RPC_UPDATE_PROGRESS',
         progress: {
-          status: 'scanning',
+          status: 'running',
           mode: 'discover',
           currentStep: 'Refreshing enrolled courses from UCL Moodle...',
           errorMessage: null,
           authUrl: null,
-          scanPreview: null,
           courseSummaries: [],
         },
         runId,
@@ -405,7 +402,6 @@ async function handleDiscoverCourses(onLockDecision?: (acquired: boolean) => voi
           currentStep: `Found ${courses.length} courses`,
           errorMessage: null,
           authUrl: null,
-          scanPreview: null,
           finishedAt: Date.now(),
         },
         runId,
@@ -437,7 +433,6 @@ async function handleDiscoverCourses(onLockDecision?: (acquired: boolean) => voi
               currentStep: 'Course refresh cancelled',
               errorMessage: null,
               authUrl: null,
-              scanPreview: null,
               finishedAt: Date.now(),
             }
           : {
@@ -445,7 +440,6 @@ async function handleDiscoverCourses(onLockDecision?: (acquired: boolean) => voi
               mode: null,
               errorMessage: err instanceof Error ? err.message : String(err),
               authUrl: null,
-              scanPreview: null,
               finishedAt: Date.now(),
             },
         runId,
@@ -461,7 +455,6 @@ async function handleDiscoverCourses(onLockDecision?: (acquired: boolean) => voi
               mode: null,
               errorMessage: 'Course refresh stopped unexpectedly. Please try again.',
               authUrl: null,
-              scanPreview: null,
               finishedAt: Date.now(),
             },
             runId,

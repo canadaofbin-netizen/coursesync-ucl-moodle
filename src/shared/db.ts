@@ -1,14 +1,108 @@
-import type {
-  CandidateCopyRecord,
-  IndexHashRecord,
-  SyncJournalEntry,
-  SyncLogEntry,
-} from './types';
+import type { SyncJournalEntry, SyncLogEntry } from './types';
 
 const DB_NAME = 'coursesync_ucl_db';
 const DB_VERSION = 1;
 const MAX_LOG_ENTRIES = 500;
+const DEST_KEY_PREFIX = 'dest::';
 
+type StoredJournalEntry = Omit<SyncJournalEntry, 'source'> & {
+  source?: string;
+  _rawResourceKey?: string;
+};
+
+export function encodeScopedKey(destinationKey: string, rawKey: string): string {
+  return `${DEST_KEY_PREFIX}${encodeURIComponent(destinationKey)}::${rawKey}`;
+}
+
+export function decodeScopedKey(storedKey: string): { destinationKey: string; rawKey: string } | null {
+  if (!storedKey.startsWith(DEST_KEY_PREFIX)) return null;
+  const sep = storedKey.indexOf('::', DEST_KEY_PREFIX.length);
+  if (sep === -1) return null;
+  try {
+    const destinationKey = decodeURIComponent(storedKey.slice(DEST_KEY_PREFIX.length, sep));
+    const rawKey = storedKey.slice(sep + 2);
+    return { destinationKey, rawKey };
+  } catch {
+    return null;
+  }
+}
+
+function unwrapJournalEntry(raw: StoredJournalEntry): SyncJournalEntry {
+  const parsed = typeof raw.resourceKey === 'string' ? decodeScopedKey(raw.resourceKey) : null;
+  const { _rawResourceKey, source: _rawSource, ...rest } = raw;
+  if (parsed) {
+    return {
+      ...rest,
+      source: 'live',
+      resourceKey: _rawResourceKey ?? parsed.rawKey,
+      destinationKey: raw.destinationKey ?? parsed.destinationKey,
+    };
+  }
+  return {
+    ...rest,
+    source: 'live',
+  };
+}
+
+function wrapJournalEntry(entry: SyncJournalEntry, destinationKey?: string): StoredJournalEntry {
+  const dk = destinationKey ?? entry.destinationKey;
+  const rawKey = decodeScopedKey(entry.resourceKey)?.rawKey ?? entry.resourceKey;
+  if (!dk) {
+    const { destinationKey: _dropDk, ...rest } = entry;
+    return { ...rest, source: 'live', resourceKey: rawKey };
+  }
+  return {
+    ...entry,
+    source: 'live',
+    destinationKey: dk,
+    _rawResourceKey: rawKey,
+    resourceKey: encodeScopedKey(dk, rawKey),
+  };
+}
+
+function shouldPreferLegacyOverScoped(
+  scoped: StoredJournalEntry | SyncJournalEntry,
+  legacy: StoredJournalEntry | SyncJournalEntry
+): boolean {
+  if (legacy.source === 'legacy_import' && scoped.source !== 'legacy_import') return false;
+  const scopedTs = Math.max(scoped.lastCheckedAt || 0, scoped.syncedAt || 0);
+  const legacyTs = Math.max(legacy.lastCheckedAt || 0, legacy.syncedAt || 0);
+  return legacyTs >= scopedTs;
+}
+
+function filterJournalForDestination(
+  rawEntries: StoredJournalEntry[],
+  destinationKey?: string,
+  opts?: { includeLegacy?: boolean }
+): SyncJournalEntry[] {
+  const unwrapped = rawEntries.map(unwrapJournalEntry);
+  if (!destinationKey) return unwrapped;
+  const includeLegacy = Boolean(opts?.includeLegacy);
+  if (!includeLegacy) {
+    return unwrapped.filter((e) => e.destinationKey === destinationKey);
+  }
+  const byKey = new Map<string, { entry: SyncJournalEntry; raw: StoredJournalEntry }>();
+  for (let i = 0; i < unwrapped.length; i++) {
+    const e = unwrapped[i];
+    if (e.destinationKey === destinationKey) {
+      byKey.set(e.resourceKey, { entry: e, raw: rawEntries[i] });
+    }
+  }
+  for (let i = 0; i < unwrapped.length; i++) {
+    const e = unwrapped[i];
+    if (!e.destinationKey) {
+      const existingScoped = byKey.get(e.resourceKey);
+      if (!existingScoped || shouldPreferLegacyOverScoped(existingScoped.raw, rawEntries[i])) {
+        byKey.set(e.resourceKey, { entry: e, raw: rawEntries[i] });
+      }
+    }
+  }
+  return Array.from(byKey.values(), (v) => v.entry);
+}
+
+/**
+ * Keep DB_VERSION = 1 store definitions intact so existing browser profiles open without VersionError.
+ */
 export const STORES = {
   SYNC_JOURNAL: 'syncJournal',
   CANDIDATE_COPIES: 'createdCandidateCopies',
@@ -54,7 +148,6 @@ export function openDb(): Promise<IDBDatabase> {
 
     req.onsuccess = () => {
       const db = req.result;
-      // Prevent multi-context upgrade deadlocks across Popup, Options, and Offscreen
       db.onversionchange = () => {
         db.close();
         dbPromise = null;
@@ -102,23 +195,68 @@ function txComplete(tx: IDBTransaction): Promise<void> {
 
 // --- Sync Journal ---
 
-export async function getJournalEntry(resourceKey: string): Promise<SyncJournalEntry | undefined> {
+export async function getJournalEntry(
+  resourceKey: string,
+  destinationKey?: string,
+  opts?: { includeLegacy?: boolean }
+): Promise<SyncJournalEntry | undefined> {
   const db = await openDb();
   const tx = db.transaction(STORES.SYNC_JOURNAL, 'readonly');
-  return txRequest(tx.objectStore(STORES.SYNC_JOURNAL).get(resourceKey));
+  const store = tx.objectStore(STORES.SYNC_JOURNAL);
+  if (destinationKey) {
+    const scopedRaw = await txRequest<StoredJournalEntry | undefined>(
+      store.get(encodeScopedKey(destinationKey, resourceKey))
+    );
+    const scoped = scopedRaw ? unwrapJournalEntry(scopedRaw) : undefined;
+    if (opts?.includeLegacy) {
+      const legacyRaw = await txRequest<StoredJournalEntry | undefined>(store.get(resourceKey));
+      if (legacyRaw) {
+        if (!scopedRaw || shouldPreferLegacyOverScoped(scopedRaw, legacyRaw)) {
+          return unwrapJournalEntry(legacyRaw);
+        }
+      }
+    }
+    return scoped;
+  }
+  const direct = await txRequest<StoredJournalEntry | undefined>(store.get(resourceKey));
+  if (direct) return unwrapJournalEntry(direct);
+  const all = await txRequest<StoredJournalEntry[]>(store.getAll());
+  let best: SyncJournalEntry | undefined;
+  for (const raw of all) {
+    const entry = unwrapJournalEntry(raw);
+    if (entry.resourceKey !== resourceKey) continue;
+    if (
+      !best ||
+      (entry.lastCheckedAt || entry.syncedAt) >= (best.lastCheckedAt || best.syncedAt)
+    ) {
+      best = entry;
+    }
+  }
+  return best;
 }
 
-export async function putJournalEntry(entry: SyncJournalEntry): Promise<void> {
+export async function putJournalEntry(
+  entry: SyncJournalEntry,
+  destinationKey?: string
+): Promise<void> {
   const db = await openDb();
   const tx = db.transaction(STORES.SYNC_JOURNAL, 'readwrite');
-  tx.objectStore(STORES.SYNC_JOURNAL).put(entry);
+  tx.objectStore(STORES.SYNC_JOURNAL).put(wrapJournalEntry(entry, destinationKey));
   await txComplete(tx);
 }
 
-export async function deleteJournalEntry(resourceKey: string): Promise<void> {
+export async function deleteJournalEntry(
+  resourceKey: string,
+  destinationKey?: string
+): Promise<void> {
   const db = await openDb();
   const tx = db.transaction(STORES.SYNC_JOURNAL, 'readwrite');
-  tx.objectStore(STORES.SYNC_JOURNAL).delete(resourceKey);
+  const store = tx.objectStore(STORES.SYNC_JOURNAL);
+  if (destinationKey) {
+    store.delete(encodeScopedKey(destinationKey, resourceKey));
+  } else {
+    store.delete(resourceKey);
+  }
   await txComplete(tx);
 }
 
@@ -126,92 +264,101 @@ export async function deleteJournalEntry(resourceKey: string): Promise<void> {
  * Atomically migrates a legacy journal key (e.g. `.../content/5/...`) to its canonical normalized
  * key (`.../content/0/...`) inside a single readwrite transaction so no duplicate entry remains.
  */
-export async function migrateJournalKey(oldKey: string, nextEntry: SyncJournalEntry): Promise<void> {
+export async function migrateJournalKey(
+  oldKey: string,
+  nextEntry: SyncJournalEntry,
+  destinationKey?: string
+): Promise<void> {
   const db = await openDb();
   const tx = db.transaction(STORES.SYNC_JOURNAL, 'readwrite');
   const store = tx.objectStore(STORES.SYNC_JOURNAL);
-  if (oldKey !== nextEntry.resourceKey) {
+  const dk = destinationKey ?? nextEntry.destinationKey;
+  const wrappedNext = wrapJournalEntry(nextEntry, dk);
+  const rawOld = decodeScopedKey(oldKey)?.rawKey ?? oldKey;
+  if (dk) {
+    const scopedOld = encodeScopedKey(dk, rawOld);
+    if (scopedOld !== wrappedNext.resourceKey) store.delete(scopedOld);
+    if (rawOld !== wrappedNext.resourceKey) store.delete(rawOld);
+  } else if (oldKey !== wrappedNext.resourceKey) {
     store.delete(oldKey);
   }
-  store.put(nextEntry);
+  store.put(wrappedNext);
   await txComplete(tx);
 }
 
-export async function getAllJournalEntries(): Promise<SyncJournalEntry[]> {
-  const db = await openDb();
-  const tx = db.transaction(STORES.SYNC_JOURNAL, 'readonly');
-  return txRequest(tx.objectStore(STORES.SYNC_JOURNAL).getAll());
-}
-
-export async function getJournalByCourse(courseId: number): Promise<SyncJournalEntry[]> {
-  const db = await openDb();
-  const tx = db.transaction(STORES.SYNC_JOURNAL, 'readonly');
-  return txRequest(tx.objectStore(STORES.SYNC_JOURNAL).index('by_courseId').getAll(courseId));
-}
-
-export async function importLegacyRidCache(
-  ridMap: Record<string, string>
-): Promise<{ imported: number; skippedExisting: number }> {
+/**
+ * Atomically namespaces all pre-v0.2.5 unscoped journal entries under `destinationKey` so upgrading
+ * users experience zero re-downloads AND switching destinations later never leaks or wipes history.
+ */
+export async function migrateLegacyJournalToDestination(destinationKey: string): Promise<number> {
+  if (!destinationKey) return 0;
   const db = await openDb();
   const tx = db.transaction(STORES.SYNC_JOURNAL, 'readwrite');
-  const store = tx.objectStore(STORES.SYNC_JOURNAL);
-  let imported = 0;
-  let skippedExisting = 0;
-  const now = Date.now();
+  const journalStore = tx.objectStore(STORES.SYNC_JOURNAL);
+  let migrated = 0;
 
-  for (const [rid, filename] of Object.entries(ridMap)) {
-    if (!/^\d+$/.test(rid) || typeof filename !== 'string' || !filename.trim()) continue;
-    const key = `rid:${rid}`;
-    const existing = await txRequest<SyncJournalEntry | undefined>(store.get(key));
-    if (existing) {
-      skippedExisting++;
+  const allJournal = await txRequest<StoredJournalEntry[]>(journalStore.getAll());
+  for (const raw of allJournal) {
+    if (typeof raw.resourceKey !== 'string' || raw.resourceKey.startsWith(DEST_KEY_PREFIX)) {
       continue;
     }
-    const entry: SyncJournalEntry = {
-      resourceKey: key,
-      rid,
-      courseId: 0,
-      s3ObjectKey: null,
-      etag: null,
-      lastModified: null,
-      httpContentLength: null,
-      finalFilename: filename.trim(),
-      relativePath: '',
-      sha256: null,
-      bytesWritten: 0,
-      originalSynced: true,
-      allyPdfStatus: 'not_applicable',
-      allyRetryCount: 0,
-      allyRelativePath: null,
-      allySha256: null,
-      syncedAt: now,
-      lastCheckedAt: 0,
-      source: 'legacy_import',
-    };
-    store.put(entry);
-    imported++;
+    const scopedKey = encodeScopedKey(destinationKey, raw.resourceKey);
+    const existing = await txRequest<StoredJournalEntry | undefined>(journalStore.get(scopedKey));
+    const rawTs = raw.lastCheckedAt || raw.syncedAt || 0;
+    const existingTs = existing ? existing.lastCheckedAt || existing.syncedAt || 0 : -1;
+    if (!existing || rawTs > existingTs) {
+      journalStore.put(wrapJournalEntry(unwrapJournalEntry(raw), destinationKey));
+    }
+    journalStore.delete(raw.resourceKey);
+    migrated++;
   }
 
   await txComplete(tx);
-  return { imported, skippedExisting };
+  return migrated;
 }
 
-// --- Candidate Copy Create-Once Registry ---
-
-export async function hasCandidateCopy(relativePath: string): Promise<boolean> {
+export async function getAllJournalEntries(
+  destinationKey?: string,
+  opts?: { includeLegacy?: boolean }
+): Promise<SyncJournalEntry[]> {
   const db = await openDb();
-  const tx = db.transaction(STORES.CANDIDATE_COPIES, 'readonly');
-  const found = await txRequest<CandidateCopyRecord | undefined>(
-    tx.objectStore(STORES.CANDIDATE_COPIES).get(relativePath)
+  const tx = db.transaction(STORES.SYNC_JOURNAL, 'readonly');
+  const all = await txRequest<StoredJournalEntry[]>(tx.objectStore(STORES.SYNC_JOURNAL).getAll());
+  return filterJournalForDestination(all, destinationKey, opts);
+}
+
+export async function getJournalByCourse(
+  courseId: number,
+  destinationKey?: string,
+  opts?: { includeLegacy?: boolean }
+): Promise<SyncJournalEntry[]> {
+  const db = await openDb();
+  const tx = db.transaction(STORES.SYNC_JOURNAL, 'readonly');
+  const rows = await txRequest<StoredJournalEntry[]>(
+    tx.objectStore(STORES.SYNC_JOURNAL).index('by_courseId').getAll(courseId)
   );
-  return Boolean(found);
+  return filterJournalForDestination(rows, destinationKey, opts);
 }
 
-export async function recordCandidateCopy(record: CandidateCopyRecord): Promise<void> {
-  const db = await openDb();
-  const tx = db.transaction(STORES.CANDIDATE_COPIES, 'readwrite');
-  tx.objectStore(STORES.CANDIDATE_COPIES).put(record);
-  await txComplete(tx);
+export async function findJournalEntryByPath(
+  relativePath: string,
+  destinationKey?: string
+): Promise<{ entry: SyncJournalEntry; isAllyPath: boolean; isPrimaryPath: boolean } | null> {
+  const target = relativePath.toLowerCase();
+  const entries = await getAllJournalEntries(destinationKey, { includeLegacy: true });
+  for (const entry of entries) {
+    if (entry.relativePath && entry.relativePath.toLowerCase() === target) {
+      return {
+        entry,
+        isPrimaryPath: true,
+        isAllyPath: entry.allyRelativePath?.toLowerCase() === target,
+      };
+    }
+    if (entry.allyRelativePath && entry.allyRelativePath.toLowerCase() === target) {
+      return { entry, isPrimaryPath: false, isAllyPath: true };
+    }
+  }
+  return null;
 }
 
 // --- File System Access API Handle ---
@@ -275,21 +422,6 @@ export async function clearDriveCacheStore(): Promise<void> {
   await txComplete(tx);
 }
 
-// --- Index Hash Dirty-Gating ---
-
-export async function getIndexHash(path: string): Promise<IndexHashRecord | undefined> {
-  const db = await openDb();
-  const tx = db.transaction(STORES.INDEX_HASHES, 'readonly');
-  return txRequest(tx.objectStore(STORES.INDEX_HASHES).get(path));
-}
-
-export async function putIndexHash(record: IndexHashRecord): Promise<void> {
-  const db = await openDb();
-  const tx = db.transaction(STORES.INDEX_HASHES, 'readwrite');
-  tx.objectStore(STORES.INDEX_HASHES).put(record);
-  await txComplete(tx);
-}
-
 // --- Activity Logs (capped at MAX_LOG_ENTRIES) ---
 
 export async function appendSyncLog(entry: Omit<SyncLogEntry, 'id'>): Promise<void> {
@@ -316,27 +448,52 @@ export async function getSyncLogs(limit = 200): Promise<SyncLogEntry[]> {
   return all.slice(-limit).reverse();
 }
 
+/**
+ * Clears ONLY the specified destination's journal entries (plus unmigrated unscoped legacy entries),
+ * preserving all other destinations' isolated sync journals intact.
+ */
+export async function clearDestinationSyncCache(
+  destinationKey: string,
+  options?: { clearDriveCache?: boolean }
+): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction([STORES.SYNC_JOURNAL, STORES.DRIVE_CACHE], 'readwrite');
+  const journalStore = tx.objectStore(STORES.SYNC_JOURNAL);
+  const allKeys = await txRequest<IDBValidKey[]>(journalStore.getAllKeys());
+  for (const key of allKeys) {
+    if (typeof key !== 'string') continue;
+    const parsed = decodeScopedKey(key);
+    if (!parsed || parsed.destinationKey === destinationKey) {
+      journalStore.delete(key);
+    }
+  }
+  if (options?.clearDriveCache) {
+    tx.objectStore(STORES.DRIVE_CACHE).clear();
+  }
+  await txComplete(tx);
+}
+
 export async function clearSyncCachesOnly(): Promise<void> {
   const db = await openDb();
-  const tx = db.transaction(
-    [STORES.SYNC_JOURNAL, STORES.INDEX_HASHES, STORES.DRIVE_CACHE],
-    'readwrite'
-  );
+  const tx = db.transaction([STORES.SYNC_JOURNAL, STORES.DRIVE_CACHE], 'readwrite');
   tx.objectStore(STORES.SYNC_JOURNAL).clear();
-  tx.objectStore(STORES.INDEX_HASHES).clear();
   tx.objectStore(STORES.DRIVE_CACHE).clear();
   await txComplete(tx);
 }
 
-export async function countJournalEntries(): Promise<number> {
-  const db = await openDb();
-  const tx = db.transaction(STORES.SYNC_JOURNAL, 'readonly');
-  return txRequest<number>(tx.objectStore(STORES.SYNC_JOURNAL).count());
+export async function countJournalEntries(destinationKey?: string): Promise<number> {
+  if (!destinationKey) {
+    const db = await openDb();
+    const tx = db.transaction(STORES.SYNC_JOURNAL, 'readonly');
+    return txRequest<number>(tx.objectStore(STORES.SYNC_JOURNAL).count());
+  }
+  const entries = await getAllJournalEntries(destinationKey, { includeLegacy: true });
+  return entries.length;
 }
 
 export async function clearAllDbStores(): Promise<void> {
   const db = await openDb();
-  const storeNames = Object.values(STORES);
+  const storeNames = Object.values(STORES).filter((name) => db.objectStoreNames.contains(name));
   const tx = db.transaction(storeNames, 'readwrite');
   for (const name of storeNames) {
     tx.objectStore(name).clear();

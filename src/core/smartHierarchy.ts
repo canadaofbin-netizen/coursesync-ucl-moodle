@@ -9,7 +9,6 @@ import type {
   CourseTerm,
   DiscoveredCourse,
   DiscoveredItem,
-  YearGrouping,
 } from '../shared/types';
 import { sanitizePathSegment, splitFilenameExt } from './filenameResolver';
 
@@ -119,9 +118,8 @@ function academicMonthIndex(sec: number, academicStartYear: number): number {
   return (year - academicStartYear) * 12 + (month - 1) - 8;
 }
 
-/** Term: override > title marker (`course.term`) > inferred from startDate/endDate > null. */
-export function resolveCourseTerm(course: DiscoveredCourse, pref: CoursePreference | undefined): CourseTerm | null {
-  if (pref?.termOverride) return pref.termOverride;
+/** Term: title marker (`course.term`) > inferred from startDate/endDate > null. */
+export function resolveCourseTerm(course: DiscoveredCourse): CourseTerm | null {
   if (course.term) return course.term;
 
   const start = course.startDate;
@@ -176,9 +174,7 @@ function fitLabelAtWord(label: string, maxLength: number): string {
   return lastSpace >= Math.floor(maxLength * 0.6) ? head.slice(0, lastSpace) : clean;
 }
 
-function courseSegment(course: DiscoveredCourse, pref: CoursePreference | undefined, maxLength: number): string {
-  const custom = pref?.customFolderName?.trim();
-  if (custom) return sanitizePathSegment(fitLabelAtWord(custom, maxLength), { maxLength });
+function courseSegment(course: DiscoveredCourse, maxLength: number): string {
   const label =
     course.codes.length > 0 && course.cleanTitle
       ? `${course.primaryCode} - ${course.cleanTitle}`
@@ -187,34 +183,26 @@ function courseSegment(course: DiscoveredCourse, pref: CoursePreference | undefi
 }
 
 /**
- * Course root relative to the sync root, e.g. `2026-27/MODU0001 - Research Methods`,
- * `2026-27/Term 1/MODU0001 - Research Methods`, or `99 Department & Hubs/Department Student Hub`.
- * A non-empty `pref.customFolderName` replaces only the course segment (L2).
+ * Course root relative to the sync root, e.g. `2026-27/MODU0001 - Research Methods`
+ * or `99 Department & Hubs/Department Student Hub`.
  */
 export function buildSmartCourseRoot(opts: {
   course: DiscoveredCourse;
-  effectiveCategory: CourseCategoryType;
-  yearGrouping: YearGrouping;
-  pref: CoursePreference | undefined;
+  effectiveCategory?: CourseCategoryType;
+  pref?: CoursePreference;
   nowMs: number;
   /** Cap of the course segment (see `smartCourseSegmentMaxFor`). Default 60. */
   maxCourseSegmentLength?: number;
 }): string {
-  const { course, effectiveCategory, yearGrouping, pref, nowMs } = opts;
+  const { course, pref, nowMs } = opts;
+  const effectiveCategory = opts.effectiveCategory ?? course.categoryType;
   const seg = courseSegment(
     course,
-    pref,
     Math.max(8, Math.min(SMART_COURSE_SEGMENT_MAX, opts.maxCourseSegmentLength ?? SMART_COURSE_SEGMENT_MAX))
   );
   if (effectiveCategory === 'support') return `${SUPPORT_HUB_FOLDER}/${seg}`;
 
-  const parts = [resolveAcademicYearFolder(course, pref, nowMs)];
-  if (yearGrouping === 'year_and_term') {
-    const term = resolveCourseTerm(course, pref);
-    if (term) parts.push(termFolderName(term));
-  }
-  parts.push(seg);
-  return parts.join('/');
+  return `${resolveAcademicYearFolder(course, pref, nowMs)}/${seg}`;
 }
 
 // ---------------------------------------------------------------------------

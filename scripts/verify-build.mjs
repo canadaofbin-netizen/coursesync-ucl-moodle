@@ -40,9 +40,27 @@ if (!fs.existsSync(manifestPath)) {
 }
 
 const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
+const manifestTemplate = JSON.parse(
+  fs.readFileSync(path.join(rootDir, 'manifest.template.json'), 'utf8')
+);
 
-// 1. Validate required manifest fields & CWS/Edge store limits & trademark constraints
+// 1. Validate required manifest fields, version sync, content_scripts & CWS/Edge store limits
 if (manifest.manifest_version !== 3) errors.push('manifest_version must be 3');
+if (manifest.version !== pkg.version) {
+  errors.push(
+    `manifest.version ("${manifest.version}") does not match package.json version ("${pkg.version}")`
+  );
+}
+const expectedContentScripts = (manifestTemplate.content_scripts || []).flatMap(
+  (cs) => cs.js || []
+);
+const actualContentScripts = (manifest.content_scripts || []).flatMap((cs) => cs.js || []);
+for (const expectedCs of expectedContentScripts) {
+  if (!actualContentScripts.includes(expectedCs)) {
+    errors.push(`manifest.content_scripts missing required script from template: "${expectedCs}"`);
+  }
+}
 if (!manifest.name || manifest.name.length > 45) {
   errors.push(`CWS name limit exceeded (max 45 chars): ${(manifest.name || '').length}`);
 }

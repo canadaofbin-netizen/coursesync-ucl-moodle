@@ -71,14 +71,6 @@ export class MemoryAdapter implements StorageAdapter {
     return { path: relativePath, bytesWritten, sha256, remoteId: `id:${relativePath}` };
   }
 
-  async createIfNotExistsStream(relativePath: string, source: StreamSource): Promise<WriteResult> {
-    if (this.files.has(relativePath)) {
-      await source.restStream?.cancel().catch(() => {});
-      return { path: relativePath, bytesWritten: 0, sha256: '', skippedExisting: true };
-    }
-    return this.writeStream(relativePath, source);
-  }
-
   async writeText(relativePath: string, content: string): Promise<WriteResult> {
     const bytes = new TextEncoder().encode(content);
     this.files.set(relativePath, bytes);
@@ -257,13 +249,13 @@ export function makeMoodle(state: MoodleState) {
   return { fetchImpl, bodyStats, allyApiCalls, urlsFor };
 }
 
+export const COURSE_ROOT = '2026-27/PALS0045 - Intermediate Statistical Methods';
+export const LECTURES_DIR = `${COURSE_ROOT}/01 Lectures`;
+
 export function config(overrides: Partial<SyncConfig> = {}): SyncConfig {
   return {
     ...DEFAULT_CONFIG,
-    namingPreset: 'clean_mirror',
-    normalizeFilenames: false,
-    generateIndexMd: false,
-    candidateNumber: 'ABCD1',
+    courseSelectionConfirmed: true,
     ...overrides,
   };
 }

@@ -1,8 +1,8 @@
 # Chrome Web Store & Microsoft Edge Add-ons Submission Pack
 
 Release packages are built and verified in `release/`:
-- **Chrome Web Store:** `release/coursesync-ucl-moodle-cws-v0.2.4.zip` (`"key"` stripped, live at https://chromewebstore.google.com/detail/coursesync-for-ucl-moodle/hdkdmgioloffoldbloohehfjdjbdghoo)
-- **Microsoft Edge Add-ons Store:** `release/coursesync-ucl-moodle-edge-v0.2.4.zip` (`"key"` stripped, live at https://microsoftedge.microsoft.com/addons/detail/coursesync-for-ucl-moodle/gnglnkmoiheahjhdnfiljgdplmpnlmla)
+- **Chrome Web Store:** `release/coursesync-ucl-moodle-cws-v0.2.5.zip` (`"key"` stripped, live at https://chromewebstore.google.com/detail/coursesync-for-ucl-moodle/hdkdmgioloffoldbloohehfjdjbdghoo)
+- **Microsoft Edge Add-ons Store:** `release/coursesync-ucl-moodle-edge-v0.2.5.zip` (`"key"` stripped, live at https://microsoftedge.microsoft.com/addons/detail/coursesync-for-ucl-moodle/gnglnkmoiheahjhdnfiljgdplmpnlmla)
 
 ---
 
@@ -10,7 +10,7 @@ Release packages are built and verified in `release/`:
 
 - **Extension Name:** `CourseSync for UCL Moodle (Unofficial)`
 - **Short Name:** `CourseSync`
-- **Version:** `0.2.4`
+- **Version:** `0.2.5`
 - **Category:** `Productivity` (or `Education`)
 - **Language:** `English (UK)`
 - **Homepage URL:** `https://coursesync.me/`
@@ -42,7 +42,7 @@ Release packages are built and verified in `release/`:
 | Permission / Host | Justification |
 | :--- | :--- |
 | `alarms` | Schedules daily user-configured automatic Moodle syncs (e.g., 08:00) and wake-from-sleep catch-up without keeping a persistent background process running. |
-| `downloads` | Saves organized course materials into a user-configured subfolder inside the browser's `Downloads/` directory when the Downloads destination is selected. |
+| `downloads` | Saves organized course materials into a user-configured subfolder inside the browser's `Downloads/` directory, reveals synced files in the OS folder when clicked, and resolves UCL Moodle cross-origin S3 download redirects cleanly without leaving temporary files. |
 | `downloads.ui` | Temporarily hides repetitive download shelf popups during multi-file sync batches and restores the browser default immediately afterward. |
 | `notifications` | Notifies the user when a scheduled sync finishes with new files, when Moodle sign-in or verification is needed, or when a local folder needs permission re-confirmation. |
 | `offscreen` | Parses Moodle HTML with `DOMParser`, computes streaming SHA-256 hashes, and spools large downloads (`>10 MiB`) via OPFS without hitting the Service Worker idle limit. |
@@ -66,10 +66,10 @@ Release packages are built and verified in `release/`:
 ---
 
 ## 5. Store Listing Status
-- **Chrome Web Store** ([chrome.google.com/webstore/devconsole](https://chrome.google.com/webstore/devconsole)) — **Live (submitting `v0.2.4`):**
+- **Chrome Web Store** ([chrome.google.com/webstore/devconsole](https://chrome.google.com/webstore/devconsole)) — **Live (submitting `v0.2.5`):**
   - Listing: https://chromewebstore.google.com/detail/coursesync-for-ucl-moodle/hdkdmgioloffoldbloohehfjdjbdghoo
-  - Item ID: `hdkdmgioloffoldbloohehfjdjbdghoo` | Package: `release/coursesync-ucl-moodle-cws-v0.2.4.zip`
-- **Microsoft Edge Add-ons** ([partner.microsoft.com/dashboard/microsoftedge](https://partner.microsoft.com/dashboard/microsoftedge)) — **Live (submitting `v0.2.4`):**
+  - Item ID: `hdkdmgioloffoldbloohehfjdjbdghoo` | Package: `release/coursesync-ucl-moodle-cws-v0.2.5.zip`
+- **Microsoft Edge Add-ons** ([partner.microsoft.com/dashboard/microsoftedge](https://partner.microsoft.com/dashboard/microsoftedge)) — **Live (submitting `v0.2.5`):**
   - Listing: https://microsoftedge.microsoft.com/addons/detail/coursesync-for-ucl-moodle/gnglnkmoiheahjhdnfiljgdplmpnlmla
-  - CRX ID: `gnglnkmoiheahjhdnfiljgdplmpnlmla` | Package: `release/coursesync-ucl-moodle-edge-v0.2.4.zip`
+  - CRX ID: `gnglnkmoiheahjhdnfiljgdplmpnlmla` | Package: `release/coursesync-ucl-moodle-edge-v0.2.5.zip`
 - **Google OAuth Brand Verification:** **Approved (`In production`)** for `coursesync.me` (`drive.file` scope).

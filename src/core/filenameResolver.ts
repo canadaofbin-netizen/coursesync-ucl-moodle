@@ -1,7 +1,6 @@
 import {
   MAX_LOCAL_RELATIVE_PATH_LENGTH,
   MAX_LOCAL_SEGMENT_LENGTH,
-  PRESERVED_DATASET_EXTENSIONS,
   RESERVED_FILENAME_LENGTH,
   SHELL_DANGEROUS_EXTENSIONS,
   WINDOWS_RESERVED_NAMES,
@@ -142,9 +141,7 @@ export function splitFilenameExt(filename: string): { stem: string; ext: string 
     return { stem: trimmed, ext: '' };
   }
   const stem = trimmed.slice(0, dot).trimEnd();
-  // Preserve original casing for code/dataset extensions; normalize common doc/media extensions safely
-  const ext = PRESERVED_DATASET_EXTENSIONS.has(rawExt.toLowerCase()) ? rawExt : rawExt;
-  return { stem, ext };
+  return { stem, ext: rawExt };
 }
 
 export function cleanRawFilename(raw: string): string {

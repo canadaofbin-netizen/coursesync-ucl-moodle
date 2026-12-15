@@ -198,7 +198,7 @@ describe('P0-3: Europe/London academic year, false-positive guards & HTML fallba
     });
 
     const eng = new SyncEngine({
-      config: { ...DEFAULT_CONFIG, namingPreset: 'smart_hierarchy', allyEnabled: false },
+      config: { ...DEFAULT_CONFIG, courseSelectionConfirmed: true, allyEnabled: false },
       adapter,
       fetchImpl: mockFetch as unknown as typeof fetch,
       rateLimiter: new RateLimiter(2, 0, 0),
@@ -405,7 +405,7 @@ describe('P0-2: Course root collision disambiguation (60-char safe, full-catalog
 
     // Run 1 (October): only Term 1 active, Term 2 inactive in catalog
     await new SyncEngine({
-      config: { ...DEFAULT_CONFIG, namingPreset: 'smart_hierarchy', allyEnabled: false, coursePreferences: prefs },
+      config: { ...DEFAULT_CONFIG, courseSelectionConfirmed: true, allyEnabled: false, coursePreferences: prefs },
       adapter,
       fetchImpl: makeMockFetch() as unknown as typeof fetch,
       rateLimiter: new RateLimiter(2, 0, 0),
@@ -420,7 +420,7 @@ describe('P0-2: Course root collision disambiguation (60-char safe, full-catalog
     c101Active = false;
     c102Active = true;
     await new SyncEngine({
-      config: { ...DEFAULT_CONFIG, namingPreset: 'smart_hierarchy', allyEnabled: false, coursePreferences: prefs },
+      config: { ...DEFAULT_CONFIG, courseSelectionConfirmed: true, allyEnabled: false, coursePreferences: prefs },
       adapter,
       fetchImpl: makeMockFetch() as unknown as typeof fetch,
       rateLimiter: new RateLimiter(2, 0, 0),
@@ -437,7 +437,7 @@ describe('P0-2: Course root collision disambiguation (60-char safe, full-catalog
     // Run 3: lecturer fixes a typo in Course 101's Moodle title -> pinnedSmartRoot keeps Course 101 unsplit!
     course101Title = `COMP0088: Fixed Typo Title (Term 1) 26/27`;
     const eng3 = new SyncEngine({
-      config: { ...DEFAULT_CONFIG, namingPreset: 'smart_hierarchy', allyEnabled: false, coursePreferences: prefs },
+      config: { ...DEFAULT_CONFIG, courseSelectionConfirmed: true, allyEnabled: false, coursePreferences: prefs },
       adapter,
       fetchImpl: makeMockFetch() as unknown as typeof fetch,
       rateLimiter: new RateLimiter(2, 0, 0),
@@ -529,19 +529,10 @@ describe('P0-1: Atomic $revision journal migration & legacy sectionNumber anti-h
       throw new Error(`Unexpected URL: ${url}`);
     });
 
-    // Scan mode must NOT mutate IDB
-    const scanRes = await new SyncEngine({
-      config: { ...DEFAULT_CONFIG, allyEnabled: false },
-      adapter,
-      fetchImpl: mockFetch as unknown as typeof fetch,
-      rateLimiter: new RateLimiter(2, 0, 0),
-    }).run({ mode: 'scan' });
-    expect(scanRes.scanPreview?.[0]?.status).toBe('exists');
-    expect((await getJournalByCourse(101)).map((e) => e.resourceKey)).toEqual([legacyKey]);
-
     // Live sync atomically migrates legacyKey -> canonicalKey with 0 downloads & 0 duplicates
+    expect((await getJournalByCourse(101)).map((e) => e.resourceKey)).toEqual([legacyKey]);
     const syncRes = await new SyncEngine({
-      config: { ...DEFAULT_CONFIG, allyEnabled: false },
+      config: { ...DEFAULT_CONFIG, courseSelectionConfirmed: true, allyEnabled: false },
       adapter,
       fetchImpl: mockFetch as unknown as typeof fetch,
       rateLimiter: new RateLimiter(2, 0, 0),
@@ -643,7 +634,7 @@ describe('P0-1: Atomic $revision journal migration & legacy sectionNumber anti-h
     });
 
     await new SyncEngine({
-      config: { ...DEFAULT_CONFIG, namingPreset: 'smart_hierarchy', allyEnabled: false, coursePreferences: legacyPrefs },
+      config: { ...DEFAULT_CONFIG, courseSelectionConfirmed: true, allyEnabled: false, coursePreferences: legacyPrefs },
       adapter,
       fetchImpl: mockFetch as unknown as typeof fetch,
       rateLimiter: new RateLimiter(2, 0, 0),
@@ -680,13 +671,9 @@ describe('P0-1: Atomic $revision journal migration & legacy sectionNumber anti-h
     const opts = {
       course,
       courseRootFolder: root,
-      preset: 'smart_hierarchy' as const,
-      candidateNumber: '',
       allyAlwaysKeepCopy: false,
       maxRelativePathLength: 180,
       maxSegmentLength: 65,
-      normalizeFilenames: true,
-      readingsLayout: 'flat_tagged' as const,
     };
 
     const lec = organizeItemPath({ ...opts, item: baseItem, resolvedFilename: 'L2_bayes.pdf' });
@@ -1372,16 +1359,12 @@ describe('Adversarial review regression tests', () => {
       courseRootFolder: root,
       item,
       resolvedFilename: 'Lecture_02.pdf',
-      preset: 'smart_hierarchy',
-      candidateNumber: '',
       allyAlwaysKeepCopy: false,
       maxRelativePathLength: 180,
       maxSegmentLength: 65,
-      normalizeFilenames: false,
-      readingsLayout: 'flat_tagged',
       pinnedSectionFolderName: 'Introduction',
     });
-    expect(lec.relativePath).toBe(`${root}/01 Lectures/Introduction/Lecture_02.pdf`);
+    expect(lec.relativePath).toBe(`${root}/01 Lectures/Introduction/Lecture 02.pdf`);
     expect(lec.sectionFolderName).toBe('Introduction');
 
     const reading = organizeItemPath({
@@ -1389,19 +1372,15 @@ describe('Adversarial review regression tests', () => {
       courseRootFolder: root,
       item: { ...item, activityName: 'Essential Reading: Paper' },
       resolvedFilename: 'paper.pdf',
-      preset: 'smart_hierarchy',
-      candidateNumber: '',
       allyAlwaysKeepCopy: false,
       maxRelativePathLength: 180,
       maxSegmentLength: 65,
-      normalizeFilenames: false,
-      readingsLayout: 'flat_tagged',
       pinnedSectionFolderName: 'Introduction',
     });
-    expect(reading.relativePath).toBe(`${root}/03 Readings/paper.pdf`);
+    expect(reading.relativePath).toBe(`${root}/03 Readings/Essential Reading - Paper.pdf`);
   });
 
-  it('Bug 2: Pass 2 disambiguates colliding customFolderName against pinnedSmartRoot and colliding customFolderNames', async () => {
+  it('Bug 2: Pass 2 disambiguates colliding support hub root against already-synced pinnedSmartRoot', async () => {
     const adapter = new MemoryAdapter();
     const hub2526 = makeCourse({
       id: 201,
@@ -1427,7 +1406,7 @@ describe('Adversarial review regression tests', () => {
     });
     const prefs: Record<number, CoursePreference> = {
       201: { courseId: 201, pinnedSmartRoot: '99 Department & Hubs/PALS Student Hub' },
-      202: { courseId: 202, customFolderName: 'PALS Student Hub' },
+      202: { courseId: 202 },
     };
 
     const mockFetch = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
@@ -1478,7 +1457,7 @@ describe('Adversarial review regression tests', () => {
     await new SyncEngine({
       config: {
         ...DEFAULT_CONFIG,
-        namingPreset: 'smart_hierarchy',
+        courseSelectionConfirmed: true,
         allyEnabled: false,
         discoveredCourses: [hub2526, hub2627],
         lastCourseDiscoveryAt: Date.now(),
@@ -1569,7 +1548,7 @@ describe('Adversarial review regression tests', () => {
     const res = await new SyncEngine({
       config: {
         ...DEFAULT_CONFIG,
-        namingPreset: 'smart_hierarchy',
+        courseSelectionConfirmed: true,
         allyEnabled: false,
         discoveredCourses: [c101, c102Empty],
         lastCourseDiscoveryAt: Date.now(),
@@ -1588,16 +1567,19 @@ describe('Adversarial review regression tests', () => {
     expect(prefs[102]?.pinnedSmartRoot).toBeUndefined();
   });
 
-  it('Bug 4: scan mode picks newest legacy $revision entry and normalizes its key in courseUsedPaths without mutating IDB', async () => {
+  it('Bug 4: forceVerify sync picks newest legacy $revision entry and normalizes its key in courseUsedPaths without creating _v2 duplicates', async () => {
     const olderKey = 'url:/pluginfile.php/99/mod_folder/content/5/handout.pdf';
     const newerKey = 'url:/pluginfile.php/99/mod_folder/content/7/handout.pdf';
+    const canonicalKey = 'url:/pluginfile.php/99/mod_folder/content/0/handout.pdf';
     const relPath = '2026-27/BASC0047 - Machine Reasoning/02 Seminars & Labs/Week 01 - Intro/Lab 1/Handout.pdf';
+    const bodyBytes = pdfBody('handout');
     await putJournalEntry(
       makeJournalEntry({
         resourceKey: olderKey,
         rid: null,
         courseId: 101,
         etag: '"old-etag"',
+        httpContentLength: bodyBytes.byteLength,
         finalFilename: 'handout.pdf',
         relativePath: relPath,
         syncedAt: 500,
@@ -1610,6 +1592,7 @@ describe('Adversarial review regression tests', () => {
         rid: null,
         courseId: 101,
         etag: '"new-etag"',
+        httpContentLength: bodyBytes.byteLength,
         finalFilename: 'handout.pdf',
         relativePath: relPath,
         syncedAt: 2000,
@@ -1618,7 +1601,7 @@ describe('Adversarial review regression tests', () => {
     );
 
     const adapter = new MemoryAdapter();
-    adapter.files.set(relPath, pdfBody('handout'));
+    adapter.files.set(relPath, bodyBytes);
     let serverEtag = '"new-etag"';
     const mockFetch = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
       if (url.includes('/my/courses.php')) return new Response('<html>"sesskey":"SK"</html>', { status: 200 });
@@ -1669,17 +1652,23 @@ describe('Adversarial review regression tests', () => {
       }
       if (url.includes('/course/view.php')) return new Response('<html></html>', { status: 200 });
       if (url.includes('/pluginfile.php/')) {
-        return new Response(null, {
+        return new Response(bodyBytes as BodyInit, {
           status: 200,
-          headers: { etag: serverEtag, 'content-length': '100', 'content-type': 'application/pdf' },
+          headers: {
+            etag: serverEtag,
+            'content-length': String(bodyBytes.byteLength),
+            'content-type': 'application/pdf',
+          },
         });
       }
       throw new Error(`Unexpected URL: ${url}`);
     });
 
-    const scanRes = await new SyncEngine({
+    const syncRes = await new SyncEngine({
       config: {
         ...DEFAULT_CONFIG,
+        courseSelectionConfirmed: true,
+        revisionCheckWindow: 'all_active',
         allyEnabled: false,
         discoveredCourses: [makeCourse()],
         lastCourseDiscoveryAt: Date.now(),
@@ -1687,20 +1676,46 @@ describe('Adversarial review regression tests', () => {
       adapter,
       fetchImpl: mockFetch as unknown as typeof fetch,
       rateLimiter: new RateLimiter(2, 0, 0),
-    }).run({ mode: 'scan', forceVerify: true });
+    }).run({ mode: 'sync', forceVerify: true });
 
-    // Matched newerKey's etag -> exists (not falsely flagged as updated), and IDB stayed read-only!
-    expect(scanRes.scanPreview?.[0]?.status).toBe('exists');
-    expect(scanRes.scanPreview?.[0]?.relativePath).toBe(relPath);
-    expect((await getAllJournalEntries()).map((e) => e.resourceKey).sort()).toEqual([olderKey, newerKey]);
+    // Matched newerKey's etag -> 0 re-downloads and legacy entries deduplicated to canonicalKey!
+    expect(syncRes.newFilesCount).toBe(0);
+    expect(syncRes.updatedFilesCount).toBe(0);
+    expect((await getAllJournalEntries()).map((e) => e.resourceKey)).toEqual([canonicalKey]);
 
-    // When the file actually changes (new etag) and is missing on disk, scan previews at `relPath`
-    // (NOT `handout_v2.pdf`!) because `courseUsedPaths` carries the normalized `normKey`.
+    // Re-seed olderKey + newerKey, remove the file on disk, and serve a revised etag -> re-downloads cleanly to `relPath` (NOT `_v2`)!
+    await clearAllDbStores();
+    await putJournalEntry(
+      makeJournalEntry({
+        resourceKey: olderKey,
+        rid: null,
+        courseId: 101,
+        etag: '"old-etag"',
+        finalFilename: 'handout.pdf',
+        relativePath: relPath,
+        syncedAt: 500,
+        lastCheckedAt: 500,
+      })
+    );
+    await putJournalEntry(
+      makeJournalEntry({
+        resourceKey: newerKey,
+        rid: null,
+        courseId: 101,
+        etag: '"new-etag"',
+        finalFilename: 'handout.pdf',
+        relativePath: relPath,
+        syncedAt: 2000,
+        lastCheckedAt: 2000,
+      })
+    );
     adapter.files.clear();
     serverEtag = '"revised-etag"';
-    const scanRes2 = await new SyncEngine({
+    const syncRes2 = await new SyncEngine({
       config: {
         ...DEFAULT_CONFIG,
+        courseSelectionConfirmed: true,
+        revisionCheckWindow: 'all_active',
         allyEnabled: false,
         discoveredCourses: [makeCourse()],
         lastCourseDiscoveryAt: Date.now(),
@@ -1708,10 +1723,10 @@ describe('Adversarial review regression tests', () => {
       adapter,
       fetchImpl: mockFetch as unknown as typeof fetch,
       rateLimiter: new RateLimiter(2, 0, 0),
-    }).run({ mode: 'scan', forceVerify: true });
-    expect(scanRes2.scanPreview?.[0]?.relativePath).toBe(relPath);
-    expect(scanRes2.scanPreview?.[0]?.relativePath).not.toContain('_v2');
-    expect((await getAllJournalEntries()).map((e) => e.resourceKey).sort()).toEqual([olderKey, newerKey]);
+    }).run({ mode: 'sync', forceVerify: true });
+    expect(syncRes2.updatedFilesCount).toBe(1);
+    expect(adapter.files.has(relPath)).toBe(true);
+    expect(adapter.keys().some((k) => k.includes('_v2'))).toBe(false);
   });
 
   it('Bug 5 + live P0-6: preserves unstripped custom Google URL over DEFAULT_CONFIG AND recovers v0.1.0 empty Picker key in SW UI_GOOGLE_OPEN_PICKER', async () => {

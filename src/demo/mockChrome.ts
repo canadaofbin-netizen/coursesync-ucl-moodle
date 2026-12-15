@@ -2,6 +2,7 @@ import {
   computeNextAutoAlarmTimestamp,
   computeNextDailyAlarmTimestamp,
   computeNextOnceDailyAlarmTimestamp,
+  getAcademicDayKey,
 } from '../background/scheduler';
 import {
   DEFAULT_CONFIG,
@@ -11,20 +12,28 @@ import {
   STORAGE_KEYS,
 } from '../shared/constants';
 import { appendSyncLog, clearAllDbStores } from '../shared/db';
+import { computeDestinationKey, mergeDailySummaries } from '../shared/destinationKey';
 import type {
   CoursePreference,
   CoursePreferencePatch,
   DiscoveredCourse,
   DiscoveredItem,
-  ScanPreviewItem,
+  PersistedDailySummary,
   SyncConfig,
   SyncProgressState,
+  SyncedFileRef,
+  UiOpenFileResponse,
   UiToSwMessage,
 } from '../shared/types';
-import { buildCourseRootFolder, organizeItemPath } from '../core/fileOrganizer';
+import { organizeItemPath } from '../core/fileOrganizer';
 import { buildSmartCourseRoot } from '../core/smartHierarchy';
 import { mustKeepOriginalFilename } from '../core/filenameNormalizer';
-import { applyGoogleConfigPatch, mergeCoursePreference, resolveFormatPatch } from '../shared/configMigration';
+import {
+  applyGoogleConfigPatch,
+  isCourseEnabledByConfig,
+  mergeCoursePreference,
+  resolveFormatPatch,
+} from '../shared/configMigration';
 
 export const DEMO_COURSES: DiscoveredCourse[] = [
   {
@@ -269,7 +278,7 @@ type StorageChangeListener = (
 export interface VirtualFileEntry {
   path: string;
   bytes: number;
-  kind: 'original' | 'ally_pdf' | 'candidate_copy' | 'index';
+  kind: 'original' | 'ally_pdf';
 }
 
 export interface DemoController {
@@ -295,10 +304,32 @@ function stripFolderPins(
     const {
       sectionFolderNames: _dropSec,
       pinnedSmartRoot: _dropRoot,
-      assignedFolderName: _dropAssigned,
       ...rest
     } = pref;
     out[Number(k)] = rest;
+  }
+  return out;
+}
+
+function materializeUnconfirmedExclusions(
+  prevConfirmed: boolean,
+  courses: DiscoveredCourse[],
+  prefs: Record<number, CoursePreference>,
+  explicitlyToggledIds?: ReadonlySet<number>
+): Record<number, CoursePreference> {
+  if (prevConfirmed || courses.length === 0) return prefs;
+  const out: Record<number, CoursePreference> = { ...prefs };
+  for (const c of courses) {
+    if (explicitlyToggledIds?.has(c.id)) continue;
+    const existing = out[c.id];
+    if (typeof existing?.enabled === 'boolean') continue;
+    const enabledInUnconfirmed = isCourseEnabledByConfig(c, {
+      coursePreferences: out,
+      courseSelectionConfirmed: false,
+    });
+    if (!enabledInUnconfirmed && c.isInProgress) {
+      out[c.id] = { ...(existing ?? {}), courseId: c.id, enabled: false };
+    }
   }
   return out;
 }
@@ -349,8 +380,38 @@ export function installDemoChromeMock(
   }
 
   let progress: SyncProgressState = { ...INITIAL_PROGRESS };
-  let virtualFiles: VirtualFileEntry[] = [];
-  const syncedKeys = new Set<string>();
+  const virtualFilesByDest = new Map<string, VirtualFileEntry[]>();
+  const syncedKeysByDest = new Map<string, Set<string>>();
+  const lastSuccessByDest = new Map<string, number>();
+  let dailySummary: PersistedDailySummary | null = null;
+  let nextDemoDownloadId = 1000;
+
+  const currentDestKey = () => computeDestinationKey(config);
+  const getDestSyncedKeys = (destKey: string): Set<string> => {
+    let set = syncedKeysByDest.get(destKey);
+    if (!set) {
+      set = new Set<string>();
+      syncedKeysByDest.set(destKey, set);
+    }
+    return set;
+  };
+  const getDestVirtualFiles = (destKey: string): VirtualFileEntry[] =>
+    virtualFilesByDest.get(destKey) ?? [];
+
+  const makeDemoRemoteId = (destMode: SyncConfig['destinationMode'], suffix: string): string | undefined => {
+    if (destMode === 'downloads') return String(++nextDemoDownloadId);
+    if (destMode === 'google_drive') return `demoDriveFile_${suffix.replace(/[^A-Za-z0-9_-]/g, '_')}`;
+    return undefined;
+  };
+
+  const resetTransientForDestSwitch = (nextCfg: SyncConfig) => {
+    const nextKey = computeDestinationKey(nextCfg);
+    dailySummary = null;
+    emitProgressChange({
+      ...INITIAL_PROGRESS,
+      lastSuccessAt: lastSuccessByDest.get(nextKey) ?? null,
+    });
+  };
 
   const notifySubscribers = () => {
     for (const fn of uiSubscribers) fn();
@@ -374,36 +435,19 @@ export function installDemoChromeMock(
   };
 
   function planEnabledFiles(currentCfg: SyncConfig) {
-    const enabledCourses = currentCfg.discoveredCourses.filter((c) => {
-      const pref = currentCfg.coursePreferences[c.id];
-      return typeof pref?.enabled === 'boolean' ? pref.enabled : c.isInProgress;
-    });
+    const enabledCourses = currentCfg.discoveredCourses.filter((c) =>
+      isCourseEnabledByConfig(c, currentCfg)
+    );
 
-    let creditIdx = 0;
-    let supportIdx = 0;
     const courseRoots = new Map<number, { course: DiscoveredCourse; root: string }>();
     for (const c of enabledCourses) {
       const pref = currentCfg.coursePreferences[c.id];
-      const cat = pref?.categoryOverride ?? c.categoryType;
-      if (cat === 'credit') creditIdx++;
-      else supportIdx++;
-      const root =
-        currentCfg.namingPreset === 'smart_hierarchy'
-          ? buildSmartCourseRoot({
-              course: c,
-              effectiveCategory: cat,
-              yearGrouping: currentCfg.yearGrouping,
-              pref,
-              nowMs: Date.now(),
-            })
-          : buildCourseRootFolder(
-              c,
-              currentCfg.namingPreset,
-              creditIdx,
-              supportIdx,
-              cat,
-              pref?.customFolderName
-            );
+      const root = buildSmartCourseRoot({
+        course: c,
+        effectiveCategory: c.categoryType,
+        pref,
+        nowMs: Date.now(),
+      });
       courseRoots.set(c.id, { course: c, root });
     }
 
@@ -413,7 +457,6 @@ export function installDemoChromeMock(
       /** null when the original is not stored (PDF unification). */
       relPath: string | null;
       allyRelPath: string | null;
-      candRelPath: string | null;
     }> = [];
 
     for (const s of SAMPLE_FILES) {
@@ -424,22 +467,15 @@ export function installDemoChromeMock(
         courseRootFolder: cr.root,
         item: s.item,
         resolvedFilename: s.resolvedFilename,
-        preset: currentCfg.namingPreset,
-        candidateNumber: currentCfg.candidateNumber,
         allyAlwaysKeepCopy: currentCfg.fileFormatMode === 'keep_both',
         maxRelativePathLength: MAX_LOCAL_RELATIVE_PATH_LENGTH,
         maxSegmentLength: MAX_LOCAL_SEGMENT_LENGTH,
-        effectiveCategory:
-          currentCfg.coursePreferences[cr.course.id]?.categoryOverride ?? cr.course.categoryType,
-        normalizeFilenames:
-          currentCfg.namingPreset !== 'ucl_strict' && currentCfg.normalizeFilenames,
-        readingsLayout: currentCfg.readingsLayout,
+        effectiveCategory: cr.course.categoryType,
       });
       // Mirrors syncEngine.isPdfUnificationCandidate
       const convertible =
         Boolean(plan.allyPdfRelativePath) &&
         !plan.isHomeworkBlankTemplate &&
-        !plan.candidateCopyRelativePath &&
         !mustKeepOriginalFilename(s.resolvedFilename, s.item.activityName);
       const mode = currentCfg.fileFormatMode;
       let relPath: string | null = plan.relativePath;
@@ -456,72 +492,42 @@ export function installDemoChromeMock(
         course: cr.course,
         relPath,
         allyRelPath,
-        candRelPath: plan.candidateCopyRelativePath,
       });
     }
     return { enabledCourses, courseRoots, planned };
   }
 
-  async function runSimulatedSync(mode: 'sync' | 'scan', forceVerify = false) {
-    if (progress.status === 'running' || progress.status === 'scanning') {
-      return { ok: false, alreadyRunning: true, error: 'A sync or scan is already running.' };
+  async function runSimulatedSync(mode: 'sync', forceVerify = false) {
+    if (progress.status === 'running') {
+      return { ok: false, alreadyRunning: true, error: 'A sync is already running.' };
+    }
+    const { enabledCourses, planned } = planEnabledFiles(config);
+    if (mode === 'sync' && config.discoveredCourses.length > 0 && enabledCourses.length === 0) {
+      return {
+        ok: false,
+        error: 'No courses selected. Choose at least one course in Settings → Courses first.',
+      };
     }
     cancelCurrentRun = false;
-    const { enabledCourses, courseRoots, planned } = planEnabledFiles(config);
+    const runDestKey = currentDestKey();
+    const runDestMode = config.destinationMode;
+    const syncedKeys = getDestSyncedKeys(runDestKey);
     const startedAt = Date.now();
 
     emitProgressChange({
       ...INITIAL_PROGRESS,
-      status: mode === 'scan' ? 'scanning' : 'running',
-      mode,
+      status: 'running',
+      mode: 'sync',
       startedAt,
       lastSuccessAt: progress.lastSuccessAt,
       currentCourse: planned[0]?.course.primaryCode ?? 'UCL Moodle',
-      currentStep: mode === 'scan' ? 'Scanning enrolled UCL Moodle modules...' : 'Preflighting UCL Moodle session...',
+      currentStep: 'Preflighting UCL Moodle session...',
       completedItems: 0,
       totalItems: planned.length,
     });
 
     void (async () => {
-      if (mode === 'scan') {
-        await new Promise((r) => {
-          activeTimer = setTimeout(r, 450);
-        });
-        if (cancelCurrentRun) return;
-        const preview: ScanPreviewItem[] = planned.map((p) => ({
-          courseCode: p.course.primaryCode || p.course.shortname,
-          courseTitle: p.course.cleanTitle,
-          sectionTitle: p.sample.item.sectionTitle,
-          filename: p.sample.resolvedFilename,
-          relativePath: p.relPath ?? p.allyRelPath ?? '',
-          kind: p.sample.item.kind,
-          status: syncedKeys.has(p.sample.item.resourceKey)
-            ? 'exists'
-            : !p.relPath && !p.allyRelPath
-              ? 'unified_pdf'
-              : 'new',
-          willGenerateAllyPdf: Boolean(p.allyRelPath),
-        }));
-        await appendSyncLog({
-          timestamp: Date.now(),
-          level: 'info',
-          message: `Scan Preview completed: ${preview.length} course materials discovered (0 bytes downloaded).`,
-        });
-        emitProgressChange({
-          ...progress,
-          status: 'idle',
-          mode: 'scan',
-          finishedAt: Date.now(),
-          currentCourse: null,
-          currentStep: 'Scan preview complete',
-          completedItems: planned.length,
-          totalItems: planned.length,
-          scanPreview: preview,
-        });
-        return;
-      }
-
-      const nextVirtual = [...virtualFiles];
+      const nextVirtual = [...getDestVirtualFiles(runDestKey)];
       const upsertVirtual = (entry: VirtualFileEntry) => {
         const existingIdx = nextVirtual.findIndex((f) => f.path === entry.path);
         if (existingIdx >= 0) nextVirtual[existingIdx] = entry;
@@ -535,7 +541,13 @@ export function installDemoChromeMock(
       const recent: SyncProgressState['recentFiles'] = [];
       const courseCounts = new Map<
         number,
-        { courseCode: string; courseTitle: string; newFilesCount: number; files: string[] }
+        {
+          courseCode: string;
+          courseTitle: string;
+          newFilesCount: number;
+          files: string[];
+          fileRefs: SyncedFileRef[];
+        }
       >();
       for (const c of enabledCourses) {
         courseCounts.set(c.id, {
@@ -543,6 +555,7 @@ export function installDemoChromeMock(
           courseTitle: c.cleanTitle,
           newFilesCount: 0,
           files: [],
+          fileRefs: [],
         });
       }
 
@@ -564,45 +577,48 @@ export function installDemoChromeMock(
             if (summary) summary.newFilesCount++;
           }
           if (p.relPath) {
+            const remoteId = makeDemoRemoteId(runDestMode, `${p.sample.item.rid ?? i}_orig`);
             bytes += p.sample.bytes;
             upsertVirtual({ path: p.relPath, bytes: p.sample.bytes, kind: 'original' });
             const summary = courseCounts.get(p.course.id);
-            if (summary && !summary.files.includes(p.relPath)) summary.files.push(p.relPath);
+            if (summary && !summary.files.includes(p.relPath)) {
+              summary.files.push(p.relPath);
+              summary.fileRefs.push(remoteId ? { path: p.relPath, remoteId } : { path: p.relPath });
+            }
             recent.unshift({
               path: p.relPath,
               bytes: p.sample.bytes,
               kind: 'original',
               timestamp: Date.now(),
+              ...(remoteId ? { remoteId } : {}),
             });
           }
 
           if (p.allyRelPath) {
+            const allyRemoteId = makeDemoRemoteId(runDestMode, `${p.sample.item.rid ?? i}_ally`);
             allyCount++;
             const allyBytes = Math.round(p.sample.bytes * 0.14);
             bytes += allyBytes;
             upsertVirtual({ path: p.allyRelPath, bytes: allyBytes, kind: 'ally_pdf' });
             const summary = courseCounts.get(p.course.id);
-            if (summary && !summary.files.includes(p.allyRelPath)) summary.files.push(p.allyRelPath);
+            if (summary && !summary.files.includes(p.allyRelPath)) {
+              summary.files.push(p.allyRelPath);
+              summary.fileRefs.push(
+                allyRemoteId ? { path: p.allyRelPath, remoteId: allyRemoteId } : { path: p.allyRelPath }
+              );
+            }
             recent.unshift({
               path: p.allyRelPath,
               bytes: allyBytes,
               kind: 'ally_pdf',
               timestamp: Date.now(),
+              ...(allyRemoteId ? { remoteId: allyRemoteId } : {}),
             });
           }
 
-          if (p.candRelPath && !nextVirtual.some((f) => f.path === p.candRelPath)) {
-            upsertVirtual({ path: p.candRelPath, bytes: p.sample.bytes, kind: 'candidate_copy' });
-            recent.unshift({
-              path: p.candRelPath,
-              bytes: p.sample.bytes,
-              kind: 'candidate_copy',
-              timestamp: Date.now(),
-            });
-          }
         }
 
-        virtualFiles = [...nextVirtual];
+        virtualFilesByDest.set(runDestKey, [...nextVirtual]);
         emitProgressChange({
           ...progress,
           status: 'running',
@@ -619,20 +635,6 @@ export function installDemoChromeMock(
         });
       }
 
-      if (config.generateIndexMd || config.namingPreset === 'ucl_strict') {
-        for (const [, cr] of courseRoots) {
-          upsertVirtual({ path: `${cr.root}/INDEX.md`, bytes: 2048, kind: 'index' });
-        }
-        upsertVirtual({ path: 'INDEX.md', bytes: 3072, kind: 'index' });
-        // syncEngine writes the master manifest together with the master INDEX.md
-        upsertVirtual({
-          path: '99_System_and_Reports/00_COURSE_MATERIALS_MASTER_MANIFEST.md',
-          bytes: 4096,
-          kind: 'index',
-        });
-        virtualFiles = [...nextVirtual];
-      }
-
       const now = Date.now();
       await appendSyncLog({
         timestamp: now,
@@ -645,7 +647,7 @@ export function installDemoChromeMock(
             : `Append-Only check complete: 0 new files (${skippedCount} existing files untouched).`,
       });
 
-      emitProgressChange({
+      const runResult: SyncProgressState = {
         ...progress,
         status: 'up_to_date',
         mode: 'sync',
@@ -664,6 +666,36 @@ export function installDemoChromeMock(
           courseId,
           ...s,
         })),
+      };
+
+      lastSuccessByDest.set(runDestKey, now);
+      if (!config.courseSelectionConfirmed && config.discoveredCourses.length > 0) {
+        const confirmedPrefs = materializeUnconfirmedExclusions(
+          false,
+          config.discoveredCourses,
+          config.coursePreferences
+        );
+        emitConfigChange(config, {
+          ...config,
+          courseSelectionConfirmed: true,
+          coursePreferences: confirmedPrefs,
+        });
+      }
+      dailySummary = mergeDailySummaries(
+        dailySummary,
+        runResult,
+        getAcademicDayKey(new Date(now)),
+        runDestKey,
+        now
+      );
+
+      emitProgressChange({
+        ...runResult,
+        newFilesCount: dailySummary.newFilesCount,
+        updatedFilesCount: dailySummary.updatedFilesCount,
+        allyPdfsCount: dailySummary.allyPdfsCount,
+        courseSummaries: dailySummary.courseSummaries,
+        recentFiles: dailySummary.recentFiles,
       });
     })();
 
@@ -674,38 +706,104 @@ export function installDemoChromeMock(
     runtime: {
       id: 'ihdjdhmhjpcillaemfepegfbgjbpjoef',
       getURL: (relPath: string) => `./${relPath.replace(/^\/+/, '')}`,
-      getManifest: () => ({ version: '0.2.4', name: 'CourseSync for UCL Moodle (Unofficial)' }),
+      getManifest: () => ({ version: '0.2.5', name: 'CourseSync for UCL Moodle (Unofficial)' }),
       openOptionsPage: () => {
         onOpenOptions();
         return Promise.resolve();
       },
       sendMessage: async (msg: UiToSwMessage) => {
         switch (msg.type) {
-          case 'UI_GET_STATE':
+          case 'UI_GET_STATE': {
+            const todayKey = getAcademicDayKey();
+            let currentProgress = progress;
+            if (
+              (currentProgress.status === 'up_to_date' ||
+                currentProgress.status === 'partial_error' ||
+                currentProgress.status === 'idle') &&
+              currentProgress.finishedAt !== null &&
+              getAcademicDayKey(new Date(currentProgress.finishedAt)) !== todayKey &&
+              (!dailySummary ||
+                dailySummary.dayKey !== todayKey ||
+                dailySummary.destinationKey !== currentDestKey())
+            ) {
+              currentProgress = {
+                ...currentProgress,
+                newFilesCount: 0,
+                updatedFilesCount: 0,
+                allyPdfsCount: 0,
+                courseSummaries: [],
+                recentFiles: [],
+              };
+            }
             return {
               config,
-              progress,
+              progress: currentProgress,
               nextScheduledAt: !config.scheduleEnabled
                 ? null
                 : config.scheduleMode === 'once_daily'
-                  ? computeNextOnceDailyAlarmTimestamp(progress.lastSuccessAt, new Date(), 0)
+                  ? computeNextOnceDailyAlarmTimestamp(currentProgress.lastSuccessAt, new Date(), 0)
                   : config.scheduleMode === 'interval'
                     ? computeNextAutoAlarmTimestamp(
-                        progress.lastSuccessAt,
+                        currentProgress.lastSuccessAt,
                         config.autoCooldownHours || 6,
                         new Date(),
                         0
                       )
                     : computeNextDailyAlarmTimestamp(config.dailyTime, new Date(), 0),
             };
+          }
           case 'UI_ACK_BADGE':
             return { ok: true };
           case 'UI_OPEN_DESTINATION':
             onOpenOptions();
             return { ok: true };
+          case 'UI_OPEN_FILE': {
+            const basename = msg.path.split('/').filter(Boolean).pop() || msg.path;
+            if (config.destinationMode === 'downloads') {
+              const files = getDestVirtualFiles(currentDestKey());
+              const exists = files.some((f) => f.path.toLowerCase() === msg.path.toLowerCase());
+              if (!exists) {
+                return {
+                  ok: false,
+                  error: 'File was moved, renamed, or removed from your Downloads folder.',
+                } satisfies UiOpenFileResponse;
+              }
+              return {
+                ok: true,
+                action: 'shown_in_folder',
+                message: `Preview: reveals "${basename}" in Downloads/${config.downloadsSubfolder}/`,
+              } satisfies UiOpenFileResponse;
+            }
+            if (config.destinationMode === 'google_drive') {
+              const acct = config.googleConnectedEmail ? ` (${config.googleConnectedEmail})` : '';
+              return {
+                ok: true,
+                action: msg.remoteId ? 'opened_drive_file' : 'opened_drive_folder',
+                message: `Preview: opens "${basename}" in Google Drive${acct}`,
+              } satisfies UiOpenFileResponse;
+            }
+            const displayPath = config.fsaaFolderName
+              ? `${config.fsaaFolderName}/${msg.path}`
+              : msg.path;
+            return {
+              ok: true,
+              action: 'fsaa_local_only',
+              displayPath,
+            } satisfies UiOpenFileResponse;
+          }
           case 'UI_CLEAR_CACHE': {
-            syncedKeys.clear();
-            virtualFiles = [];
+            const dk = currentDestKey();
+            syncedKeysByDest.delete(dk);
+            virtualFilesByDest.delete(dk);
+            lastSuccessByDest.delete(dk);
+            if (!dailySummary || dailySummary.destinationKey === dk) {
+              dailySummary = null;
+            }
+            const prevProg = progress;
+            progress = { ...INITIAL_PROGRESS };
+            for (const listener of storageListeners) {
+              listener({ [STORAGE_KEYS.PROGRESS]: { oldValue: prevProg, newValue: progress } }, 'session');
+            }
             const next: SyncConfig = {
               ...config,
               coursePreferences: stripFolderPins(config.coursePreferences ?? {}),
@@ -736,6 +834,13 @@ export function installDemoChromeMock(
             ) {
               next.courseSelectionConfirmed = true;
             }
+            if (!config.courseSelectionConfirmed && next.courseSelectionConfirmed) {
+              next.coursePreferences = materializeUnconfirmedExclusions(
+                false,
+                next.discoveredCourses,
+                next.coursePreferences
+              );
+            }
             const destChanged =
               next.destinationMode !== config.destinationMode ||
               (next.destinationMode === 'downloads' && next.downloadsSubfolder !== config.downloadsSubfolder) ||
@@ -744,9 +849,9 @@ export function installDemoChromeMock(
                   (next.fsaaFolderToken ?? null) !== (config.fsaaFolderToken ?? null))) ||
               (next.destinationMode === 'google_drive' && next.googleDriveFolderId !== config.googleDriveFolderId);
             if (destChanged) {
-              syncedKeys.clear();
-              virtualFiles = [];
+              // Preserve per-destination sync history instead of wiping it!
               next.coursePreferences = stripFolderPins(next.coursePreferences ?? {});
+              resetTransientForDestSwitch(next);
             }
             emitConfigChange(config, next);
             return { ok: true, config: next };
@@ -756,15 +861,25 @@ export function installDemoChromeMock(
             const updates: Record<number, CoursePreferencePatch> =
               msg.type === 'UI_SET_COURSE_PREF' ? { [msg.courseId]: msg.pref } : msg.prefs;
             const merged = { ...config.coursePreferences };
+            const toggledIds = new Set<number>();
             for (const [rawId, patch] of Object.entries(updates)) {
               const cid = Number(rawId);
               if (!Number.isFinite(cid) || !patch || typeof patch !== 'object') continue;
+              if ('enabled' in patch && patch.enabled !== undefined) {
+                toggledIds.add(cid);
+              }
               const existing: CoursePreference = merged[cid] ?? { courseId: cid };
               merged[cid] = mergeCoursePreference({ ...existing, courseId: cid }, patch);
             }
+            const finalizedPrefs = materializeUnconfirmedExclusions(
+              config.courseSelectionConfirmed,
+              config.discoveredCourses,
+              merged,
+              toggledIds
+            );
             const next: SyncConfig = {
               ...config,
-              coursePreferences: merged,
+              coursePreferences: finalizedPrefs,
               courseSelectionConfirmed: true,
             };
             emitConfigChange(config, next);
@@ -785,10 +900,15 @@ export function installDemoChromeMock(
             return { ok: true };
           }
           case 'UI_TRIGGER_SYNC':
-            return runSimulatedSync(msg.mode, Boolean(msg.forceVerify));
-          case 'UI_CANCEL_SYNC':
+            return runSimulatedSync(msg.mode ?? 'sync', Boolean(msg.forceVerify));
+          case 'UI_CANCEL_SYNC': {
             cancelCurrentRun = true;
             if (activeTimer) clearTimeout(activeTimer);
+            const matchesToday =
+              dailySummary &&
+              dailySummary.dayKey === getAcademicDayKey() &&
+              dailySummary.destinationKey === currentDestKey() &&
+              dailySummary.courseSummaries.length > 0;
             emitProgressChange({
               ...progress,
               status: 'idle',
@@ -796,8 +916,19 @@ export function installDemoChromeMock(
               currentCourse: null,
               currentStep: 'Sync cancelled',
               finishedAt: Date.now(),
+              ...(matchesToday
+                ? {
+                    newFilesCount: dailySummary!.newFilesCount,
+                    updatedFilesCount: dailySummary!.updatedFilesCount,
+                    allyPdfsCount: dailySummary!.allyPdfsCount,
+                    courseSummaries: dailySummary!.courseSummaries,
+                    recentFiles: dailySummary!.recentFiles,
+                    lastSuccessAt: progress.lastSuccessAt ?? dailySummary!.lastSuccessAt,
+                  }
+                : {}),
             });
             return { ok: true };
+          }
           case 'UI_GOOGLE_CONNECT': {
             const next: SyncConfig = {
               ...config,
@@ -809,6 +940,7 @@ export function installDemoChromeMock(
             return { ok: true, config: next };
           }
           case 'UI_GOOGLE_DISCONNECT': {
+            const wasDrive = config.destinationMode === 'google_drive';
             const next: SyncConfig = {
               ...config,
               googleConnected: false,
@@ -816,15 +948,13 @@ export function installDemoChromeMock(
               googleConnectedName: null,
               googleDriveFolderId: null,
               googleDriveFolderName: null,
-              destinationMode:
-                config.destinationMode === 'google_drive' ? 'downloads' : config.destinationMode,
+              destinationMode: wasDrive ? 'downloads' : config.destinationMode,
             };
+            if (wasDrive) resetTransientForDestSwitch(next);
             emitConfigChange(config, next);
             return { ok: true, config: next };
           }
           case 'UI_GOOGLE_CREATE_DEFAULT_FOLDER': {
-            syncedKeys.clear();
-            virtualFiles = [];
             const next: SyncConfig = {
               ...config,
               googleConnected: true,
@@ -833,26 +963,30 @@ export function installDemoChromeMock(
               googleDriveFolderId: 'demo_drive_folder_ucl_2026',
               googleDriveFolderName: 'UCL_Moodle_Sync',
             };
+            const changed = computeDestinationKey(next) !== computeDestinationKey(config);
+            if (changed) resetTransientForDestSwitch(next);
             emitConfigChange(config, next);
             return { ok: true, config: next };
           }
           case 'UI_GOOGLE_OPEN_PICKER': {
-            syncedKeys.clear();
-            virtualFiles = [];
             const next: SyncConfig = {
               ...config,
               destinationMode: 'google_drive',
               googleDriveFolderId: 'demo_picked_folder_id',
               googleDriveFolderName: 'UCL Term 1 Lectures (Picked Demo)',
             };
+            const changed = computeDestinationKey(next) !== computeDestinationKey(config);
+            if (changed) resetTransientForDestSwitch(next);
             emitConfigChange(config, next);
             return { ok: true, config: next };
           }
           case 'UI_RESET_ALL_DATA': {
             cancelCurrentRun = true;
             if (activeTimer) clearTimeout(activeTimer);
-            syncedKeys.clear();
-            virtualFiles = [];
+            syncedKeysByDest.clear();
+            virtualFilesByDest.clear();
+            lastSuccessByDest.clear();
+            dailySummary = null;
             await clearAllDbStores();
             const next: SyncConfig = {
               ...DEFAULT_CONFIG,
@@ -885,7 +1019,7 @@ export function installDemoChromeMock(
   (globalThis as unknown as { chrome: unknown }).chrome = fakeChrome;
 
   return {
-    getVirtualFiles: () => virtualFiles,
+    getVirtualFiles: () => getDestVirtualFiles(currentDestKey()),
     getConfig: () => config,
     subscribe: (fn: () => void) => {
       uiSubscribers.add(fn);
@@ -895,8 +1029,10 @@ export function installDemoChromeMock(
       cancelCurrentRun = true;
       if (activeTimer) clearTimeout(activeTimer);
       if (scenario === 'day0') {
-        syncedKeys.clear();
-        virtualFiles = [];
+        syncedKeysByDest.clear();
+        virtualFilesByDest.clear();
+        lastSuccessByDest.clear();
+        dailySummary = null;
         emitConfigChange(config, {
           ...DEFAULT_CONFIG,
           courseSelectionConfirmed: false,
@@ -939,8 +1075,10 @@ export function installDemoChromeMock(
       if (scenario === 'ready') {
         emitProgressChange({ ...INITIAL_PROGRESS, lastSuccessAt: progress.lastSuccessAt });
       } else if (scenario === 'sync_now') {
-        syncedKeys.clear();
-        virtualFiles = [];
+        const dk = currentDestKey();
+        syncedKeysByDest.delete(dk);
+        virtualFilesByDest.delete(dk);
+        dailySummary = null;
         void runSimulatedSync('sync', true);
       } else if (scenario === 'needs_folder') {
         emitProgressChange({

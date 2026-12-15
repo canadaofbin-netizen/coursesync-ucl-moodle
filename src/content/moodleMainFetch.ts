@@ -21,6 +21,7 @@
   const MOODLE_ORIGIN = 'https://moodle.ucl.ac.uk';
   const INIT_EVENT_TYPE = '__COURSESYNC_MAIN_BRIDGE_PORT__';
   const CHUNK_SIZE_BYTES = 512 * 1024;
+  const MAX_IN_FLIGHT_CHUNKS = 4;
 
   if (typeof window === 'undefined' || window.location?.origin !== MOODLE_ORIGIN) {
     return;
@@ -38,7 +39,8 @@
         credentials?: RequestCredentials;
         redirect?: RequestRedirect;
       }
-    | { type: 'ABORT'; reqId: string };
+    | { type: 'ABORT'; reqId: string }
+    | { type: 'PULL'; reqId: string };
 
   const CANONICAL_HEADER_NAMES: Record<string, string> = {
     accept: 'Accept',
@@ -74,6 +76,7 @@
 
   function attachChannelPort(port: MessagePort): void {
     const activeAborts = new Map<string, () => void>();
+    const activePullers = new Map<string, () => void>();
 
     const handlePostViaXhr = (msg: Extract<MainPortRequest, { type: 'FETCH' }>): void => {
       const { reqId } = msg;
@@ -202,7 +205,25 @@
       }
 
       const ac = new AbortController();
-      activeAborts.set(reqId, () => ac.abort(new DOMException('Aborted by caller', 'AbortError')));
+      let unackedChunks = 0;
+      let pullWaiter: (() => void) | null = null;
+      const wakePullWaiter = () => {
+        const w = pullWaiter;
+        if (w) {
+          pullWaiter = null;
+          w();
+        }
+      };
+      activeAborts.set(reqId, () => {
+        ac.abort(new DOMException('Aborted by caller', 'AbortError'));
+        wakePullWaiter();
+      });
+      activePullers.set(reqId, () => {
+        unackedChunks = Math.max(0, unackedChunks - 1);
+        if (unackedChunks < MAX_IN_FLIGHT_CHUNKS) {
+          wakePullWaiter();
+        }
+      });
 
       try {
         const init: RequestInit = {
@@ -262,6 +283,11 @@
             if (!value || value.byteLength === 0) continue;
 
             for (let offset = 0; offset < value.byteLength; offset += CHUNK_SIZE_BYTES) {
+              if (unackedChunks >= MAX_IN_FLIGHT_CHUNKS && !ac.signal.aborted) {
+                await new Promise<void>((resolve) => {
+                  pullWaiter = resolve;
+                });
+              }
               if (ac.signal.aborted) {
                 await reader.cancel().catch(() => {});
                 return;
@@ -270,6 +296,7 @@
               const copy = new Uint8Array(slice.byteLength);
               copy.set(slice);
               const buf = copy.buffer;
+              unackedChunks += 1;
               port.postMessage({ type: 'CHUNK', reqId, buffer: buf }, [buf]);
             }
           }
@@ -287,6 +314,7 @@
         }
       } finally {
         activeAborts.delete(reqId);
+        activePullers.delete(reqId);
       }
     };
 
@@ -300,11 +328,17 @@
       }
 
       if (msg.type === 'ABORT') {
+        activePullers.delete(msg.reqId);
         const abortFn = activeAborts.get(msg.reqId);
         if (abortFn) {
           activeAborts.delete(msg.reqId);
           abortFn();
         }
+        return;
+      }
+
+      if (msg.type === 'PULL') {
+        activePullers.get(msg.reqId)?.();
         return;
       }
 

@@ -10,6 +10,7 @@ import {
 import type { CoursePreference, SyncJournalEntry } from '../../src/shared/types';
 import {
   COURSE,
+  LECTURES_DIR,
   MemoryAdapter,
   type MoodleState,
   WEEK1,
@@ -70,7 +71,7 @@ describe('PDF unification (pdf_unified)', () => {
     });
     const run = await engine(config(), adapter, moodle).run({ mode: 'sync' });
     expect(run.status).toBe('up_to_date');
-    expect(adapter.keys()).toEqual(['PALS0045 - Intermediate Statistical Methods/01_Week 1_ Intro/Lecture3.pdf']);
+    expect(adapter.keys()).toEqual([`${LECTURES_DIR}/Week 01 - PALS0045 - Lecture 03.pdf`]);
     expect(adapter.text(adapter.keys()[0])).toBe('%PDF-1.7 lecturer 102');
     expect(moodle.bodyStats.get(101)).toMatchObject({ cancelled: true, opens: 1 });
     expect(moodle.bodyStats.get(101)!.chunksServed).toBeLessThan(3);
@@ -102,7 +103,7 @@ describe('PDF unification (pdf_unified)', () => {
       ally: { 101: 'ready' },
     });
     await engine(config(), adapter, moodle).run({ mode: 'sync' });
-    expect(adapter.keys()).toEqual(['PALS0045 - Intermediate Statistical Methods/01_Week 1_ Intro/lec03-export.pdf']);
+    expect(adapter.keys()).toEqual([`${LECTURES_DIR}/Week 01 - PALS0045 - Lecture 03.pdf`]);
     expect((await getJournalEntry('rid:101'))?.pdfUnification).toBe('unified_by_native_pdf');
   });
 
@@ -114,9 +115,11 @@ describe('PDF unification (pdf_unified)', () => {
       ally: { 101: 'ready' },
     });
     await engine(config(), adapter, moodle).run({ mode: 'sync' });
-    const dir = 'PALS0045 - Intermediate Statistical Methods/01_Week 1_ Intro';
-    expect(adapter.keys()).toEqual([`${dir}/Lecture 3 notes.pdf`, `${dir}/Lecture 3.pdf`]);
-    expect(adapter.text(`${dir}/Lecture 3.pdf`)).toBe('%PDF-1.7 Ally 101');
+    expect(adapter.keys()).toEqual([
+      `${LECTURES_DIR}/Week 01 - PALS0045 - Lecture 03 - Notes.pdf`,
+      `${LECTURES_DIR}/Week 01 - PALS0045 - Lecture 03.pdf`,
+    ]);
+    expect(adapter.text(`${LECTURES_DIR}/Week 01 - PALS0045 - Lecture 03.pdf`)).toBe('%PDF-1.7 Ally 101');
     expect((await getJournalEntry('rid:101'))?.pdfUnification).toBe('unified_by_ally_pdf');
   });
 
@@ -129,8 +132,8 @@ describe('PDF unification (pdf_unified)', () => {
     });
     await engine(config(), adapter, moodle).run({ mode: 'sync' });
     expect(adapter.keys()).toEqual([
-      'PALS0045 - Intermediate Statistical Methods/01_Week 1_ Intro/Intro.pdf',
-      'PALS0045 - Intermediate Statistical Methods/02_Week 2_ Regression/Intro.pdf',
+      `${LECTURES_DIR}/Week 01 - PALS0045 - Intro.pdf`,
+      `${LECTURES_DIR}/Week 02 - PALS0045 - Intro.pdf`,
     ]);
     expect((await getJournalEntry('rid:101'))?.pdfUnification).toBe('unified_by_ally_pdf');
   });
@@ -139,7 +142,7 @@ describe('PDF unification (pdf_unified)', () => {
     const adapter = new MemoryAdapter();
     const moodle = makeMoodle({ sections: [WEEK1], cms: [ppt(101, 'Deck', 'Deck.pptx')], ally: { 101: 'ready' } });
     const run = await engine(config(), adapter, moodle).run({ mode: 'sync' });
-    const path = 'PALS0045 - Intermediate Statistical Methods/01_Week 1_ Intro/Deck.pdf';
+    const path = `${LECTURES_DIR}/Week 01 - PALS0045 - Deck.pdf`;
     expect(adapter.keys()).toEqual([path]);
     expect(moodle.bodyStats.get(101)).toMatchObject({ cancelled: true, opens: 1 });
     expect(run).toMatchObject({ newFilesCount: 1, allyPdfsCount: 1, errorCount: 0 });
@@ -179,7 +182,7 @@ describe('PDF unification (pdf_unified)', () => {
     const run2 = await engine(cfg, adapter, moodle).run({ mode: 'sync' });
     expect(run2.updatedFilesCount).toBe(1);
     expect(moodle.allyApiCalls).toEqual([101, 101]);
-    expect(adapter.keys()).toEqual(['PALS0045 - Intermediate Statistical Methods/01_Week 1_ Intro/Deck.pdf']);
+    expect(adapter.keys()).toEqual([`${LECTURES_DIR}/Week 01 - PALS0045 - Deck.pdf`]);
     expect((await getJournalEntry('rid:101'))).toMatchObject({ etag: '"v2"', pdfUnification: 'unified_by_ally_pdf' });
   });
 
@@ -187,33 +190,34 @@ describe('PDF unification (pdf_unified)', () => {
     const adapter = new MemoryAdapter();
     const state: MoodleState = { sections: [WEEK1], cms: [ppt(101, 'Deck', 'Deck.pptx')], ally: { 101: 'pending' } };
     const moodle = makeMoodle(state);
-    const dir = 'PALS0045 - Intermediate Statistical Methods/01_Week 1_ Intro';
+    const pptPath = `${LECTURES_DIR}/Week 01 - PALS0045 - Deck.pptx`;
+    const pdfPath = `${LECTURES_DIR}/Week 01 - PALS0045 - Deck.pdf`;
 
     const run1 = await engine(config(), adapter, moodle).run({ mode: 'sync' });
-    expect(adapter.keys()).toEqual([`${dir}/Deck.pptx`]);
+    expect(adapter.keys()).toEqual([pptPath]);
     expect(run1.newFilesCount).toBe(1);
     expect(moodle.allyApiCalls).toEqual([101]); // not queued again for Phase B in the same run
     expect(await getJournalEntry('rid:101')).toMatchObject({
       pdfUnification: 'pdf_pending',
       allyPdfStatus: 'pending_retry',
       allyRetryCount: 1,
-      relativePath: `${dir}/Deck.pptx`,
+      relativePath: pptPath,
     });
 
     state.ally[101] = 'ready';
     const run2 = await engine(config(), adapter, moodle).run({ mode: 'sync' });
     expect(run2.allyPdfsCount).toBe(1);
-    expect(adapter.keys()).toEqual([`${dir}/Deck.pdf`]);
-    expect(adapter.deleted).toEqual([`${dir}/Deck.pptx`]);
+    expect(adapter.keys()).toEqual([pdfPath]);
+    expect(adapter.deleted).toEqual([pptPath]);
     const e = await getJournalEntry('rid:101');
     expect(e).toMatchObject({
       pdfUnification: 'unified_by_ally_pdf',
-      relativePath: `${dir}/Deck.pdf`,
-      allyRelativePath: `${dir}/Deck.pdf`,
-      remoteId: `id:${dir}/Deck.pdf`,
+      relativePath: pdfPath,
+      allyRelativePath: pdfPath,
+      remoteId: `id:${pdfPath}`,
       originalSynced: true,
     });
-    expect(e?.sha256).toBe(sha256Of(adapter.files.get(`${dir}/Deck.pdf`)!));
+    expect(e?.sha256).toBe(sha256Of(adapter.files.get(pdfPath)!));
     expect(moodle.urlsFor(101)).toBe(2); // header open in run 1 + temporary original in run 1, nothing in run 2
   });
 
@@ -221,18 +225,19 @@ describe('PDF unification (pdf_unified)', () => {
     const adapter = new MemoryAdapter();
     const state: MoodleState = { sections: [WEEK1], cms: [ppt(101, 'Deck', 'Deck.pptx')], ally: { 101: 'pending' } };
     const moodle = makeMoodle(state);
-    const dir = 'PALS0045 - Intermediate Statistical Methods/01_Week 1_ Intro';
+    const pptPath = `${LECTURES_DIR}/Week 01 - PALS0045 - Deck.pptx`;
+    const pdfPath = `${LECTURES_DIR}/Week 01 - PALS0045 - Deck.pdf`;
     await engine(config(), adapter, moodle).run({ mode: 'sync' });
-    adapter.files.set(`${dir}/Deck.pptx`, new Uint8Array([0x50, 0x4b, 3, 4, 9, 9, 9]));
+    adapter.files.set(pptPath, new Uint8Array([0x50, 0x4b, 3, 4, 9, 9, 9]));
 
     state.ally[101] = 'ready';
     await engine(config(), adapter, moodle).run({ mode: 'sync' });
-    expect(adapter.keys()).toEqual([`${dir}/Deck.pdf`, `${dir}/Deck.pptx`]);
+    expect(adapter.keys()).toEqual([pdfPath, pptPath]);
     expect(adapter.deleted).toEqual([]);
     expect(await getJournalEntry('rid:101')).toMatchObject({
       pdfUnification: 'replace_blocked',
-      relativePath: `${dir}/Deck.pptx`,
-      allyRelativePath: `${dir}/Deck.pdf`,
+      relativePath: pptPath,
+      allyRelativePath: pdfPath,
       allyPdfStatus: 'synced',
     });
     const logs = await getSyncLogs();
@@ -261,10 +266,12 @@ describe('PDF unification (pdf_unified)', () => {
       ],
       ally: { 101: 'forbidden', 102: 'ready' },
     });
-    const dir = 'PALS0045 - Intermediate Statistical Methods/01_Week 1_ Intro';
     const run = await engine(config(), adapter, moodle).run({ mode: 'sync' });
     expect(run.errorCount).toBe(0);
-    expect(adapter.keys()).toEqual([`${dir}/DeckA.pptx`, `${dir}/DeckB.pptx`]);
+    expect(adapter.keys()).toEqual([
+      `${LECTURES_DIR}/Week 01 - PALS0045 - Deck A.pptx`,
+      `${LECTURES_DIR}/Week 01 - PALS0045 - Deck B.pptx`,
+    ]);
     expect(await getJournalEntry('rid:101')).toMatchObject({
       pdfUnification: 'original_kept_permanent',
       allyPdfStatus: 'disabled',
@@ -289,17 +296,17 @@ describe('PDF unification (pdf_unified)', () => {
       allyRetryCount: 5,
     });
     expect(moodle.allyApiCalls).toHaveLength(5);
-    expect(adapter.keys()).toEqual(['PALS0045 - Intermediate Statistical Methods/01_Week 1_ Intro/Deck.pptx']);
+    expect(adapter.keys()).toEqual([`${LECTURES_DIR}/Week 01 - PALS0045 - Deck.pptx`]);
   });
 
   it('lecturer PDF added later replaces the Ally PDF; removed later, the deck comes back via Ally', async () => {
     const adapter = new MemoryAdapter();
     const state: MoodleState = { sections: [WEEK1], cms: [ppt(101, 'Lecture 3', 'Lecture3.pptx')], ally: { 101: 'ready' } };
     const moodle = makeMoodle(state);
-    const dir = 'PALS0045 - Intermediate Statistical Methods/01_Week 1_ Intro';
+    const lecPdf = `${LECTURES_DIR}/Week 01 - PALS0045 - Lecture 03.pdf`;
 
     await engine(config(), adapter, moodle).run({ mode: 'sync' });
-    expect(adapter.keys()).toEqual([`${dir}/Lecture3.pdf`]);
+    expect(adapter.keys()).toEqual([lecPdf]);
 
     // Lecturer uploads the PDF export
     state.cms.push(pdf(102, 'Lecture 3 PDF', 'Lecture3.pdf'));
@@ -309,7 +316,7 @@ describe('PDF unification (pdf_unified)', () => {
     expect(native?.relativePath).toBeTruthy();
     expect(adapter.keys()).toEqual([native!.relativePath]);
     expect(adapter.text(native!.relativePath)).toBe('%PDF-1.7 lecturer 102');
-    expect(adapter.deleted).toEqual([`${dir}/Lecture3.pdf`]);
+    expect(adapter.deleted).toEqual([lecPdf]);
     expect(await getJournalEntry('rid:101')).toMatchObject({
       pdfUnification: 'unified_by_native_pdf',
       originalSynced: false,
@@ -330,17 +337,18 @@ describe('PDF unification (pdf_unified)', () => {
     const adapter = new MemoryAdapter();
     const state: MoodleState = { sections: [WEEK1], cms: [ppt(101, 'Lecture 3', 'Lecture3.pptx')], ally: { 101: 'pending' } };
     const moodle = makeMoodle(state);
-    const dir = 'PALS0045 - Intermediate Statistical Methods/01_Week 1_ Intro';
+    const lecPpt = `${LECTURES_DIR}/Week 01 - PALS0045 - Lecture 03.pptx`;
+    const lecPdf = `${LECTURES_DIR}/Week 01 - PALS0045 - Lecture 03.pdf`;
     await engine(config(), adapter, moodle).run({ mode: 'sync' });
     state.cms.push(pdf(102, 'Lecture 3 PDF', 'Lecture3.pdf'));
     await engine(config(), adapter, moodle).run({ mode: 'sync' });
-    expect(adapter.keys()).toEqual([`${dir}/Lecture3.pdf`]);
-    expect(adapter.deleted).toEqual([`${dir}/Lecture3.pptx`]);
+    expect(adapter.keys()).toEqual([lecPdf]);
+    expect(adapter.deleted).toEqual([lecPpt]);
     expect((await getJournalEntry('rid:101'))?.pdfUnification).toBe('unified_by_native_pdf');
     expect(moodle.allyApiCalls).toEqual([101]); // the pending retry was dropped, no new Ally request
   });
 
-  it('editable `.docx` homework template keeps its original and the Candidate copy', async () => {
+  it('editable `.docx` homework template keeps its original format without Ally PDF conversion', async () => {
     const adapter = new MemoryAdapter();
     const moodle = makeMoodle({
       sections: [WEEK1],
@@ -349,8 +357,7 @@ describe('PDF unification (pdf_unified)', () => {
     });
     await engine(config(), adapter, moodle).run({ mode: 'sync' });
     const keys = adapter.keys();
-    expect(keys.some((k) => k.endsWith('/Week1_homework_blank.docx'))).toBe(true);
-    expect(keys.some((k) => /\/ABCD1_[^/]*\.docx$/.test(k))).toBe(true);
+    expect(keys.some((k) => k.endsWith('/Week1_homework_blank.docx') || k.endsWith('Homework Blank Template.docx'))).toBe(true);
     expect(keys.some((k) => k.endsWith('.pdf'))).toBe(false);
     expect(moodle.allyApiCalls).toEqual([]);
     expect(await getJournalEntry('rid:101')).toMatchObject({ pdfUnification: 'not_applicable', originalSynced: true });
@@ -359,7 +366,7 @@ describe('PDF unification (pdf_unified)', () => {
   it('legacy entry (no pdfUnification) pending Ally is still retried in unify mode; the original is never deleted', async () => {
     const adapter = new MemoryAdapter();
     const moodle = makeMoodle({ sections: [WEEK1], cms: [ppt(101, 'Deck', 'Deck.pptx')], ally: { 101: 'ready' } });
-    const path = 'PALS0045 - Intermediate Statistical Methods/01_Week 1_ Intro/Deck.pptx';
+    const path = `${LECTURES_DIR}/Week 01 - PALS0045 - Deck.pptx`;
     adapter.files.set(path, officeBody(101));
     const legacy: SyncJournalEntry = {
       resourceKey: 'rid:101',
@@ -397,41 +404,6 @@ describe('PDF unification (pdf_unified)', () => {
       allyRetryCount: 0,
     });
     expect((await getJournalEntry('rid:101'))?.pdfUnification).toBeUndefined();
-
-    // Scan preview uses the same queueing rule
-    await putJournalEntry(legacy);
-    const scan = await engine(config(), adapter, moodle).run({ mode: 'scan' });
-    expect(scan.scanPreview?.find((p) => p.filename === 'Deck.pptx')).toMatchObject({
-      status: 'ally_pending',
-      willGenerateAllyPdf: true,
-    });
-    const scanOriginalsOnly = await engine(
-      config({ fileFormatMode: 'originals_only', allyEnabled: false, allyAlwaysKeepCopy: false }),
-      adapter,
-      moodle
-    ).run({ mode: 'scan' });
-    expect(scanOriginalsOnly.scanPreview?.find((p) => p.filename === 'Deck.pptx')).toMatchObject({
-      status: 'exists',
-      willGenerateAllyPdf: false,
-    });
-  });
-
-  it('scan mode mirrors decisions without writing or calling Ally', async () => {
-    const adapter = new MemoryAdapter();
-    const moodle = makeMoodle({
-      sections: [WEEK1],
-      cms: [ppt(101, 'Lecture 3', 'Lecture3.pptx'), pdf(102, 'Lecture 3 PDF', 'Lecture3.pdf'), ppt(103, 'Deck', 'Deck.pptx')],
-      ally: { 101: 'ready', 103: 'ready' },
-    });
-    const run = await engine(config(), adapter, moodle).run({ mode: 'scan' });
-    expect(adapter.files.size).toBe(0);
-    expect(moodle.allyApiCalls).toEqual([]);
-    const byName = Object.fromEntries((run.scanPreview ?? []).map((p) => [p.filename, p]));
-    expect(byName['Lecture3.pptx']).toMatchObject({ status: 'unified_pdf', willGenerateAllyPdf: false });
-    expect(byName['Lecture3.pdf']).toMatchObject({ status: 'new', willGenerateAllyPdf: false });
-    expect(byName['Deck.pptx']).toMatchObject({ status: 'new', willGenerateAllyPdf: true });
-    expect(byName['Deck.pptx'].relativePath).toMatch(/Deck\.pdf$/);
-    expect(run.completedItems).toBe(3);
   });
 });
 
@@ -446,30 +418,14 @@ describe('other file format modes keep today\'s behaviour', () => {
     await engine(config({ fileFormatMode: 'keep_both', allyEnabled: true, allyAlwaysKeepCopy: true }), adapter, moodle).run({
       mode: 'sync',
     });
-    const dir = 'PALS0045 - Intermediate Statistical Methods/01_Week 1_ Intro';
     expect(adapter.keys()).toEqual([
-      `${dir}/Deck.pptx`,
-      `${dir}/Deck_Ally.pdf`,
-      `${dir}/Lecture3.pdf`,
-      `${dir}/Lecture3.pptx`,
-      `${dir}/Lecture3_Ally.pdf`,
+      `${LECTURES_DIR}/Week 01 - PALS0045 - Deck.pptx`,
+      `${LECTURES_DIR}/Week 01 - PALS0045 - Deck_Ally.pdf`,
+      `${LECTURES_DIR}/Week 01 - PALS0045 - Lecture 03.pdf`,
+      `${LECTURES_DIR}/Week 01 - PALS0045 - Lecture 03.pptx`,
+      `${LECTURES_DIR}/Week 01 - PALS0045 - Lecture 03_Ally.pdf`,
     ]);
     expect((await getJournalEntry('rid:101'))?.pdfUnification).toBeUndefined();
-  });
-
-  it('originals_only: every Moodle file as uploaded, no Ally', async () => {
-    const adapter = new MemoryAdapter();
-    const moodle = makeMoodle({
-      sections: [WEEK1],
-      cms: [ppt(102, 'Lecture 3', 'Lecture3.pptx'), pdf(103, 'Lecture 3', 'Lecture3.pdf')],
-      ally: { 102: 'ready' },
-    });
-    await engine(config({ fileFormatMode: 'originals_only', allyEnabled: false, allyAlwaysKeepCopy: false }), adapter, moodle).run({
-      mode: 'sync',
-    });
-    const dir = 'PALS0045 - Intermediate Statistical Methods/01_Week 1_ Intro';
-    expect(adapter.keys()).toEqual([`${dir}/Lecture3.pdf`, `${dir}/Lecture3.pptx`]);
-    expect(moodle.allyApiCalls).toEqual([]);
   });
 });
 
@@ -494,13 +450,13 @@ describe('smart_hierarchy wiring', () => {
         prefs = { ...prefs, [Number(id)]: { ...(prefs[Number(id)] ?? {}), ...patch } as CoursePreference };
       }
     };
-    const cfg = () => config({ namingPreset: 'smart_hierarchy', normalizeFilenames: false, coursePreferences: prefs });
+    const cfg = () => config({ coursePreferences: prefs });
 
     await engine(cfg(), adapter, moodle, onPrefs).run({ mode: 'sync' });
     const firstLec = (await getJournalEntry('rid:102'))!.relativePath;
     const firstLab = (await getJournalEntry('rid:104'))!.relativePath;
     expect(firstLec.startsWith('2026-27/')).toBe(true);
-    expect(firstLec).toContain('/01 Lectures/Week 01 - PALS0045 - Lecture1.pdf');
+    expect(firstLec).toContain('/01 Lectures/Week 01 - PALS0045 - Lecture 01.pdf');
     expect(patches).toHaveLength(1);
     const pinned = patches[0][COURSE.id]?.sectionFolderNames?.['id:1001'];
     expect(pinned).toBe('Week 01 - Intro');
@@ -516,7 +472,7 @@ describe('smart_hierarchy wiring', () => {
     await engine(cfg(), adapter, moodle, onPrefs).run({ mode: 'sync' });
     const secondLec = (await getJournalEntry('rid:103'))!.relativePath;
     const secondLab = (await getJournalEntry('rid:105'))!.relativePath;
-    expect(secondLec).toContain('/01 Lectures/Week 01 - PALS0045 - Lecture1b.pdf');
+    expect(secondLec).toContain('/01 Lectures/Week 01 - PALS0045 - Lecture 1b.pdf');
     expect(secondLab).toContain(`/02 Seminars & Labs/${pinned}/`);
     expect(patches).toHaveLength(1); // nothing new to pin
     const entries = await getJournalByCourse(COURSE.id);

@@ -12,13 +12,18 @@ export interface WriteResult {
   path: string;
   bytesWritten: number;
   sha256: string;
-  skippedExisting?: boolean;
 }
 
 export interface AdapterReadyCheck {
   ready: boolean;
   reason?: 'NO_AUTH' | 'NO_FOLDER' | 'PERMISSION_PROMPT' | 'NOT_IMPLEMENTED';
   detail?: string;
+}
+
+export interface ExistingFileProbe {
+  exists: boolean;
+  remoteId?: string;
+  bytes?: number;
 }
 
 export interface StorageAdapter {
@@ -30,12 +35,12 @@ export interface StorageAdapter {
   beginBatch?(): Promise<void>;
   endBatch?(): Promise<void>;
   fileExists(relativePath: string, remoteId?: string): Promise<boolean>;
+  /**
+   * Read-only existence probe returning destination metadata (`remoteId` / `bytes`) so SyncEngine
+   * can adopt pre-existing files at a newly switched destination without re-downloading or overwriting.
+   */
+  probeExistingFile?(relativePath: string, signal?: AbortSignal): Promise<ExistingFileProbe>;
   writeStream(relativePath: string, source: StreamSource, signal?: AbortSignal): Promise<WriteResult>;
-  createIfNotExistsStream(
-    relativePath: string,
-    source: StreamSource,
-    signal?: AbortSignal
-  ): Promise<WriteResult>;
   writeText(relativePath: string, content: string, mimeType?: string): Promise<WriteResult>;
   /**
    * Removes a file THIS extension wrote earlier (PDF unification replaces a temporary original).

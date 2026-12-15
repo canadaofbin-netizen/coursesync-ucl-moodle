@@ -2,6 +2,21 @@
 
 All notable changes to **CourseSync for UCL Moodle (Unofficial)** are documented here.
 
+## [0.2.5] - 2026-12-15
+
+### Added
+- **Per-destination isolated sync history & pre-existing file adoption:** Keeps sync journals isolated per destination (`Downloads`, `Custom local folder`, and `Google Drive`) so switching folders never wipes your previous destination's history, and automatically adopts pre-existing files in a moved/copied folder without overwriting or re-downloading them.
+- **Same-day synced file summary & clickable files in Popup:** Persists today's synced course and file list across 0-new-file re-syncs and browser restarts until the 5:00 AM academic-day boundary, and makes synced files clickable right from the Popup (reveals in `Downloads/`, opens in Google Drive with `?authuser=`, or copies the local path).
+- **One-click missing-file recovery & automatic Moodle sign-in resume:** Added **`Verify & re-download missing files`** in **Settings → Log → Maintenance**, a **`Reconnect`** action in **Settings → Storage → Google Drive**, and zero-permission automatic sync resume when signing back into `moodle.ucl.ac.uk` after a `Sign in` or `Verify Moodle` pause.
+
+### Changed
+- **Engine & codebase streamlining:** Removed retired legacy presets and dead code paths (`ucl_strict`, `clean_mirror`, `INDEX.md` manifests, Candidate Number clones, legacy RID cache import, and `scan` preview mode), unifying the entire engine around the 6-folder Smart Hierarchy and PDF unification pipeline.
+- **Faster batch syncs & bounded streaming memory:** Added 1-shot batch path indexing in `DownloadsAdapter`, per-batch folder/child memoization in `GoogleDriveAdapter`, and 2 MiB windowed stream backpressure across the Moodle same-site fetch bridge.
+
+### Fixed
+- **Destination-scoped cache clear & revision tracking for adopted files:** Scoped `Clear sync cache` strictly to the active destination with a clear watermark (preventing stale `Downloads/` re-adoption) and backfilled HTTP/S3 revision metadata on adopted files so lecturer updates are detected reliably.
+- **Popup setup wizard & Moodle parser hardening:** Fixed Spacebar/Enter key handling inside wizard text inputs, persisted draft course checkboxes across popup close/reopen, allowed valid 0-byte marker/source files (`__init__.py`, `.gitkeep`, `py.typed`) and HTML/template lecture materials, deduplicated Moodle `section.php` URLs, extracted Blackboard Ally hashes inside Moodle Pages/Books, and added automatic bridge tab reconnect on tab closure.
+
 ## [0.2.4] - 2026-12-15
 
 ### Added

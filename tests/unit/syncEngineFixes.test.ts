@@ -15,7 +15,6 @@ class InMemoryStorageAdapter implements StorageAdapter {
   readonly files = new Map<string, Uint8Array>();
 
   writeStreamHook: ((relativePath: string, source: StreamSource) => Promise<void> | void) | null = null;
-  createIfNotExistsHook: ((relativePath: string) => Promise<void> | void) | null = null;
   writeTextHook: ((relativePath: string) => Promise<void> | void) | null = null;
 
   async checkReady() {
@@ -40,15 +39,6 @@ class InMemoryStorageAdapter implements StorageAdapter {
     }
     this.files.set(relativePath, combined);
     return { path: relativePath, bytesWritten, sha256 };
-  }
-
-  async createIfNotExistsStream(relativePath: string, source: StreamSource): Promise<WriteResult> {
-    await this.createIfNotExistsHook?.(relativePath);
-    if (this.files.has(relativePath)) {
-      await source.restStream?.cancel().catch(() => {});
-      return { path: relativePath, bytesWritten: 0, sha256: '', skippedExisting: true };
-    }
-    return this.writeStream(relativePath, source);
   }
 
   async writeText(relativePath: string, content: string): Promise<WriteResult> {
@@ -174,10 +164,8 @@ const COURSE: FakeCourse = {
 function baseConfig(overrides: Partial<SyncConfig> = {}): SyncConfig {
   return {
     ...DEFAULT_CONFIG,
-    namingPreset: 'ucl_strict',
-    generateIndexMd: true,
+    courseSelectionConfirmed: true,
     allyEnabled: false,
-    candidateNumber: 'ABCD1',
     ...overrides,
   };
 }
@@ -237,48 +225,6 @@ describe('SyncEngine regression fixes', () => {
     expect(adapter.text(deck!.allyRelativePath!)).toBe('%PDF-1.7 Ally tagged questions');
   });
 
-  it('treats INDEX.md write failures as non-fatal partial errors', async () => {
-    const adapter = new InMemoryStorageAdapter();
-    adapter.writeTextHook = () => {
-      throw new Error('transient write failure');
-    };
-    const fetchImpl = makeFetch({
-      courses: [COURSE],
-      cms: [{ id: 301, name: 'Deck', respond: () => fileResponse('Deck.pptx', PPTX) }],
-    });
-
-    const run = await makeEngine(baseConfig(), adapter, fetchImpl).run({ mode: 'sync' });
-    expect(run.status).toBe('partial_error');
-    expect(run.newFilesCount).toBe(1);
-    // per-course INDEX.md + master INDEX.md + manifest
-    expect(run.errorCount).toBe(3);
-    expect((await getJournalEntry('rid:301'))?.originalSynced).toBe(true);
-  });
-
-  it('keeps the original journal entry when the Candidate copy fails', async () => {
-    const adapter = new InMemoryStorageAdapter();
-    adapter.createIfNotExistsHook = () => {
-      throw new Error('candidate write failed');
-    };
-    const fetchImpl = makeFetch({
-      courses: [COURSE],
-      cms: [
-        {
-          id: 401,
-          name: 'Week 1 Homework Blank Template',
-          respond: () => fileResponse('Week1_homework_blank.Rmd', new TextEncoder().encode('# Blank HW')),
-        },
-      ],
-    });
-
-    const run = await makeEngine(baseConfig(), adapter, fetchImpl).run({ mode: 'sync' });
-    expect(run.status).toBe('partial_error');
-    expect(run.newFilesCount).toBe(1);
-    const entry = await getJournalEntry('rid:401');
-    expect(entry?.originalSynced).toBe(true);
-    expect(adapter.text(entry!.relativePath)).toBe('# Blank HW');
-  });
-
   it('still writes the full original when a compressed template exceeds the 5 MiB buffer cap mid-stream', async () => {
     const adapter = new InMemoryStorageAdapter();
     const big = new Uint8Array(5 * 1024 * 1024 + 4096).fill(0x41); // 'A' text
@@ -319,9 +265,6 @@ describe('SyncEngine regression fixes', () => {
     const entry = await getJournalEntry('rid:501');
     expect(entry?.bytesWritten).toBe(big.byteLength);
     expect(adapter.files.get(entry!.relativePath)!.byteLength).toBe(big.byteLength);
-    // Candidate copy skipped (only the template + index files exist)
-    const candidate = Array.from(adapter.files.keys()).filter((k) => k.includes('ABCD1'));
-    expect(candidate).toEqual([]);
   });
 
   it('cancels the response body when a throw happens before the stream is consumed', async () => {
@@ -358,40 +301,42 @@ describe('SyncEngine regression fixes', () => {
       ],
     });
 
-    const run = await makeEngine(baseConfig({ generateIndexMd: false, namingPreset: 'clean_mirror' }), adapter, fetchImpl).run({
+    const run = await makeEngine(baseConfig(), adapter, fetchImpl).run({
       mode: 'sync',
     });
     expect(run.status).toBe('partial_error');
     expect(cancelled).toBe(true);
   });
 
-  it('plans explicitly requested toggled-off courses with sanitized custom folder names', async () => {
+  it('plans explicitly requested toggled-off courses using their pinnedSmartRoot', async () => {
     const adapter = new InMemoryStorageAdapter();
     const fetchImpl = makeFetch({
       courses: [COURSE],
       cms: [{ id: 701, name: 'Deck', respond: () => fileResponse('Deck.pptx', PPTX) }],
     });
     const config = baseConfig({
-      coursePreferences: { [COURSE.id]: { courseId: COURSE.id, enabled: false, customFolderName: ' A/B ' } },
+      coursePreferences: {
+        [COURSE.id]: {
+          courseId: COURSE.id,
+          enabled: false,
+          pinnedSmartRoot: '2026-27/PALS0045 - Pinned Root',
+        },
+      },
     });
 
     const run = await makeEngine(config, adapter, fetchImpl).run({ mode: 'sync', courseIds: [COURSE.id] });
     expect(run.newFilesCount).toBe(1);
     const entry = await getJournalEntry('rid:701');
-    expect(entry?.relativePath.startsWith('A/')).toBe(false);
-    const root = entry!.relativePath.split('/')[0];
-    expect(root).toMatch(/^A.B$/);
-    const courseIndex = Array.from(adapter.files.keys()).find((k) => k !== 'INDEX.md' && k.endsWith('INDEX.md'));
-    expect(courseIndex?.split('/')[0]).toBe(root);
+    expect(entry?.relativePath.startsWith('2026-27/PALS0045 - Pinned Root/')).toBe(true);
   });
 
-  it('persists the assigned ucl_strict folder for toggled-off requested courses and sends only changed entries', async () => {
+  it('persists pinnedSmartRoot for toggled-off requested courses and sends only changed entries', async () => {
     const adapter = new InMemoryStorageAdapter();
     const fetchImpl = makeFetch({
       courses: [COURSE],
       cms: [{ id: 801, name: 'Deck', respond: () => fileResponse('Deck.pptx', PPTX) }],
     });
-    const untouched: CoursePreference = { courseId: 999, enabled: true, customFolderName: 'Other' };
+    const untouched: CoursePreference = { courseId: 999, enabled: true, pinnedSmartRoot: '2026-27/COMP0999 - Other' };
     const config = baseConfig({
       coursePreferences: {
         [COURSE.id]: { courseId: COURSE.id, enabled: false },
@@ -408,9 +353,13 @@ describe('SyncEngine regression fixes', () => {
     expect(Object.keys(updates[0])).toEqual([String(COURSE.id)]);
     const sent = updates[0][COURSE.id];
     // Field-level patch only: must not resend the stale `enabled` snapshot
-    expect(sent).toEqual({ courseId: COURSE.id, assignedFolderName: expect.any(String) });
+    expect(sent).not.toHaveProperty('enabled');
+    expect(sent).toMatchObject({
+      courseId: COURSE.id,
+      pinnedSmartRoot: '2026-27/PALS0045 - Intermediate Statistical Methods',
+    });
     const entry = await getJournalEntry('rid:801');
-    expect(entry!.relativePath.startsWith(`${sent.assignedFolderName}/`)).toBe(true);
+    expect(entry!.relativePath.startsWith(`${sent.pinnedSmartRoot}/`)).toBe(true);
   });
 
   it('never sends `enabled` in course preference patches (user toggles during a run are not clobbered)', async () => {
@@ -424,9 +373,10 @@ describe('SyncEngine regression fixes', () => {
       updates.push(p);
     }).run({ mode: 'sync', courseIds: [COURSE.id] });
     expect(updates).toHaveLength(1);
-    expect(updates[0][COURSE.id]).toEqual({
+    expect(updates[0][COURSE.id]).not.toHaveProperty('enabled');
+    expect(updates[0][COURSE.id]).toMatchObject({
       courseId: COURSE.id,
-      assignedFolderName: expect.any(String),
+      pinnedSmartRoot: '2026-27/PALS0045 - Intermediate Statistical Methods',
     });
   });
 });

@@ -2,6 +2,7 @@ import {
   ALARM_DAILY_SYNC,
   ALARM_OFFLINE_RETRY,
   ALARM_WAKE_STABILIZE,
+  DRIVE_FOLDER_ID_RE,
   GOOGLE_MANAGED_CONFIG_KEYS,
   INITIAL_PROGRESS,
   MOODLE_COURSES_URL,
@@ -17,12 +18,27 @@ import {
 } from '../core/sessionDetector';
 import {
   applyGoogleConfigPatch,
+  isCourseEnabledByConfig,
   mergeCoursePreference,
   migrateConfig,
   resolveFormatPatch,
   stripManagedGoogleDefaultsForStorage,
 } from '../shared/configMigration';
-import { clearAllDbStores, clearDriveCacheStore, clearSyncCachesOnly } from '../shared/db';
+import {
+  clearAllDbStores,
+  clearDestinationSyncCache,
+  clearDriveCacheStore,
+  findJournalEntryByPath,
+  getDriveCacheEntry,
+  migrateLegacyJournalToDestination,
+} from '../shared/db';
+import {
+  appendGoogleAuthUser,
+  computeDestinationKey,
+  isDestinationConfigured,
+  mergeDailySummaries,
+  normalizeCourseFileRefs,
+} from '../shared/destinationKey';
 import { KEEPALIVE_PORT_NAME } from '../shared/messaging';
 import type {
   CoursePreference,
@@ -34,13 +50,20 @@ import type {
   OffscreenStartResponse,
   OffscreenSyncActiveResponse,
   PendingDownloadRecord,
+  PersistedDailySummary,
   SwRpcRequest,
   SyncConfig,
   SyncProgressState,
   SyncStatusCode,
+  UiOpenFileResponse,
   UiToSwMessage,
   UiTriggerResponse,
 } from '../shared/types';
+import {
+  buildDownloadsFilename,
+  normalizePathForCompare,
+  safeRootSubfolder,
+} from '../storage/downloadsAdapter';
 import {
   disconnectAndRevokeGoogleAuth,
   fetchConnectedGoogleUser,
@@ -60,6 +83,7 @@ import {
   computeNextDailyAlarmTimestamp,
   computeNextOnceDailyAlarmTimestamp,
   generateScheduleJitterMinutes,
+  getAcademicDayKey,
   getNextOfflineRetryDelayMinutes,
   isAutoCooldownElapsed,
   isMissedTodaysSchedule,
@@ -135,14 +159,11 @@ function pruneEarlyCompletedDownloads(now = Date.now()): void {
 }
 
 function isActiveStatus(status: SyncStatusCode): boolean {
-  return status === 'running' || status === 'scanning';
+  return status === 'running';
 }
 
 function hasEnabledCourse(config: SyncConfig): boolean {
-  return (config.discoveredCourses ?? []).some((c) => {
-    const pref = config.coursePreferences?.[c.id];
-    return typeof pref?.enabled === 'boolean' ? pref.enabled : c.isInProgress;
-  });
+  return (config.discoveredCourses ?? []).some((c) => isCourseEnabledByConfig(c, config));
 }
 
 function canRunBackgroundSync(config: SyncConfig): boolean {
@@ -181,12 +202,36 @@ function stripFolderPins(
     const {
       sectionFolderNames: _dropSec,
       pinnedSmartRoot: _dropRoot,
-      assignedFolderName: _dropAssigned,
       ...rest
     } = pref;
     out[Number(k)] = rest;
   }
   return out;
+}
+
+/**
+ * When `courseSelectionConfirmed` transitions from `false` -> `true` outside the full wizard
+ * (e.g. toggling a single course in Settings -> Courses or running Sync Now directly), preserve
+ * the unconfirmed Support Hub exclusions (`enabled: false`) so Support Hubs don't silently flip on.
+ */
+function materializeUnconfirmedExclusions(
+  current: SyncConfig,
+  nextPrefs: Record<number, CoursePreference>,
+  explicitlyToggledIds?: ReadonlySet<number>
+): Record<number, CoursePreference> {
+  if (current.courseSelectionConfirmed) return nextPrefs;
+  let cloned: Record<number, CoursePreference> | null = null;
+  for (const course of current.discoveredCourses ?? []) {
+    if (!course.isInProgress) continue;
+    if (explicitlyToggledIds?.has(course.id)) continue;
+    const existing = nextPrefs[course.id];
+    if (typeof existing?.enabled === 'boolean') continue;
+    if (!isCourseEnabledByConfig(course, current)) {
+      cloned ??= { ...nextPrefs };
+      cloned[course.id] = { ...(existing ?? { courseId: course.id }), courseId: course.id, enabled: false };
+    }
+  }
+  return cloned ?? nextPrefs;
 }
 
 /**
@@ -226,7 +271,46 @@ function enqueue<T>(queueRef: 'config' | 'progress' | 'downloads', fn: () => Pro
   return next;
 }
 
-// --- Storage Helpers (Service Worker owns all chrome.storage access) ---
+interface CacheClearWatermark {
+  at: number;
+  maxDownloadId?: number;
+}
+
+async function loadCacheClearedForDest(destKey: string): Promise<CacheClearWatermark | null> {
+  try {
+    const res = await chrome.storage.local.get(STORAGE_KEYS.CACHE_CLEARED_AT_BY_DEST);
+    const raw = res[STORAGE_KEYS.CACHE_CLEARED_AT_BY_DEST] as
+      | Record<string, number | CacheClearWatermark>
+      | undefined;
+    const entry = raw?.[destKey];
+    if (typeof entry === 'number' && Number.isFinite(entry) && entry > 0) {
+      return { at: entry };
+    }
+    if (entry && typeof entry === 'object' && typeof entry.at === 'number' && entry.at > 0) {
+      return entry;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function isDownloadBeforeClearWatermark(
+  item: chrome.downloads.DownloadItem,
+  watermark: CacheClearWatermark | null
+): boolean {
+  if (!watermark) return false;
+  if (typeof watermark.maxDownloadId === 'number' && item.id <= watermark.maxDownloadId) {
+    return true;
+  }
+  if (typeof item.startTime === 'string' && item.startTime) {
+    const parsed = Date.parse(item.startTime);
+    if (Number.isFinite(parsed) && parsed < watermark.at) {
+      return true;
+    }
+  }
+  return false;
+}
 
 async function loadConfig(): Promise<SyncConfig> {
   const res = await chrome.storage.local.get(STORAGE_KEYS.CONFIG);
@@ -258,12 +342,23 @@ async function saveConfig(patch: Partial<SyncConfig>): Promise<SyncConfig> {
         : patch.coursePreferences && Object.keys(patch.coursePreferences).length > 0
           ? true
           : current.courseSelectionConfirmed;
+    const basePrefs = patch.coursePreferences ?? current.coursePreferences ?? {};
+    const reconciledPrefs =
+      courseSelectionConfirmed && !current.courseSelectionConfirmed
+        ? materializeUnconfirmedExclusions(current, basePrefs)
+        : basePrefs;
     const next: SyncConfig = {
       ...current,
       ...patch,
       ...googlePatch,
       ...formatPatch,
+      coursePreferences: reconciledPrefs,
       courseSelectionConfirmed,
+      onboardingSelectedCourseIds: courseSelectionConfirmed
+        ? undefined
+        : patch.onboardingSelectedCourseIds !== undefined
+          ? patch.onboardingSelectedCourseIds
+          : current.onboardingSelectedCourseIds,
       scheduleJitterMinutes: jitter,
       schemaVersion: 2,
     };
@@ -278,16 +373,24 @@ async function saveConfig(patch: Partial<SyncConfig>): Promise<SyncConfig> {
       (next.destinationMode === 'google_drive' && next.googleDriveFolderId !== current.googleDriveFolderId);
 
     if (destChanged) {
-      // Clearing sync caches under a running engine corrupts its journal: reject instead.
+      // Changing destinations under a running engine corrupts its active write stream: reject instead.
       await assertNoActiveSync(DEST_CHANGE_WHILE_SYNCING_ERROR);
+      // Preserve existing v0.2.4 unscoped journal entries & lastSuccessAt under the PREVIOUS
+      // destination BEFORE switching so returning to the old destination experiences zero re-downloads.
+      if (isDestinationConfigured(current)) {
+        const prevDestKey = computeDestinationKey(current);
+        await migrateLegacyJournalToDestination(prevDestKey).catch(() => 0);
+        await backfillLastSuccessForDest(prevDestKey).catch(() => {});
+      }
       next.coursePreferences = stripFolderPins(next.coursePreferences ?? {});
-    }
-
-    await persistConfig(next);
-
-    if (destChanged) {
-      // Clear journal & index caches on destination switch (preserving Candidate Number locks)
-      await clearSyncCachesOnly().catch(() => {});
+      // Journals are now isolated per destinationKey — NEVER wipe them on destination switches!
+      // Only clear the Google Drive ID cache if the Drive root folder itself changed.
+      if (next.googleDriveFolderId !== current.googleDriveFolderId) {
+        await clearDriveCacheStore().catch(() => {});
+      }
+      // Reset transient progress & same-day summary BEFORE persistConfig fires storage.onChanged
+      // so Popup/Options listeners never observe stale previous-destination summaries.
+      await resetProgressForDestinationSwitch(computeDestinationKey(next));
       await clearBlockingNotifEpisodes([
         'fsaa_permission',
         'folder_selection',
@@ -296,6 +399,8 @@ async function saveConfig(patch: Partial<SyncConfig>): Promise<SyncConfig> {
         'disk_full',
       ]);
     }
+
+    await persistConfig(next);
 
     const scheduleChanged =
       next.scheduleEnabled !== current.scheduleEnabled ||
@@ -339,14 +444,27 @@ async function saveCoursePreferences(
   return enqueue('config', async () => {
     const current = await loadConfig();
     const inProgress = new Map(current.discoveredCourses.map((c) => [c.id, c.isInProgress]));
+    const mergedPrefs = mergeCoursePreferences(
+      current.coursePreferences ?? {},
+      updates,
+      (id) => inProgress.get(id) ?? false
+    );
+    const nextConfirmed = opts.confirmSelection ? true : current.courseSelectionConfirmed;
+    const explicitlyToggledIds = new Set<number>(
+      Object.entries(updates)
+        .filter(([, patch]) => Boolean(patch && typeof patch === 'object' && 'enabled' in patch))
+        .map(([id]) => Number(id))
+        .filter((id) => Number.isFinite(id))
+    );
+    const nextPrefs =
+      nextConfirmed && !current.courseSelectionConfirmed
+        ? materializeUnconfirmedExclusions(current, mergedPrefs, explicitlyToggledIds)
+        : mergedPrefs;
     const next: SyncConfig = {
       ...current,
-      coursePreferences: mergeCoursePreferences(
-        current.coursePreferences ?? {},
-        updates,
-        (id) => inProgress.get(id) ?? false
-      ),
-      courseSelectionConfirmed: opts.confirmSelection ? true : current.courseSelectionConfirmed,
+      coursePreferences: nextPrefs,
+      courseSelectionConfirmed: nextConfirmed,
+      onboardingSelectedCourseIds: nextConfirmed ? undefined : current.onboardingSelectedCourseIds,
       schemaVersion: 2,
     };
     await persistConfig(next);
@@ -377,18 +495,177 @@ async function markRunFinished(runId: string): Promise<void> {
   await chrome.storage.session.set({ [FINISHED_RUN_IDS_KEY]: next });
 }
 
+async function loadDailySummary(): Promise<PersistedDailySummary | null> {
+  const res = await chrome.storage.local.get(STORAGE_KEYS.DAILY_SUMMARY);
+  const saved = res[STORAGE_KEYS.DAILY_SUMMARY] as PersistedDailySummary | undefined;
+  return saved && typeof saved === 'object' && typeof saved.dayKey === 'string' ? saved : null;
+}
+
+async function loadLastSuccessByDest(): Promise<Record<string, number>> {
+  const res = await chrome.storage.local.get(STORAGE_KEYS.LAST_SUCCESS_BY_DEST);
+  const raw = res[STORAGE_KEYS.LAST_SUCCESS_BY_DEST];
+  return raw && typeof raw === 'object' ? (raw as Record<string, number>) : {};
+}
+
+async function saveLastSuccessForDest(destKey: string, ts: number): Promise<void> {
+  const prev = await loadLastSuccessByDest();
+  await chrome.storage.local.set({
+    [STORAGE_KEYS.LAST_SUCCESS_AT]: ts,
+    [STORAGE_KEYS.LAST_SUCCESS_BY_DEST]: { ...prev, [destKey]: ts },
+  });
+}
+
+async function backfillLastSuccessForDest(destKey: string): Promise<void> {
+  const res = await chrome.storage.local.get([
+    STORAGE_KEYS.LAST_SUCCESS_AT,
+    STORAGE_KEYS.LAST_SUCCESS_BY_DEST,
+  ]);
+  const lastAt = res[STORAGE_KEYS.LAST_SUCCESS_AT];
+  const byDest =
+    res[STORAGE_KEYS.LAST_SUCCESS_BY_DEST] && typeof res[STORAGE_KEYS.LAST_SUCCESS_BY_DEST] === 'object'
+      ? (res[STORAGE_KEYS.LAST_SUCCESS_BY_DEST] as Record<string, number>)
+      : {};
+  if (
+    typeof lastAt === 'number' &&
+    Number.isFinite(lastAt) &&
+    lastAt > 0 &&
+    typeof byDest[destKey] !== 'number'
+  ) {
+    await chrome.storage.local.set({
+      [STORAGE_KEYS.LAST_SUCCESS_BY_DEST]: { ...byDest, [destKey]: lastAt },
+    });
+  }
+}
+
+async function attachSameDaySummaryIfMatching(
+  base: Partial<SyncProgressState>,
+  destKey: string
+): Promise<Partial<SyncProgressState>> {
+  const daily = await loadDailySummary();
+  if (
+    !daily ||
+    daily.dayKey !== getAcademicDayKey() ||
+    daily.destinationKey !== destKey ||
+    daily.courseSummaries.length === 0
+  ) {
+    return base;
+  }
+  return {
+    ...base,
+    newFilesCount: daily.newFilesCount,
+    updatedFilesCount: daily.updatedFilesCount,
+    allyPdfsCount: daily.allyPdfsCount,
+    courseSummaries: daily.courseSummaries,
+    recentFiles: daily.recentFiles,
+    lastSuccessAt: base.lastSuccessAt ?? daily.lastSuccessAt,
+  };
+}
+
+async function resetProgressForDestinationSwitch(nextDestKey: string): Promise<SyncProgressState> {
+  return enqueue('progress', async () => {
+    const byDest = await loadLastSuccessByDest();
+    const prevDestSuccess =
+      typeof byDest[nextDestKey] === 'number' && Number.isFinite(byDest[nextDestKey])
+        ? byDest[nextDestKey]
+        : null;
+    const reset: SyncProgressState = {
+      ...INITIAL_PROGRESS,
+      lastSuccessAt: prevDestSuccess,
+    };
+    await chrome.storage.session.set({ [STORAGE_KEYS.PROGRESS]: reset });
+    await chrome.storage.local.remove(STORAGE_KEYS.DAILY_SUMMARY).catch(() => {});
+    if (prevDestSuccess !== null) {
+      await chrome.storage.local.set({ [STORAGE_KEYS.LAST_SUCCESS_AT]: prevDestSuccess }).catch(() => {});
+    } else {
+      await chrome.storage.local.remove(STORAGE_KEYS.LAST_SUCCESS_AT).catch(() => {});
+    }
+    await updateActionBadge(reset);
+    return reset;
+  });
+}
+
 async function loadProgress(): Promise<SyncProgressState> {
   const [sess, local] = await Promise.all([
     chrome.storage.session.get(STORAGE_KEYS.PROGRESS),
-    chrome.storage.local.get(STORAGE_KEYS.LAST_SUCCESS_AT),
+    chrome.storage.local.get([
+      STORAGE_KEYS.LAST_SUCCESS_AT,
+      STORAGE_KEYS.DAILY_SUMMARY,
+      STORAGE_KEYS.CONFIG,
+    ]),
   ]);
   const saved = sess[STORAGE_KEYS.PROGRESS] as Partial<SyncProgressState> | undefined;
   const lastSuccessAt = (local[STORAGE_KEYS.LAST_SUCCESS_AT] as number | undefined) ?? null;
-  return {
+  const daily = local[STORAGE_KEYS.DAILY_SUMMARY] as PersistedDailySummary | undefined;
+  const cfg = migrateConfig(local[STORAGE_KEYS.CONFIG] as Partial<SyncConfig> | undefined);
+  const todayKey = getAcademicDayKey();
+  const currentDestKey = computeDestinationKey(cfg);
+  const dailyMatchesToday =
+    Boolean(daily) &&
+    daily!.dayKey === todayKey &&
+    daily!.destinationKey === currentDestKey;
+
+  if (!saved) {
+    if (dailyMatchesToday && daily) {
+      return {
+        ...INITIAL_PROGRESS,
+        status: 'up_to_date',
+        mode: 'sync',
+        finishedAt: daily.updatedAt,
+        lastSuccessAt: daily.lastSuccessAt ?? lastSuccessAt,
+        newFilesCount: daily.newFilesCount,
+        updatedFilesCount: daily.updatedFilesCount,
+        allyPdfsCount: daily.allyPdfsCount,
+        courseSummaries: daily.courseSummaries,
+        recentFiles: daily.recentFiles,
+      };
+    }
+    return {
+      ...INITIAL_PROGRESS,
+      lastSuccessAt,
+    };
+  }
+
+  const merged: SyncProgressState = {
     ...INITIAL_PROGRESS,
-    ...(saved ?? {}),
-    lastSuccessAt: saved?.lastSuccessAt ?? lastSuccessAt,
+    ...saved,
+    lastSuccessAt: saved.lastSuccessAt ?? lastSuccessAt,
   };
+
+  if (
+    (merged.status === 'up_to_date' || merged.status === 'partial_error' || merged.status === 'idle') &&
+    merged.finishedAt !== null &&
+    getAcademicDayKey(new Date(merged.finishedAt)) !== todayKey &&
+    !dailyMatchesToday
+  ) {
+    return {
+      ...merged,
+      newFilesCount: 0,
+      updatedFilesCount: 0,
+      allyPdfsCount: 0,
+      courseSummaries: [],
+      recentFiles: [],
+    };
+  }
+
+  if (
+    merged.status === 'idle' &&
+    (!merged.courseSummaries || merged.courseSummaries.length === 0) &&
+    dailyMatchesToday &&
+    daily &&
+    daily.courseSummaries.length > 0
+  ) {
+    return {
+      ...merged,
+      newFilesCount: daily.newFilesCount,
+      updatedFilesCount: daily.updatedFilesCount,
+      allyPdfsCount: daily.allyPdfsCount,
+      courseSummaries: daily.courseSummaries,
+      recentFiles: daily.recentFiles,
+      lastSuccessAt: merged.lastSuccessAt ?? daily.lastSuccessAt,
+    };
+  }
+
+  return merged;
 }
 
 async function saveProgress(
@@ -406,7 +683,9 @@ async function saveProgress(
 async function saveProgressGuarded(
   patch: Partial<SyncProgressState>,
   isTerminal = false,
-  runId?: string | null
+  runId?: string | null,
+  badgeOverride?: SyncProgressState,
+  dailySummaryToPersist?: PersistedDailySummary | null
 ): Promise<{ progress: SyncProgressState; accepted: boolean }> {
   return enqueue('progress', async () => {
     const current = await loadProgress();
@@ -426,11 +705,11 @@ async function saveProgressGuarded(
       }
     }
 
-    // Drop late fire-and-forget `running`/`scanning` heartbeats arriving after a terminal state
+    // Drop late fire-and-forget `running` heartbeats arriving after a terminal state
     // (only for the same or untagged run; a genuinely new runId after a terminal state is always valid).
     if (
       !isTerminal &&
-      (patch.status === 'running' || patch.status === 'scanning') &&
+      patch.status === 'running' &&
       current.finishedAt !== null &&
       (!runId || !current.runId || runId === current.runId) &&
       patch.startedAt !== undefined &&
@@ -441,14 +720,14 @@ async function saveProgressGuarded(
       return { progress: current, accepted: false };
     }
 
-    // NEVER overwrite a valid lastSuccessAt with null (protects "Last sync" on Scan/Cancel/Error)
+    // NEVER overwrite a valid lastSuccessAt with null (protects "Last sync" on Cancel/Error)
     const preservedLastSuccessAt =
       patch.lastSuccessAt !== undefined && patch.lastSuccessAt !== null
         ? patch.lastSuccessAt
         : current.lastSuccessAt;
 
     // When a brand-new active run starts, explicitly reset stale terminal fields to null/empty so
-    // previous error messages, auth URLs, scan previews, or summaries never bleed across runs.
+    // previous error messages, auth URLs, or summaries never bleed across runs.
     const isNewRunStart =
       !isTerminal &&
       patch.status !== undefined &&
@@ -462,7 +741,6 @@ async function saveProgressGuarded(
             errorMessage: null,
             authUrl: null,
             courseSummaries: [],
-            scanPreview: null,
             finishedAt: null,
           }
         : {}),
@@ -474,10 +752,18 @@ async function saveProgressGuarded(
     if (isTerminal && runId) {
       await markRunFinished(runId);
     }
+    if (dailySummaryToPersist) {
+      const activeCfg = await loadConfig();
+      if (computeDestinationKey(activeCfg) === dailySummaryToPersist.destinationKey) {
+        await chrome.storage.local
+          .set({ [STORAGE_KEYS.DAILY_SUMMARY]: dailySummaryToPersist })
+          .catch(() => {});
+      }
+    }
     if (next.lastSuccessAt && next.lastSuccessAt !== current.lastSuccessAt) {
       await chrome.storage.local.set({ [STORAGE_KEYS.LAST_SUCCESS_AT]: next.lastSuccessAt });
     }
-    await updateActionBadge(next);
+    await updateActionBadge(badgeOverride ?? next);
     return { progress: next, accepted: true };
   });
 }
@@ -513,6 +799,7 @@ async function clearBlockingNotifEpisodes(categories?: readonly BlockingNotifCat
   if (!categories) {
     await chrome.storage.local.remove(STORAGE_KEYS.NOTIF_EPISODE_STATE).catch(() => {});
     await chrome.storage.local.remove(STORAGE_KEYS.LAST_AUTH_NOTIF_AT).catch(() => {});
+    await chrome.storage.local.remove(STORAGE_KEYS.PENDING_AUTH_RESUME).catch(() => {});
     return;
   }
   const res = await chrome.storage.local.get(STORAGE_KEYS.NOTIF_EPISODE_STATE);
@@ -530,6 +817,7 @@ async function clearBlockingNotifEpisodes(categories?: readonly BlockingNotifCat
   }
   if (categories.includes('auth')) {
     await chrome.storage.local.remove(STORAGE_KEYS.LAST_AUTH_NOTIF_AT).catch(() => {});
+    await chrome.storage.local.remove(STORAGE_KEYS.PENDING_AUTH_RESUME).catch(() => {});
   }
 }
 
@@ -547,13 +835,13 @@ async function updateActionBadge(progress: SyncProgressState): Promise<void> {
     if (chrome.action.setBadgeTextColor) {
       await chrome.action.setBadgeTextColor({ color: '#FFFFFF' });
     }
-    if (progress.status === 'running' || progress.status === 'scanning') {
+    if (progress.status === 'running') {
       await chrome.action.setBadgeText({ text: '...' });
       await chrome.action.setBadgeBackgroundColor({ color: '#2563EB' });
       const counter =
         progress.totalItems > 0 ? ` (${progress.completedItems}/${progress.totalItems})` : '';
       await chrome.action.setTitle?.({
-        title: `CourseSync — ${progress.status === 'scanning' ? 'Scanning' : 'Syncing'} UCL Moodle${counter}`,
+        title: `CourseSync — ${progress.mode === 'discover' ? 'Refreshing courses on' : 'Syncing'} UCL Moodle${counter}`,
       });
     } else if (
       progress.status === 'needs_login' ||
@@ -669,7 +957,6 @@ function scheduleIdleOffscreenClose(): void {
       const pending = await getPendingDownloads();
       if (
         progress.status === 'running' ||
-        progress.status === 'scanning' ||
         Object.keys(pending).length > 0
       ) {
         return; // Never close while sync or chrome.downloads blob URLs are active
@@ -766,15 +1053,14 @@ function toTriggerResponse(res: unknown): UiTriggerResponse {
 }
 
 async function triggerSyncFromSw(
-  mode: 'sync' | 'scan',
-  opts: { courseIds?: number[]; forceVerify?: boolean; forceRebuildIndex?: boolean } = {}
+  mode: 'sync',
+  opts: { courseIds?: number[]; forceVerify?: boolean } = {}
 ): Promise<UiTriggerResponse> {
   const res = await dispatchOffscreenCommand({
     type: 'OFFSCREEN_START_SYNC',
     mode,
     courseIds: opts.courseIds,
     forceVerify: opts.forceVerify,
-    forceRebuildIndex: opts.forceRebuildIndex,
   });
   return toTriggerResponse(res);
 }
@@ -930,6 +1216,7 @@ async function ensureMoodleBridgeTab(bridgeId: string): Promise<MoodleBridgeEnsu
         const ping = await pingMoodleBridgeTab(tab.id);
         if (!ping || !ping.url) continue;
         if (ping.mainBridgeReady === false) continue;
+        if (!ping.hasSesskey) continue;
         if (isLoginUrl(ping.url) || isMoodleActionRequiredUrl(ping.url)) continue;
         if (isCloudflareChallengeTitle(ping.title)) continue;
         if (!ping.title && tab.status !== 'complete') continue;
@@ -1065,6 +1352,7 @@ async function healStuckProgressIfOffscreenGone(): Promise<SyncProgressState> {
     const syncActive = offscreenAlive ? (await queryOffscreenSyncActive()) !== false : false;
     if (!syncActive) {
       await releaseCreatedMoodleBridgeTab();
+      await sweepOrphanedResolvingDownloads();
     }
     return progress;
   }
@@ -1077,6 +1365,7 @@ async function healStuckProgressIfOffscreenGone(): Promise<SyncProgressState> {
   if (!stuck) return progress;
 
   await setPendingDownloads({}).catch(() => {});
+  await sweepOrphanedResolvingDownloads();
   await forceRestoreDownloadsUi();
   await releaseCreatedMoodleBridgeTab();
   // Terminal write tagged with the stuck run's id so its late progress updates are ignored.
@@ -1112,12 +1401,14 @@ chrome.runtime.onInstalled.addListener(async () => {
     });
   }
   await ensureDailyAlarm(config);
+  await sweepOrphanedResolvingDownloads();
   await restoreDownloadsUiIfIdle();
 });
 
 chrome.runtime.onStartup.addListener(async () => {
   const config = await loadConfig();
   await ensureDailyAlarm(config);
+  await sweepOrphanedResolvingDownloads();
   await restoreDownloadsUiIfIdle();
 
   if (config.scheduleEnabled && canRunBackgroundSync(config)) {
@@ -1234,12 +1525,57 @@ function removeResolverFromUrlQueue(entry: RedirectResolveEntry): void {
   if (list.length === 0) redirectResolversByUrl.delete(entry.url);
 }
 
+function persistResolvingDownloadIds(): void {
+  try {
+    const list = [...resolvingDownloadIds];
+    if (list.length === 0) {
+      void chrome.storage.session.remove(STORAGE_KEYS.RESOLVING_DOWNLOAD_IDS).catch(() => {});
+    } else {
+      void chrome.storage.session.set({ [STORAGE_KEYS.RESOLVING_DOWNLOAD_IDS]: list }).catch(() => {});
+    }
+  } catch {
+    // Ignore session storage errors
+  }
+}
+
+async function sweepOrphanedResolvingDownloads(): Promise<void> {
+  try {
+    const res = await chrome.storage.session.get(STORAGE_KEYS.RESOLVING_DOWNLOAD_IDS);
+    const saved = res[STORAGE_KEYS.RESOLVING_DOWNLOAD_IDS];
+    if (!Array.isArray(saved) || saved.length === 0) return;
+    let remaining = false;
+    for (const rawId of saved) {
+      const id = Number(rawId);
+      if (!Number.isInteger(id) || id <= 0) continue;
+      if (redirectResolversById.has(id)) {
+        resolvingDownloadIds.add(id);
+        remaining = true;
+        continue;
+      }
+      cleanupResolvedDownload(id);
+    }
+    if (!remaining) {
+      await chrome.storage.session.remove(STORAGE_KEYS.RESOLVING_DOWNLOAD_IDS).catch(() => {});
+    }
+  } catch {
+    // Ignore session storage errors
+  }
+}
+
 function cleanupResolvedDownload(downloadId: number, state?: string): void {
   const finishErase = () => {
+    if (!chrome.downloads?.erase) {
+      resolvingDownloadIds.delete(downloadId);
+      persistResolvingDownloadIds();
+      return;
+    }
     chrome.downloads.erase({ id: downloadId }, () => {
       void chrome.runtime.lastError;
       // Keep id marked briefly so late onChanged events for this probe are ignored
-      setTimeout(() => resolvingDownloadIds.delete(downloadId), 5_000);
+      setTimeout(() => {
+        resolvingDownloadIds.delete(downloadId);
+        persistResolvingDownloadIds();
+      }, 5_000);
     });
   };
   const removeFileThenErase = () => {
@@ -1419,6 +1755,7 @@ async function resolveMoodleRedirectUrl(url: string): Promise<MoodleRedirectReso
             return;
           }
           resolvingDownloadIds.add(id);
+          persistResolvingDownloadIds();
           if (entry.settled) {
             cleanupResolvedDownload(id);
             return;
@@ -1457,6 +1794,7 @@ chrome.downloads?.onCreated?.addListener((item) => {
         entry.downloadId = item.id;
         redirectResolversById.set(item.id, entry);
         resolvingDownloadIds.add(item.id);
+        persistResolvingDownloadIds();
       }
     }
   }
@@ -1598,6 +1936,327 @@ chrome.runtime.onConnect.addListener((port) => {
   });
 });
 
+async function verifyDownloadIdExists(downloadId: number): Promise<boolean> {
+  if (!Number.isInteger(downloadId) || downloadId <= 0 || typeof chrome.downloads?.search !== 'function') {
+    return false;
+  }
+  try {
+    const items = await chrome.downloads.search({ id: downloadId });
+    const item = items?.[0];
+    if (!item || !item.exists || item.state !== 'complete') return false;
+    if (item.byExtensionId && item.byExtensionId !== chrome.runtime.id) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function searchCompleteDownloadsByPath(
+  expectedPathSuffix: string,
+  watermark: CacheClearWatermark | null = null
+): Promise<number | null> {
+  if (typeof chrome.downloads?.search !== 'function') return null;
+  const expectedNorm = normalizePathForCompare(expectedPathSuffix).replace(/^\/+/, '');
+  if (!expectedNorm) return null;
+  let items: chrome.downloads.DownloadItem[] = [];
+  try {
+    items = await chrome.downloads.search({
+      exists: true,
+      state: 'complete',
+      orderBy: ['-startTime'],
+      limit: 0,
+    });
+  } catch {
+    try {
+      items = await chrome.downloads.search({});
+    } catch {
+      return null;
+    }
+  }
+  for (const item of items ?? []) {
+    if (!item || !item.exists || item.state !== 'complete') continue;
+    if (item.byExtensionId !== chrome.runtime.id) continue;
+    if (isDownloadBeforeClearWatermark(item, watermark)) continue;
+    if (typeof item.filename !== 'string' || !item.filename) continue;
+    const norm = normalizePathForCompare(item.filename);
+    if (norm === expectedNorm || norm.endsWith(`/${expectedNorm}`)) {
+      return item.id;
+    }
+  }
+  return null;
+}
+
+async function listCompleteDownloadsForSubfolder(subfolder: string): Promise<Record<string, number>> {
+  const map: Record<string, number> = {};
+  if (typeof chrome.downloads?.search !== 'function') return map;
+  const cleanSub = safeRootSubfolder(subfolder);
+  const subNorm = normalizePathForCompare(cleanSub).replace(/^\/+|\/+$/g, '');
+  if (!subNorm) return map;
+  const watermark = await loadCacheClearedForDest(`downloads:${cleanSub}`);
+
+  let items: chrome.downloads.DownloadItem[] = [];
+  try {
+    items = await chrome.downloads.search({
+      exists: true,
+      state: 'complete',
+      orderBy: ['-startTime'],
+      limit: 0,
+    });
+  } catch {
+    try {
+      items = await chrome.downloads.search({});
+    } catch {
+      return map;
+    }
+  }
+
+  const prefix = `${subNorm}/`;
+  const slashPrefix = `/${subNorm}/`;
+  for (const item of items ?? []) {
+    if (!item || !item.exists || item.state !== 'complete') continue;
+    if (item.byExtensionId !== chrome.runtime.id) continue;
+    if (isDownloadBeforeClearWatermark(item, watermark)) continue;
+    if (typeof item.filename !== 'string' || !item.filename) continue;
+    const norm = normalizePathForCompare(item.filename);
+    let suffix: string | null = null;
+    if (norm.startsWith(prefix)) {
+      suffix = norm;
+    } else {
+      const idx = norm.lastIndexOf(slashPrefix);
+      if (idx >= 0) {
+        suffix = norm.slice(idx + 1);
+      }
+    }
+    if (!suffix) continue;
+    if (!(suffix in map) || item.id > map[suffix]) {
+      map[suffix] = item.id;
+    }
+  }
+  return map;
+}
+
+async function findDownloadIdForFile(
+  config: SyncConfig,
+  relativePath: string,
+  remoteId?: string
+): Promise<number | null> {
+  const checkedIds = new Set<number>();
+  const tryId = async (raw?: string | null): Promise<number | null> => {
+    if (!raw) return null;
+    const idNum = Number(raw);
+    if (!Number.isInteger(idNum) || idNum <= 0 || checkedIds.has(idNum)) return null;
+    checkedIds.add(idNum);
+    return (await verifyDownloadIdExists(idNum)) ? idNum : null;
+  };
+
+  const direct = await tryId(remoteId);
+  if (direct !== null) return direct;
+
+  // Fallback 1: look up stored downloadId in this destination's journal by relativePath
+  try {
+    const hit = await findJournalEntryByPath(relativePath, computeDestinationKey(config));
+    if (hit) {
+      // Only fall back to entry.remoteId when the Ally path IS the primary path (unified_by_ally_pdf);
+      // in keep_both/replace_blocked, entry.remoteId belongs to the original file, not the Ally PDF.
+      const candidateId = hit.isAllyPath
+        ? (hit.entry.allyRemoteId ?? (hit.isPrimaryPath ? hit.entry.remoteId : undefined))
+        : hit.entry.remoteId;
+      const fromJournal = await tryId(candidateId);
+      if (fromJournal !== null) return fromJournal;
+    }
+  } catch {
+    // Ignore IDB lookup errors and proceed to Downloads search fallback
+  }
+
+  // Fallback 2: cross-platform path-normalized search scoped to this extension's downloads
+  try {
+    const fullFilename = buildDownloadsFilename(
+      safeRootSubfolder(config.downloadsSubfolder),
+      relativePath
+    );
+    return await searchCompleteDownloadsByPath(fullFilename);
+  } catch {
+    return null;
+  }
+}
+
+async function findLatestDownloadIdForSubfolder(
+  config: SyncConfig,
+  progress: SyncProgressState
+): Promise<number | null> {
+  const subNorm = normalizePathForCompare(safeRootSubfolder(config.downloadsSubfolder));
+  const matchesSubfolder = (filename?: string): boolean => {
+    if (filename === undefined) return true;
+    if (!filename) return false;
+    const norm = normalizePathForCompare(filename);
+    return norm.includes(`/${subNorm}/`) || norm.startsWith(`${subNorm}/`);
+  };
+  const checkedIds = new Set<number>();
+  const tryId = async (raw?: string | null): Promise<number | null> => {
+    if (!raw || typeof chrome.downloads?.search !== 'function') return null;
+    const idNum = Number(raw);
+    if (!Number.isInteger(idNum) || idNum <= 0 || checkedIds.has(idNum)) return null;
+    checkedIds.add(idNum);
+    try {
+      const items = await chrome.downloads.search({ id: idNum });
+      const item = items?.[0];
+      if (!item || !item.exists || item.state !== 'complete') return null;
+      if (item.byExtensionId && item.byExtensionId !== chrome.runtime.id) return null;
+      if (!matchesSubfolder(item.filename)) return null;
+      return idNum;
+    } catch {
+      return null;
+    }
+  };
+
+  for (const rf of progress.recentFiles ?? []) {
+    const ok = await tryId(rf.remoteId);
+    if (ok !== null) return ok;
+  }
+  for (const cs of progress.courseSummaries ?? []) {
+    for (const ref of normalizeCourseFileRefs(cs)) {
+      const ok = await tryId(ref.remoteId);
+      if (ok !== null) return ok;
+    }
+  }
+
+  if (typeof chrome.downloads?.search !== 'function') return null;
+  let items: chrome.downloads.DownloadItem[] = [];
+  try {
+    items = await chrome.downloads.search({
+      exists: true,
+      state: 'complete',
+      orderBy: ['-startTime'],
+      limit: 0,
+    });
+  } catch {
+    try {
+      items = await chrome.downloads.search({});
+    } catch {
+      return null;
+    }
+  }
+  for (const item of items ?? []) {
+    if (!item || !item.exists || item.state !== 'complete') continue;
+    if (item.byExtensionId !== chrome.runtime.id) continue;
+    if (typeof item.filename !== 'string' || !item.filename) continue;
+    if (matchesSubfolder(item.filename)) {
+      return item.id;
+    }
+  }
+  return null;
+}
+
+async function handleOpenSyncedFile(
+  config: SyncConfig,
+  relativePath: string,
+  remoteId?: string
+): Promise<UiOpenFileResponse> {
+  if (!relativePath || typeof relativePath !== 'string') {
+    return { ok: false, error: 'Invalid file path.' };
+  }
+
+  if (config.destinationMode === 'downloads') {
+    const downloadId = await findDownloadIdForFile(config, relativePath, remoteId);
+    if (downloadId === null) {
+      return {
+        ok: false,
+        error: 'File was moved, renamed, or removed from your Downloads folder.',
+      };
+    }
+    if (typeof chrome.downloads?.show === 'function') {
+      chrome.downloads.show(downloadId);
+      return { ok: true, action: 'shown_in_folder' };
+    }
+    return {
+      ok: false,
+      error: 'Unable to reveal files in the Downloads folder in this browser.',
+    };
+  }
+
+  if (config.destinationMode === 'google_drive') {
+    const destKey = computeDestinationKey(config);
+    let driveFileId: string | null =
+      remoteId && DRIVE_FOLDER_ID_RE.test(remoteId) ? remoteId : null;
+
+    if (!driveFileId) {
+      try {
+        const cached = await getDriveCacheEntry(`file:${relativePath}`);
+        if (cached?.driveId && DRIVE_FOLDER_ID_RE.test(cached.driveId)) {
+          driveFileId = cached.driveId;
+        }
+      } catch {
+        // Fall through
+      }
+    }
+
+    if (!driveFileId) {
+      try {
+        const hit = await findJournalEntryByPath(relativePath, destKey);
+        const idFromJournal = hit
+          ? hit.isAllyPath
+            ? (hit.entry.allyRemoteId ?? (hit.isPrimaryPath ? hit.entry.remoteId : undefined))
+            : hit.entry.remoteId
+          : undefined;
+        if (idFromJournal && DRIVE_FOLDER_ID_RE.test(idFromJournal)) {
+          driveFileId = idFromJournal;
+        }
+      } catch {
+        // Fall through
+      }
+    }
+
+    if (driveFileId) {
+      const url = appendGoogleAuthUser(
+        `https://drive.google.com/file/d/${encodeURIComponent(driveFileId)}/view`,
+        config.googleConnectedEmail
+      );
+      await chrome.tabs.create({ url });
+      return { ok: true, action: 'opened_drive_file' };
+    }
+
+    // Safe folder fallback (closest ancestor folder in driveCache -> root Google Drive folder)
+    let fallbackFolderId: string | null = null;
+    const dirParts = relativePath.split('/').filter(Boolean);
+    dirParts.pop(); // drop filename
+    while (dirParts.length > 0 && !fallbackFolderId) {
+      const dirPrefix = dirParts.join('/');
+      try {
+        const dirCached = await getDriveCacheEntry(`dir:${dirPrefix}`);
+        if (dirCached?.driveId && DRIVE_FOLDER_ID_RE.test(dirCached.driveId)) {
+          fallbackFolderId = dirCached.driveId;
+          break;
+        }
+      } catch {
+        break;
+      }
+      dirParts.pop();
+    }
+    if (!fallbackFolderId && config.googleDriveFolderId && DRIVE_FOLDER_ID_RE.test(config.googleDriveFolderId)) {
+      fallbackFolderId = config.googleDriveFolderId;
+    }
+    if (fallbackFolderId) {
+      const url = appendGoogleAuthUser(
+        `https://drive.google.com/drive/folders/${encodeURIComponent(fallbackFolderId)}`,
+        config.googleConnectedEmail
+      );
+      await chrome.tabs.create({ url });
+      return { ok: true, action: 'opened_drive_folder' };
+    }
+    return { ok: false, error: 'Google Drive folder is not configured.' };
+  }
+
+  // local_fsaa: never create a doomed blob: URL inside the ephemeral Popup
+  const displayPath = config.fsaaFolderName
+    ? `${config.fsaaFolderName}/${relativePath}`
+    : relativePath;
+  return {
+    ok: true,
+    action: 'fsaa_local_only',
+    displayPath,
+  };
+}
+
 const SW_MESSAGE_TYPES = new Set<string>([
   'RPC_GET_CONFIG',
   'RPC_SAVE_COURSES',
@@ -1607,7 +2266,8 @@ const SW_MESSAGE_TYPES = new Set<string>([
   'RPC_SET_DOWNLOADS_UI',
   'RPC_DOWNLOAD_BLOB',
   'RPC_SEARCH_DOWNLOAD',
-  'RPC_REMOVE_DOWNLOAD',
+  'RPC_FIND_DOWNLOAD_BY_PATH',
+  'RPC_LIST_DOWNLOADS_FOR_SUBFOLDER',
   'RPC_GOOGLE_GET_TOKEN',
   'RPC_GOOGLE_INVALIDATE_TOKEN',
   'RPC_ENSURE_MOODLE_BRIDGE',
@@ -1631,15 +2291,17 @@ const SW_MESSAGE_TYPES = new Set<string>([
   'UI_CLEAR_CACHE',
   'UI_ACK_BADGE',
   'UI_OPEN_DESTINATION',
+  'UI_OPEN_FILE',
   'UI_GOOGLE_CONNECT',
   'UI_GOOGLE_DISCONNECT',
   'UI_GOOGLE_CREATE_DEFAULT_FOLDER',
   'UI_GOOGLE_OPEN_PICKER',
   'UI_RESET_ALL_DATA',
+  'MOODLE_SESSION_READY',
 ]);
 
-// Unified Message Bus: handles both SW RPCs from Offscreen and UI commands from Popup/Options
-chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sender, sendResponse) => {
+// Unified Message Bus: handles both SW RPCs from Offscreen, passive session signals, and UI commands from Popup/Options
+chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage | { type: 'MOODLE_SESSION_READY' }, sender, sendResponse) => {
   if (!rawMsg || typeof rawMsg !== 'object' || !SW_MESSAGE_TYPES.has(rawMsg.type)) {
     return false;
   }
@@ -1662,7 +2324,20 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
       }
       case 'RPC_DISCOVERY_FINISHED': {
         await releaseCreatedMoodleBridgeTab();
-        await saveProgress(rawMsg.progress, true, rawMsg.runId);
+        let nextProgress: Partial<SyncProgressState> = rawMsg.progress;
+        if (rawMsg.progress.status === 'idle') {
+          const config = await loadConfig();
+          nextProgress = await attachSameDaySummaryIfMatching(
+            rawMsg.progress,
+            computeDestinationKey(config)
+          );
+        }
+        await saveProgressGuarded(
+          nextProgress,
+          true,
+          rawMsg.runId,
+          { ...INITIAL_PROGRESS, ...rawMsg.progress }
+        );
         if (rawMsg.progress.status === 'idle') {
           await clearBlockingNotifEpisodes(['auth']);
         }
@@ -1733,12 +2408,31 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
       }
       case 'RPC_SEARCH_DOWNLOAD': {
         const items = await chrome.downloads.search({ id: rawMsg.downloadId });
-        return { exists: Boolean(items[0]?.exists) };
+        const item = items[0];
+        if (!item || !item.exists || (item.state && item.state !== 'complete')) {
+          return { exists: false };
+        }
+        const config = await loadConfig();
+        const destKey =
+          config.destinationMode === 'downloads'
+            ? computeDestinationKey(config)
+            : `downloads:${safeRootSubfolder(config.downloadsSubfolder)}`;
+        const watermark = await loadCacheClearedForDest(destKey);
+        return { exists: !isDownloadBeforeClearWatermark(item, watermark) };
       }
-      case 'RPC_REMOVE_DOWNLOAD': {
-        // Retired: Downloads-mode files can't be read back to verify they weren't edited, and
-        // chrome.downloads.removeFile is irreversible, so the extension never deletes them.
-        return { ok: true, removed: false, reason: "Downloads folder can't confirm the file wasn't edited" };
+      case 'RPC_FIND_DOWNLOAD_BY_PATH': {
+        const config = await loadConfig();
+        const destKey =
+          config.destinationMode === 'downloads'
+            ? computeDestinationKey(config)
+            : `downloads:${safeRootSubfolder(config.downloadsSubfolder)}`;
+        const watermark = await loadCacheClearedForDest(destKey);
+        const downloadId = await searchCompleteDownloadsByPath(rawMsg.expectedPathSuffix, watermark);
+        return downloadId !== null ? { exists: true, downloadId } : { exists: false };
+      }
+      case 'RPC_LIST_DOWNLOADS_FOR_SUBFOLDER': {
+        const items = await listCompleteDownloadsForSubfolder(rawMsg.rootSubfolder);
+        return { items };
       }
       case 'RPC_GOOGLE_GET_TOKEN': {
         const config = await loadConfig();
@@ -1760,12 +2454,18 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
         return resolveMoodleRedirectUrl(rawMsg.url);
       }
       case 'RPC_NOTIFY_DRIVE_QUOTA_FULL': {
-        const { accepted } = await saveProgressGuarded(
+        await releaseCreatedMoodleBridgeTab();
+        const config = await loadConfig();
+        const hydrated = await attachSameDaySummaryIfMatching(
           {
             status: 'drive_quota_full',
             errorMessage: 'Google Drive storage is full. Free up space in Drive and retry.',
             finishedAt: Date.now(),
           },
+          computeDestinationKey(config)
+        );
+        const { accepted } = await saveProgressGuarded(
+          hydrated,
           true,
           rawMsg.runId
         );
@@ -1774,7 +2474,6 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
           return { ok: true, ignored: true };
         }
         await recordScheduledAttempt();
-        const config = await loadConfig();
         if (config.notificationsEnabled && (await shouldNotifyBlockingEpisode('drive_quota'))) {
           await chrome.notifications.create(NOTIF_QUOTA_ID, {
             type: 'basic',
@@ -1788,12 +2487,18 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
         return { ok: true };
       }
       case 'RPC_NOTIFY_DRIVE_AUTH_EXPIRED': {
-        const { accepted } = await saveProgressGuarded(
+        await releaseCreatedMoodleBridgeTab();
+        const config = await loadConfig();
+        const hydrated = await attachSameDaySummaryIfMatching(
           {
             status: 'needs_google_auth',
             errorMessage: 'Google Drive authorization expired. Reconnect Google Drive in Settings.',
             finishedAt: Date.now(),
           },
+          computeDestinationKey(config)
+        );
+        const { accepted } = await saveProgressGuarded(
+          hydrated,
           true,
           rawMsg.runId
         );
@@ -1802,7 +2507,6 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
           return { ok: true, ignored: true };
         }
         await recordScheduledAttempt();
-        const config = await loadConfig();
         if (config.notificationsEnabled && (await shouldNotifyBlockingEpisode('drive_auth'))) {
           await chrome.notifications.create(NOTIF_DRIVE_AUTH_ID, {
             type: 'basic',
@@ -1817,12 +2521,19 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
       }
       case 'RPC_NOTIFY_AUTH_REQUIRED': {
         await releaseCreatedMoodleBridgeTab();
-        const { accepted } = await saveProgressGuarded(
+        const [config, prevProgress] = await Promise.all([loadConfig(), loadProgress()]);
+        const pausedMode: 'sync' | 'discover' =
+          prevProgress.mode === 'discover' ? 'discover' : 'sync';
+        const hydrated = await attachSameDaySummaryIfMatching(
           {
             status: rawMsg.reason,
             authUrl: rawMsg.url,
             finishedAt: Date.now(),
           },
+          computeDestinationKey(config)
+        );
+        const { accepted } = await saveProgressGuarded(
+          hydrated,
           true,
           rawMsg.runId
         );
@@ -1830,8 +2541,15 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
           scheduleIdleOffscreenClose();
           return { ok: true, ignored: true };
         }
+        await chrome.storage.local
+          .set({
+            [STORAGE_KEYS.PENDING_AUTH_RESUME]: {
+              mode: pausedMode,
+              at: Date.now(),
+            },
+          })
+          .catch(() => {});
         await recordScheduledAttempt();
-        const config = await loadConfig();
         if (config.notificationsEnabled && (await shouldNotifyBlockingEpisode('auth'))) {
           const text =
             rawMsg.reason === 'needs_verification'
@@ -1861,11 +2579,17 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
         return { ok: true };
       }
       case 'RPC_NOTIFY_FSAA_PERMISSION_REQUIRED': {
-        const { accepted } = await saveProgressGuarded(
+        await releaseCreatedMoodleBridgeTab();
+        const config = await loadConfig();
+        const hydrated = await attachSameDaySummaryIfMatching(
           {
             status: 'needs_folder_permission',
             finishedAt: Date.now(),
           },
+          computeDestinationKey(config)
+        );
+        const { accepted } = await saveProgressGuarded(
+          hydrated,
           true,
           rawMsg.runId
         );
@@ -1874,7 +2598,6 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
           return { ok: true, ignored: true };
         }
         await recordScheduledAttempt();
-        const config = await loadConfig();
         if (config.notificationsEnabled && (await shouldNotifyBlockingEpisode('fsaa_permission'))) {
           await chrome.notifications.create(NOTIF_FSAA_ID, {
             type: 'basic',
@@ -1888,14 +2611,20 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
         return { ok: true };
       }
       case 'RPC_NOTIFY_FOLDER_SELECTION_REQUIRED': {
+        await releaseCreatedMoodleBridgeTab();
+        const config = await loadConfig();
         const detail =
           rawMsg.detail || 'Your selected sync folder could not be found. Choose a folder in Settings.';
-        const { accepted } = await saveProgressGuarded(
+        const hydrated = await attachSameDaySummaryIfMatching(
           {
             status: 'needs_folder_selection',
             errorMessage: detail,
             finishedAt: Date.now(),
           },
+          computeDestinationKey(config)
+        );
+        const { accepted } = await saveProgressGuarded(
+          hydrated,
           true,
           rawMsg.runId
         );
@@ -1904,7 +2633,6 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
           return { ok: true, ignored: true };
         }
         await recordScheduledAttempt();
-        const config = await loadConfig();
         if (config.notificationsEnabled && (await shouldNotifyBlockingEpisode('folder_selection'))) {
           await chrome.notifications.create(NOTIF_FOLDER_SELECT_ID, {
             type: 'basic',
@@ -1918,14 +2646,20 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
         return { ok: true };
       }
       case 'RPC_NOTIFY_DISK_FULL': {
+        await releaseCreatedMoodleBridgeTab();
+        const config = await loadConfig();
         const detail =
           rawMsg.detail || 'Local disk is full. Free up storage space and retry CourseSync.';
-        const { accepted } = await saveProgressGuarded(
+        const hydrated = await attachSameDaySummaryIfMatching(
           {
             status: 'error',
             errorMessage: detail,
             finishedAt: Date.now(),
           },
+          computeDestinationKey(config)
+        );
+        const { accepted } = await saveProgressGuarded(
+          hydrated,
           true,
           rawMsg.runId
         );
@@ -1934,7 +2668,6 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
           return { ok: true, ignored: true };
         }
         await recordScheduledAttempt();
-        const config = await loadConfig();
         if (config.notificationsEnabled && (await shouldNotifyBlockingEpisode('disk_full'))) {
           await chrome.notifications.create(NOTIF_DISK_FULL_ID, {
             type: 'basic',
@@ -1949,13 +2682,60 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
       }
       case 'RPC_SYNC_FINISHED': {
         await releaseCreatedMoodleBridgeTab();
-        const { accepted } = await saveProgressGuarded(rawMsg.result, true, rawMsg.runId);
+        const config = await loadConfig();
+        const destKey = computeDestinationKey(config);
+        const shouldPersistDaily =
+          rawMsg.result.mode === 'sync' &&
+          (rawMsg.result.status === 'up_to_date' || rawMsg.result.status === 'partial_error');
+
+        let mergedDaily: PersistedDailySummary | null = null;
+        let progressToPersist = rawMsg.result;
+        if (shouldPersistDaily) {
+          const existingDaily = await loadDailySummary();
+          mergedDaily = mergeDailySummaries(
+            existingDaily,
+            rawMsg.result,
+            getAcademicDayKey(),
+            destKey
+          );
+          progressToPersist = {
+            ...rawMsg.result,
+            newFilesCount: mergedDaily.newFilesCount,
+            updatedFilesCount: mergedDaily.updatedFilesCount,
+            allyPdfsCount: mergedDaily.allyPdfsCount,
+            courseSummaries: mergedDaily.courseSummaries,
+            recentFiles: mergedDaily.recentFiles,
+          };
+        } else if (rawMsg.result.status === 'idle' || rawMsg.result.status === 'error') {
+          // Cancelled or errored sync on the same day: preserve today's synced list in session.PROGRESS immediately
+          // so an open Popup does not lose today's courses until reopened.
+          const hydrated = await attachSameDaySummaryIfMatching(rawMsg.result, destKey);
+          progressToPersist = { ...rawMsg.result, ...hydrated };
+        }
+
+        // Badge reflects THIS run's delta so 0-new same-day re-syncs never re-flash an old count
+        const { accepted } = await saveProgressGuarded(
+          progressToPersist,
+          true,
+          rawMsg.runId,
+          rawMsg.result,
+          mergedDaily
+        );
         if (!accepted) {
           // Duplicate/late terminal from a run that already finished (e.g. healed): no side effects
           scheduleIdleOffscreenClose();
           return { ok: true, ignored: true };
         }
-        const config = await loadConfig();
+        if (
+          !config.courseSelectionConfirmed &&
+          config.discoveredCourses.length > 0 &&
+          (rawMsg.result.status === 'up_to_date' || rawMsg.result.status === 'partial_error')
+        ) {
+          await saveConfig({ courseSelectionConfirmed: true }).catch(() => {});
+        }
+        if (rawMsg.result.lastSuccessAt) {
+          await saveLastSuccessForDest(destKey, rawMsg.result.lastSuccessAt).catch(() => {});
+        }
         if (rawMsg.hadNetworkError) {
           // Never schedule an automatic offline retry for read-only scan mode or when automatic sync is disabled/unconfirmed.
           if (rawMsg.result.mode === 'sync' && config.scheduleEnabled && canRunBackgroundSync(config)) {
@@ -2038,10 +2818,25 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
         return { ok: true, config: updated };
       }
       case 'UI_TRIGGER_SYNC': {
-        return triggerSyncFromSw(rawMsg.mode, {
+        const syncMode = rawMsg.mode ?? 'sync';
+        if (
+          syncMode === 'sync' &&
+          (!rawMsg.courseIds || rawMsg.courseIds.length === 0)
+        ) {
+          const config = await loadConfig();
+          if (config.discoveredCourses.length > 0 && !hasEnabledCourse(config)) {
+            return {
+              ok: false,
+              error: 'No courses selected. Choose at least one course in Settings → Courses first.',
+            };
+          }
+          if (!config.courseSelectionConfirmed && config.discoveredCourses.length > 0) {
+            await saveConfig({ courseSelectionConfirmed: true });
+          }
+        }
+        return triggerSyncFromSw(syncMode, {
           courseIds: rawMsg.courseIds,
           forceVerify: rawMsg.forceVerify,
-          forceRebuildIndex: rawMsg.forceRebuildIndex,
         });
       }
       case 'UI_DISCOVER_COURSES': {
@@ -2075,21 +2870,73 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
         const updated = await enqueue('config', async () => {
           await assertNoActiveSync('Cannot clear sync cache while a sync is running. Cancel it first.');
           const current = await loadConfig();
+          const destKey = computeDestinationKey(current);
           const next: SyncConfig = {
             ...current,
             coursePreferences: stripFolderPins(current.coursePreferences ?? {}),
             schemaVersion: 2,
           };
           await persistConfig(next);
-          await clearSyncCachesOnly();
+          await clearDestinationSyncCache(destKey, {
+            clearDriveCache: current.destinationMode === 'google_drive',
+          });
+
+          // Record destination clear watermark so DownloadsAdapter does not re-adopt pre-clear files
+          let maxDownloadId: number | undefined;
+          if (current.destinationMode === 'downloads' && typeof chrome.downloads?.search === 'function') {
+            try {
+              const allDl = await chrome.downloads.search({});
+              for (const it of allDl ?? []) {
+                if (typeof it?.id === 'number' && (maxDownloadId === undefined || it.id > maxDownloadId)) {
+                  maxDownloadId = it.id;
+                }
+              }
+            } catch {
+              // Ignore
+            }
+          }
+          const localRes = await chrome.storage.local.get([
+            STORAGE_KEYS.CACHE_CLEARED_AT_BY_DEST,
+            STORAGE_KEYS.LAST_SUCCESS_BY_DEST,
+            STORAGE_KEYS.DAILY_SUMMARY,
+          ]);
+          const prevCleared =
+            (localRes[STORAGE_KEYS.CACHE_CLEARED_AT_BY_DEST] as Record<string, unknown> | undefined) ?? {};
+          const prevLastByDest = {
+            ...((localRes[STORAGE_KEYS.LAST_SUCCESS_BY_DEST] as Record<string, number> | undefined) ?? {}),
+          };
+          delete prevLastByDest[destKey];
+          const savedDaily = localRes[STORAGE_KEYS.DAILY_SUMMARY] as PersistedDailySummary | undefined;
+
+          await chrome.storage.local.set({
+            [STORAGE_KEYS.CACHE_CLEARED_AT_BY_DEST]: {
+              ...prevCleared,
+              [destKey]: { at: Date.now(), ...(maxDownloadId !== undefined ? { maxDownloadId } : {}) },
+            },
+            [STORAGE_KEYS.LAST_SUCCESS_BY_DEST]: prevLastByDest,
+          });
+          await Promise.all([
+            chrome.storage.local.remove(STORAGE_KEYS.LAST_SUCCESS_AT).catch(() => {}),
+            !savedDaily || !savedDaily.destinationKey || savedDaily.destinationKey === destKey
+              ? chrome.storage.local.remove(STORAGE_KEYS.DAILY_SUMMARY).catch(() => {})
+              : Promise.resolve(),
+          ]);
+          await enqueue('progress', async () => {
+            await chrome.storage.session.set({ [STORAGE_KEYS.PROGRESS]: INITIAL_PROGRESS });
+            await updateActionBadge(INITIAL_PROGRESS);
+          });
           return next;
         });
         return { ok: true, config: updated };
       }
       case 'UI_ACK_BADGE': {
         const progress = await loadProgress();
-        // Clear green new-file count badge once user views the Popup; keep red `!` and blue `...`
-        if (progress.status === 'up_to_date' || progress.status === 'idle') {
+        // Clear green new-file count badge and acknowledged non-blocking partial_error `!` badge once user views the Popup
+        if (
+          progress.status === 'up_to_date' ||
+          progress.status === 'idle' ||
+          progress.status === 'partial_error'
+        ) {
           await chrome.action.setBadgeText({ text: '' }).catch(() => {});
         }
         return { ok: true };
@@ -2097,6 +2944,14 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
       case 'UI_OPEN_DESTINATION': {
         const config = await loadConfig();
         if (config.destinationMode === 'downloads') {
+          if (typeof chrome.downloads?.show === 'function') {
+            const progress = await loadProgress();
+            const latestId = await findLatestDownloadIdForSubfolder(config, progress);
+            if (latestId !== null) {
+              chrome.downloads.show(latestId);
+              return { ok: true };
+            }
+          }
           if (typeof chrome.downloads?.showDefaultFolder === 'function') {
             chrome.downloads.showDefaultFolder();
             return { ok: true };
@@ -2105,13 +2960,19 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
           return { ok: true };
         }
         if (config.destinationMode === 'google_drive' && config.googleDriveFolderId) {
-          await chrome.tabs.create({
-            url: `https://drive.google.com/drive/folders/${encodeURIComponent(config.googleDriveFolderId)}`,
-          });
+          const url = appendGoogleAuthUser(
+            `https://drive.google.com/drive/folders/${encodeURIComponent(config.googleDriveFolderId)}`,
+            config.googleConnectedEmail
+          );
+          await chrome.tabs.create({ url });
           return { ok: true };
         }
         await chrome.runtime.openOptionsPage();
         return { ok: true };
+      }
+      case 'UI_OPEN_FILE': {
+        const config = await loadConfig();
+        return handleOpenSyncedFile(config, rawMsg.path, rawMsg.remoteId);
       }
       case 'UI_GOOGLE_CONNECT': {
         const config = await loadConfig();
@@ -2236,6 +3097,70 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
         await updateActionBadge(INITIAL_PROGRESS);
         return { ok: true, config: fresh };
       }
+      case 'MOODLE_SESSION_READY': {
+        if (sender?.id && sender.id !== chrome.runtime.id) {
+          return { ok: false, resumed: false };
+        }
+        if (sender?.url) {
+          try {
+            if (new URL(sender.url).origin !== MOODLE_ORIGIN) {
+              return { ok: false, resumed: false };
+            }
+          } catch {
+            return { ok: false, resumed: false };
+          }
+        }
+        const [config, progress, pendingRes] = await Promise.all([
+          loadConfig(),
+          healStuckProgressIfOffscreenGone(),
+          chrome.storage.local.get(STORAGE_KEYS.PENDING_AUTH_RESUME).catch(() => ({})),
+        ]);
+        const pendingAuth = (
+          pendingRes as Record<string, { mode?: 'sync' | 'discover'; at?: number } | undefined>
+        )[STORAGE_KEYS.PENDING_AUTH_RESUME];
+        const hasFreshPendingAuth = Boolean(
+          pendingAuth &&
+            typeof pendingAuth.at === 'number' &&
+            Date.now() - pendingAuth.at < 24 * 60 * 60 * 1000
+        );
+        const isAuthStatus =
+          progress.status === 'needs_login' ||
+          progress.status === 'needs_verification' ||
+          progress.status === 'needs_action';
+        if (!isActiveStatus(progress.status) && (isAuthStatus || hasFreshPendingAuth)) {
+          try {
+            chrome.notifications?.clear?.(NOTIF_AUTH_ID);
+          } catch {
+            // Ignore
+          }
+          await clearBlockingNotifEpisodes(['auth']);
+          const wasDiscover =
+            progress.mode === 'discover' ||
+            pendingAuth?.mode === 'discover' ||
+            config.discoveredCourses.length === 0;
+          if (wasDiscover && (!canRunBackgroundSync(config) || progress.mode === 'discover' || pendingAuth?.mode === 'discover')) {
+            await dispatchOffscreenCommand({ type: 'OFFSCREEN_DISCOVER_COURSES' });
+            return { ok: true, resumed: true };
+          }
+          if (isDestinationConfigured(config) && canRunBackgroundSync(config)) {
+            await triggerSyncFromSw('sync');
+            return { ok: true, resumed: true };
+          }
+          if (isAuthStatus) {
+            const cleared = await attachSameDaySummaryIfMatching(
+              {
+                status: 'idle',
+                mode: null,
+                authUrl: null,
+                errorMessage: null,
+              },
+              computeDestinationKey(config)
+            );
+            await saveProgressGuarded(cleared, true);
+          }
+        }
+        return { ok: true, resumed: false };
+      }
       default:
         return undefined;
     }
@@ -2259,6 +3184,7 @@ void (async () => {
       if (!existing) await ensureDailyAlarm(config);
     }
     await healStuckProgressIfOffscreenGone();
+    await sweepOrphanedResolvingDownloads();
     await restoreDownloadsUiIfIdle();
   } catch {
     // Ignore on cold boot

@@ -9,7 +9,6 @@ import { extractCourseTerm } from '../../src/core/courseDiscovery';
 import { clampCourseRootFolder, clampRelativePath } from '../../src/core/filenameResolver';
 import { normalizeLectureFilename } from '../../src/core/filenameNormalizer';
 import { disambiguateCollisionPath, organizeItemPath } from '../../src/core/fileOrganizer';
-import { buildCourseIndexMarkdown } from '../../src/core/indexGenerator';
 import {
   buildSmartCourseRoot,
   buildSmartSectionFolderName,
@@ -133,8 +132,6 @@ describe('course root / week folder never split by truncation (P1-9)', () => {
       courseRootFolder: rootFolder,
       item: item({ sectionNumber: 1, sectionTitle: 'Week 1: Foundations', ...it }),
       resolvedFilename: filename,
-      preset: 'smart_hierarchy',
-      candidateNumber: '',
       allyAlwaysKeepCopy: false,
       ...DOWNLOADS,
     });
@@ -144,16 +141,15 @@ describe('course root / week folder never split by truncation (P1-9)', () => {
     const root = buildSmartCourseRoot({
       course: longCourse,
       effectiveCategory: 'credit',
-      yearGrouping: 'year_and_term',
-      pref: { courseId: 1, enabled: true, termOverride: 'term_1' },
+      pref: { courseId: 1, enabled: true },
       nowMs: NOW,
       maxCourseSegmentLength: smartCourseSegmentMaxFor(114),
     });
-    expect(root.split('/')[2].length).toBeLessThanOrEqual(40);
+    expect(root.split('/')[1].length).toBeLessThanOrEqual(40);
   });
 
   it('every file of a 60-char course (uncapped root) shares one course root at every depth', () => {
-    const rawRoot = `2026-27/Term 1/${'BASC0047 - Advanced Topics in Computational Neuroscience and ML'.slice(0, 60)}`;
+    const rawRoot = `2026-27/${'BASC0047 - Advanced Topics in Computational Neuroscience and ML'.slice(0, 60)}`;
     const root = clampCourseRootFolder(rawRoot, DOWNLOADS.maxRelativePathLength, DOWNLOADS.maxSegmentLength);
     const paths = [
       plan({ activityName: 'Intro' }, rawRoot, 'Intro.pdf').relativePath,
@@ -170,16 +166,12 @@ describe('course root / week folder never split by truncation (P1-9)', () => {
       expect(p.length).toBeLessThanOrEqual(114);
       expect(p.startsWith(`${root}/`)).toBe(true);
     }
-    // INDEX.md written at the clamped root sits in the same course folder as the files
-    const idx = buildCourseIndexMarkdown(longCourse, root, []);
-    expect(dirOf(idx.relativePath)).toBe(root);
   });
 
   it('a week folder is identical for files directly inside it and files in nested folders below it', () => {
     const root = buildSmartCourseRoot({
       course: longCourse,
       effectiveCategory: 'credit',
-      yearGrouping: 'academic_year',
       pref: undefined,
       nowMs: NOW,
       maxCourseSegmentLength: smartCourseSegmentMaxFor(114),
@@ -258,9 +250,9 @@ describe('smart bucket classification (P1)', () => {
 
 describe('academic year & term (P1)', () => {
   it('closes the March gap and treats an August start as Term 1 of the coming year', () => {
-    expect(resolveCourseTerm(course({ startDate: utc(2027, 3, 2), endDate: utc(2027, 4, 20) }), undefined)).toBe('term_2');
-    expect(resolveCourseTerm(course({ startDate: utc(2027, 3, 20), endDate: utc(2027, 6, 10) }), undefined)).toBe('term_3');
-    expect(resolveCourseTerm(course({ startDate: utc(2026, 8, 25), endDate: utc(2026, 12, 18) }), undefined)).toBe('term_1');
+    expect(resolveCourseTerm(course({ startDate: utc(2027, 3, 2), endDate: utc(2027, 4, 20) }))).toBe('term_2');
+    expect(resolveCourseTerm(course({ startDate: utc(2027, 3, 20), endDate: utc(2027, 6, 10) }))).toBe('term_3');
+    expect(resolveCourseTerm(course({ startDate: utc(2026, 8, 25), endDate: utc(2026, 12, 18) }))).toBe('term_1');
   });
 
   it('extractCourseTerm: multi-term ranges are full year, T1-weighted is not a term', () => {
@@ -272,13 +264,6 @@ describe('academic year & term (P1)', () => {
     expect(extractCourseTerm('Econometrics (Term 2)')).toBe('term_2');
     expect(extractCourseTerm('ECON0001 T1')).toBe('term_1');
   });
-
-  it('INDEX.md uses the override / start-date academic year', () => {
-    const idx = buildCourseIndexMarkdown(course({ academicYear: null }), 'X', [], { academicYear: '2027-28' });
-    expect(idx.content).toContain('academic_year: 2027-28');
-    const fallback = buildCourseIndexMarkdown(course({ academicYear: null }), 'X', []);
-    expect(fallback.content).toContain('academic_year: unknown');
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -286,18 +271,15 @@ describe('academic year & term (P1)', () => {
 // ---------------------------------------------------------------------------
 
 describe('fileOrganizer fixes (P1)', () => {
-  const smart = (it: Partial<DiscoveredItem>, filename: string, readingsLayout: 'by_week' | 'flat_tagged' = 'by_week') =>
+  const smart = (it: Partial<DiscoveredItem>, filename: string) =>
     organizeItemPath({
       course: course(),
       courseRootFolder: '2026-27/BASC0047 - Machine Reasoning',
       item: item(it),
       resolvedFilename: filename,
-      preset: 'smart_hierarchy',
-      candidateNumber: '',
       allyAlwaysKeepCopy: false,
       maxRelativePathLength: 200,
       maxSegmentLength: 80,
-      readingsLayout,
     });
 
   it('`Problem set 1 (Solutions)` container folder has no empty brackets, and single-file solutions avoid wrapper folders', () => {
@@ -308,14 +290,14 @@ describe('fileOrganizer fixes (P1)', () => {
     expect(folderSol.relativePath).toContain('/04 Assessments/Problem set 1/Solutions/');
     expect(folderSol.relativePath).not.toContain('()');
     const singleSol = smart({ sectionTitle: 'Week 3: Logic', activityName: 'Problem set 1 (Solutions)' }, 'ps1_sol.pdf');
-    expect(singleSol.relativePath).toContain('/04 Assessments/Solutions/ps1_sol.pdf');
+    expect(singleSol.relativePath).toContain('/04 Assessments/Solutions/Problem Set 01 - (Solutions).pdf');
     expect(singleSol.relativePath).not.toContain('()');
   });
 
-  it('flat_tagged readings never prefix a preserved filename', () => {
-    const data = smart({ sectionTitle: 'Week 3: Logic', activityName: 'Reading data' }, 'reading_scores.csv', 'flat_tagged');
+  it('flat readings never prefix a preserved filename', () => {
+    const data = smart({ sectionTitle: 'Week 3: Logic', activityName: 'Reading data' }, 'reading_scores.csv');
     expect(data.filename).toBe('reading_scores.csv');
-    const pdf = smart({ sectionTitle: 'Week 3: Logic', activityName: 'Essential reading' }, 'Smith2020.pdf', 'flat_tagged');
+    const pdf = smart({ sectionTitle: 'Week 3: Logic', activityName: 'Essential reading' }, 'Smith2020.pdf');
     expect(pdf.filename).toBe('W03 - Smith2020.pdf');
   });
 });
@@ -376,7 +358,6 @@ describe('Downloads path budget keeps the smart_hierarchy structure (E2E-5)', ()
   const root = buildSmartCourseRoot({
     course: mr,
     effectiveCategory: 'credit',
-    yearGrouping: 'academic_year',
     pref: undefined,
     nowMs: NOW,
     maxCourseSegmentLength: smartCourseSegmentMaxFor(maxRel),
@@ -387,12 +368,9 @@ describe('Downloads path budget keeps the smart_hierarchy structure (E2E-5)', ()
       courseRootFolder: clampCourseRootFolder(root, limit, MAX_LOCAL_SEGMENT_LENGTH),
       item: item({ sectionNumber: 1, sectionTitle: 'Week 1: Foundations', ...it }),
       resolvedFilename: filename,
-      preset: 'smart_hierarchy',
-      candidateNumber: 'ABCD1',
       allyAlwaysKeepCopy: false,
       maxRelativePathLength: limit,
       maxSegmentLength: MAX_LOCAL_SEGMENT_LENGTH,
-      normalizeFilenames: true,
     });
 
   it('budget derives from MAX_LOCAL_RELATIVE_PATH_LENGTH (160)', () => {

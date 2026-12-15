@@ -9,6 +9,8 @@ on:
       - 'public/**'
       - 'src/demo/**'
       - 'src/ui/**'
+      - 'src/background/**'
+      - 'src/storage/**'
       - 'src/core/fileOrganizer.ts'
       - 'src/core/filenameResolver.ts'
       - 'src/core/filenameNormalizer.ts'

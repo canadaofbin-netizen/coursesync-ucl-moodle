@@ -74,21 +74,20 @@ describe('resolveAcademicYearFolder', () => {
 });
 
 describe('resolveCourseTerm / termFolderName', () => {
-  it('override > title marker > dates', () => {
+  it('title marker > dates', () => {
     const c = course({ term: 'term_2', startDate: utc(2026, 9, 28), endDate: utc(2026, 12, 18) });
-    expect(resolveCourseTerm(c, { courseId: 1, enabled: true, termOverride: 'term_3' })).toBe('term_3');
-    expect(resolveCourseTerm(c, { courseId: 1, enabled: true, termOverride: null })).toBe('term_2');
-    expect(resolveCourseTerm({ ...c, term: null }, undefined)).toBe('term_1');
+    expect(resolveCourseTerm(c)).toBe('term_2');
+    expect(resolveCourseTerm({ ...c, term: null })).toBe('term_1');
   });
 
   it('infers from start/end dates', () => {
-    expect(resolveCourseTerm(course({ startDate: utc(2027, 1, 11), endDate: utc(2027, 3, 26) }), undefined)).toBe('term_2');
-    expect(resolveCourseTerm(course({ startDate: utc(2027, 4, 26), endDate: utc(2027, 6, 12) }), undefined)).toBe('term_3');
-    expect(resolveCourseTerm(course({ startDate: utc(2026, 9, 28), endDate: utc(2027, 6, 1) }), undefined)).toBe('full_year');
-    expect(resolveCourseTerm(course({ startDate: utc(2026, 9, 28), endDate: utc(2027, 1, 20) }), undefined)).toBe('term_1');
-    expect(resolveCourseTerm(course({ startDate: utc(2026, 9, 28), endDate: null }), undefined)).toBeNull();
-    expect(resolveCourseTerm(course(), undefined)).toBeNull();
-    expect(resolveCourseTerm(course({ startDate: utc(2026, 7, 1), endDate: utc(2026, 8, 30) }), undefined)).toBeNull();
+    expect(resolveCourseTerm(course({ startDate: utc(2027, 1, 11), endDate: utc(2027, 3, 26) }))).toBe('term_2');
+    expect(resolveCourseTerm(course({ startDate: utc(2027, 4, 26), endDate: utc(2027, 6, 12) }))).toBe('term_3');
+    expect(resolveCourseTerm(course({ startDate: utc(2026, 9, 28), endDate: utc(2027, 6, 1) }))).toBe('full_year');
+    expect(resolveCourseTerm(course({ startDate: utc(2026, 9, 28), endDate: utc(2027, 1, 20) }))).toBe('term_1');
+    expect(resolveCourseTerm(course({ startDate: utc(2026, 9, 28), endDate: null }))).toBeNull();
+    expect(resolveCourseTerm(course())).toBeNull();
+    expect(resolveCourseTerm(course({ startDate: utc(2026, 7, 1), endDate: utc(2026, 8, 30) }))).toBeNull();
   });
 
   it('names term folders', () => {
@@ -100,7 +99,7 @@ describe('resolveCourseTerm / termFolderName', () => {
 });
 
 describe('buildSmartCourseRoot', () => {
-  const base = { effectiveCategory: 'credit' as const, yearGrouping: 'academic_year' as const, pref: undefined, nowMs: NOW };
+  const base = { effectiveCategory: 'credit' as const, pref: undefined, nowMs: NOW };
 
   it('builds year/course for credit courses', () => {
     expect(buildSmartCourseRoot({ ...base, course: course({ academicYear: '26/27' }) })).toBe(
@@ -108,24 +107,9 @@ describe('buildSmartCourseRoot', () => {
     );
   });
 
-  it('adds the term level only with year_and_term and a known term', () => {
-    const c = course({ academicYear: '26/27', term: 'term_1' });
-    expect(buildSmartCourseRoot({ ...base, course: c, yearGrouping: 'year_and_term' })).toBe(
-      '2026-27/Term 1/BASC0047 - Machine Reasoning'
-    );
-    expect(buildSmartCourseRoot({ ...base, course: { ...c, term: null }, yearGrouping: 'year_and_term' })).toBe(
-      '2026-27/BASC0047 - Machine Reasoning'
-    );
-  });
-
   it('puts support courses under 99 Department & Hubs without a year', () => {
     const hub = course({ codes: [], primaryCode: '', cleanTitle: 'PALS Student Hub', fullname: 'PALS Student Hub' });
     expect(buildSmartCourseRoot({ ...base, course: hub, effectiveCategory: 'support' })).toBe('99 Department & Hubs/PALS Student Hub');
-  });
-
-  it('custom folder name replaces only the course segment and cannot nest', () => {
-    const pref = { courseId: 1, enabled: true, customFolderName: 'My/Reasoning' };
-    expect(buildSmartCourseRoot({ ...base, course: course({ academicYear: '26/27' }), pref })).toBe('2026-27/My_Reasoning');
   });
 
   it('clamps long course titles to 60 chars', () => {

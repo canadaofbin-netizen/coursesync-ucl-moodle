@@ -45,7 +45,9 @@
     return;
   }
   if (!appId || !apiKey) {
-    fail('Missing Google Picker configuration. Close this window and use "Use UCL_Moodle_Sync" in Settings.');
+    fail(
+      'Missing Google Picker configuration. Close this window and click Use "UCL_Moodle_Sync" (or Create UCL_Moodle_Sync) instead.'
+    );
     return;
   }
   if (!window.chrome || !chrome.runtime || typeof chrome.runtime.sendMessage !== 'function') {

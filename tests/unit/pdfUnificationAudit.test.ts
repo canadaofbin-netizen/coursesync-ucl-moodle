@@ -5,6 +5,7 @@ import { clearAllDbStores, getJournalEntry, getSyncLogs, putJournalEntry } from 
 import type { CoursePreference, SyncJournalEntry } from '../../src/shared/types';
 import {
   COURSE,
+  LECTURES_DIR,
   MemoryAdapter,
   type MoodleState,
   WEEK1,
@@ -18,7 +19,10 @@ import {
   sha256Of,
 } from './helpers/unifyHarness';
 
-const DIR = 'PALS0045 - Intermediate Statistical Methods/01_Week 1_ Intro';
+const DIR = LECTURES_DIR;
+const LEC3_PDF = `${DIR}/Week 01 - PALS0045 - Lecture 03.pdf`;
+const DECK_PDF = `${DIR}/Week 01 - PALS0045 - Deck.pdf`;
+const DECK_PPT = `${DIR}/Week 01 - PALS0045 - Deck.pptx`;
 const DOWNLOADS_REFUSAL = "PDF saved; original kept because the Downloads folder can't confirm it wasn't edited";
 
 /** Downloads-mode destination: every delete is refused (user edits cannot be verified). */
@@ -39,15 +43,15 @@ describe('late lecturer PDF colliding with our Ally PDF (P1)', () => {
     const state: MoodleState = { sections: [WEEK1], cms: [ppt(101, 'Lecture 3', 'Lecture3.pptx')], ally: { 101: 'ready' } };
     const moodle = makeMoodle(state);
     await engine(config(), adapter, moodle).run({ mode: 'sync' });
-    expect(adapter.keys()).toEqual([`${DIR}/Lecture3.pdf`]);
-    expect((await getJournalEntry('rid:101'))?.allyRemoteId).toBe(`id:${DIR}/Lecture3.pdf`);
+    expect(adapter.keys()).toEqual([LEC3_PDF]);
+    expect((await getJournalEntry('rid:101'))?.allyRemoteId).toBe(`id:${LEC3_PDF}`);
 
     state.cms.push(pdf(102, 'Lecture 3 PDF', 'Lecture3.pdf'));
     const run2 = await engine(config(), adapter, moodle).run({ mode: 'sync' });
     expect(run2.errorCount).toBe(0);
-    expect((await getJournalEntry('rid:102'))?.relativePath).toBe(`${DIR}/Lecture3.pdf`);
-    expect(adapter.keys()).toEqual([`${DIR}/Lecture3.pdf`]);
-    expect(adapter.text(`${DIR}/Lecture3.pdf`)).toBe('%PDF-1.7 lecturer 102');
+    expect((await getJournalEntry('rid:102'))?.relativePath).toBe(LEC3_PDF);
+    expect(adapter.keys()).toEqual([LEC3_PDF]);
+    expect(adapter.text(LEC3_PDF)).toBe('%PDF-1.7 lecturer 102');
     expect(await getJournalEntry('rid:101')).toMatchObject({
       pdfUnification: 'unified_by_native_pdf',
       relativePath: '',
@@ -57,7 +61,7 @@ describe('late lecturer PDF colliding with our Ally PDF (P1)', () => {
 
     // Stable afterwards
     await engine(config(), adapter, moodle).run({ mode: 'sync' });
-    expect(adapter.keys()).toEqual([`${DIR}/Lecture3.pdf`]);
+    expect(adapter.keys()).toEqual([LEC3_PDF]);
     expect(moodle.allyApiCalls).toEqual([101]);
   });
 
@@ -70,8 +74,8 @@ describe('late lecturer PDF colliding with our Ally PDF (P1)', () => {
     await engine(config(), adapter, moodle).run({ mode: 'sync' });
 
     const native = await getJournalEntry('rid:102');
-    expect(native?.relativePath).not.toBe(`${DIR}/Lecture3.pdf`);
-    expect(adapter.files.has(`${DIR}/Lecture3.pdf`)).toBe(true); // Ally PDF never deleted
+    expect(native?.relativePath).not.toBe(LEC3_PDF);
+    expect(adapter.files.has(LEC3_PDF)).toBe(true); // Ally PDF never deleted
     expect(adapter.text(native!.relativePath)).toBe('%PDF-1.7 lecturer 102');
     expect((await getJournalEntry('rid:101'))?.pdfUnification).toBe('replace_blocked');
     const infos = (await getSyncLogs()).filter((l) => l.message === DOWNLOADS_REFUSAL);
@@ -128,11 +132,11 @@ describe('in-place revision that can no longer be converted (P1)', () => {
     bump();
     state.ally[101] = 'forbidden';
     await engine(cfg, adapter, moodle).run({ mode: 'sync' });
-    expect(adapter.keys()).toEqual([`${DIR}/Deck.pptx`]);
-    expect(adapter.deleted).toEqual([`${DIR}/Deck.pdf`]);
+    expect(adapter.keys()).toEqual([DECK_PPT]);
+    expect(adapter.deleted).toEqual([DECK_PDF]);
     expect(await getJournalEntry('rid:101')).toMatchObject({
       pdfUnification: 'original_kept_permanent',
-      relativePath: `${DIR}/Deck.pptx`,
+      relativePath: DECK_PPT,
       allyRelativePath: null,
       allySha256: null,
       allyRemoteId: null,
@@ -147,10 +151,10 @@ describe('in-place revision that can no longer be converted (P1)', () => {
     bump();
     state.ally[101] = 'forbidden';
     await engine(cfg, adapter, moodle).run({ mode: 'sync' });
-    expect(adapter.keys()).toEqual([`${DIR}/Deck.pdf`, `${DIR}/Deck.pptx`]);
+    expect(adapter.keys()).toEqual([DECK_PDF, DECK_PPT]);
     expect(await getJournalEntry('rid:101')).toMatchObject({
       pdfUnification: 'replace_blocked',
-      allyRelativePath: `${DIR}/Deck.pdf`,
+      allyRelativePath: DECK_PDF,
     });
   });
 
@@ -167,7 +171,7 @@ describe('in-place revision that can no longer be converted (P1)', () => {
       allyPdfStatus: 'failed_permanent',
       allyRelativePath: null,
     });
-    expect(adapter.keys()).toEqual([`${DIR}/Deck.pptx`]);
+    expect(adapter.keys()).toEqual([DECK_PPT]);
   });
 
   it('a revised unified deck is deferred with the probe headers (no extra GET when Ally succeeds)', async () => {
@@ -202,10 +206,10 @@ describe('journaled lecturer PDF whose refresh fails this run (P1)', () => {
 
     // The lecturer PDF is revised but writing it fails this run
     pdfEtag = 'p2';
-    adapter.failWrites.add(`${DIR}/Lecture3.pdf`);
+    adapter.failWrites.add(LEC3_PDF);
     const run2 = await engine(config({ revisionCheckWindow: 'all_active' }), adapter, moodle).run({ mode: 'sync' });
     expect(run2.errorCount).toBe(1);
-    expect(adapter.keys()).toEqual([`${DIR}/Lecture3.pdf`]);
+    expect(adapter.keys()).toEqual([LEC3_PDF]);
     expect((await getJournalEntry('rid:101'))?.pdfUnification).toBe('unified_by_native_pdf');
     expect(moodle.allyApiCalls).toEqual([]);
   });
@@ -233,7 +237,7 @@ describe('unified_by_native_pdf honours the revision window (P1)', () => {
     await engine(config({ revisionCheckWindow: 'all_active' }), adapter, moodle).run({ mode: 'sync' });
     expect(moodle.urlsFor(101)).toBe(2); // one header-only probe, no download
     expect(await getJournalEntry('rid:101')).toMatchObject({ etag: '"v2"', pdfUnification: 'unified_by_native_pdf' });
-    expect(adapter.keys()).toEqual([`${DIR}/Lecture3.pdf`]);
+    expect(adapter.keys()).toEqual([LEC3_PDF]);
   });
 });
 
@@ -248,8 +252,8 @@ describe('Phase B pdf_pending swap (P1)', () => {
     expect(await getJournalEntry('rid:101')).toMatchObject({
       pdfUnification: 'unified_by_ally_pdf',
       allyRetryCount: 0,
-      allyRemoteId: `id:${DIR}/Deck.pdf`,
-      remoteId: `id:${DIR}/Deck.pdf`,
+      allyRemoteId: `id:${DECK_PDF}`,
+      remoteId: `id:${DECK_PDF}`,
     });
   });
 
@@ -272,8 +276,8 @@ describe('Phase B pdf_pending swap (P1)', () => {
   it('retries the cleanup of a leftover `pdf_pending` + synced entry (interrupted older swap)', async () => {
     const adapter = new MemoryAdapter();
     const moodle = makeMoodle({ sections: [WEEK1], cms: [ppt(101, 'Deck', 'Deck.pptx')], ally: { 101: 'ready' } });
-    const pptPath = `${DIR}/Deck.pptx`;
-    const pdfPath = `${DIR}/Deck.pdf`;
+    const pptPath = DECK_PPT;
+    const pdfPath = DECK_PDF;
     const pdfBytes = pdfBody('Ally 101');
     adapter.files.set(pptPath, officeBody(101));
     adapter.files.set(pdfPath, pdfBytes);
@@ -329,7 +333,7 @@ describe('smart_hierarchy pins survive a mid-course abort (P1)', () => {
     };
     const patches: Array<Record<number, Partial<CoursePreference>>> = [];
     const eng = new SyncEngine({
-      config: config({ namingPreset: 'smart_hierarchy' }),
+      config: config(),
       adapter,
       fetchImpl: moodle.fetchImpl as unknown as typeof fetch,
       rateLimiter: new RateLimiter(2, 0, 0),

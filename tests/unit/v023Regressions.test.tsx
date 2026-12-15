@@ -178,12 +178,6 @@ class MemoryAdapter implements StorageAdapter {
     const { bytesToHex } = await import('@noble/hashes/utils.js');
     return { path: relPath, bytesWritten: total, sha256: bytesToHex(sha256(buf)) };
   }
-  async createIfNotExistsStream(relPath: string, source: StreamSource): Promise<WriteResult> {
-    if (this.files.has(relPath)) {
-      return { path: relPath, bytesWritten: this.files.get(relPath)!.byteLength, sha256: 'existing', skippedExisting: true };
-    }
-    return this.writeStream(relPath, source);
-  }
   async writeText(relPath: string, text: string): Promise<WriteResult> {
     const bytes = new TextEncoder().encode(text);
     this.files.set(relPath, bytes);
@@ -687,21 +681,6 @@ describe('v0.2.3 A1: First-run course selection onboarding & gating', () => {
     }).run({ mode: 'sync' });
     expect(zeroRes.status).toBe('idle');
     expect(zeroRes.lastSuccessAt).toBeNull();
-
-    // Scan mode never writes fake up_to_date or lastSuccessAt
-    const scanRes = await new SyncEngine({
-      config: {
-        ...DEFAULT_CONFIG,
-        courseSelectionConfirmed: true,
-        discoveredCourses: [COURSE_CREDIT],
-        coursePreferences: { 501: { courseId: 501, enabled: true } },
-      },
-      adapter,
-      fetchImpl: mockFetch as unknown as typeof fetch,
-      rateLimiter: new RateLimiter(2, 0, 0),
-    }).run({ mode: 'scan' });
-    expect(scanRes.status).toBe('idle');
-    expect(scanRes.lastSuccessAt).toBeNull();
   });
 });
 
@@ -719,13 +698,12 @@ describe('v0.2.3: Unconditional video & audio auto-skip + Settings -> Files (2 c
       expect(LARGE_MEDIA_EXTENSIONS.has(ext)).toBe(true);
       expect(isMediaFilename(`sample${ext}`)).toBe(true);
       expect(isMediaFilename(`SAMPLE${ext.toUpperCase()}`)).toBe(true);
-      expect(isLargeMediaSkipped(`clip${ext}`, 128)).toBe(true);
-      expect(isLargeMediaSkipped(`clip${ext}`, null)).toBe(true);
+      expect(isLargeMediaSkipped(`clip${ext}`)).toBe(true);
     }
     expect(isMediaFilename('app.ts')).toBe(false);
     expect(isMediaFilename('Lecture_01.pdf')).toBe(false);
     expect(isMediaFilename('survey.qsf')).toBe(false);
-    expect(isLargeMediaSkipped('slides.pptx', 500_000_000)).toBe(false);
+    expect(isLargeMediaSkipped('slides.pptx')).toBe(false);
     expect(detectMediaFromItemHint({ url: 'https://moodle.ucl.ac.uk/pluginfile.php/1/02JNJJJY.mp4' })).toBe('02JNJJJY.mp4');
     expect(detectMediaFromItemHint({ activityName: 'Group Podcast.mp3 File' })).toBe('Group Podcast.mp3');
   });
@@ -811,11 +789,7 @@ describe('v0.2.3: Unconditional video & audio auto-skip + Settings -> Files (2 c
 
   it('OptionsApp Files tab has strictly 2 checkboxes and FolderTreePreview defaults includeAssignmentFeedback to false', async () => {
     const defaultPreview = buildFolderPreviewPaths({
-      namingPreset: 'smart_hierarchy',
       fileFormatMode: 'pdf_unified',
-      normalizeFilenames: true,
-      yearGrouping: 'academic_year',
-      readingsLayout: 'flat_tagged',
     });
     expect(defaultPreview.some((f) => f.path.includes('/Feedback/'))).toBe(false);
     expect(defaultPreview.some((f) => f.path.includes('/02 Seminars & Labs/'))).toBe(true);
@@ -823,11 +797,7 @@ describe('v0.2.3: Unconditional video & audio auto-skip + Settings -> Files (2 c
     expect(defaultPreview.some((f) => f.path.includes('/01 Lectures/Week 01 - MODU0001 -'))).toBe(true);
 
     const withFeedback = buildFolderPreviewPaths({
-      namingPreset: 'smart_hierarchy',
       fileFormatMode: 'pdf_unified',
-      normalizeFilenames: true,
-      yearGrouping: 'academic_year',
-      readingsLayout: 'flat_tagged',
       includeAssignmentFeedback: true,
     });
     expect(withFeedback.some((f) => f.path.includes('/Feedback/'))).toBe(true);
@@ -846,12 +816,9 @@ describe('v0.2.3 A2 & A3: 6-folder routing, real-world folder fixes & lecture na
       courseRootFolder: ROOT,
       item: makeItem(itemOver),
       resolvedFilename: filename,
-      preset: 'smart_hierarchy',
-      candidateNumber: '',
       allyAlwaysKeepCopy: false,
       maxRelativePathLength: MAX_LOCAL_RELATIVE_PATH_LENGTH,
       maxSegmentLength: 65,
-      normalizeFilenames: true,
       ...extra,
     });
 
@@ -1900,12 +1867,9 @@ describe('v0.2.3 deep-review edge-case fixes', () => {
       courseRootFolder: ROOT,
       item: makeItem(itemOver),
       resolvedFilename: filename,
-      preset: 'smart_hierarchy',
-      candidateNumber: '',
       allyAlwaysKeepCopy: false,
       maxRelativePathLength: MAX_LOCAL_RELATIVE_PATH_LENGTH,
       maxSegmentLength: 65,
-      normalizeFilenames: true,
       ...extra,
     });
 
@@ -1975,22 +1939,13 @@ describe('v0.2.3 deep-review edge-case fixes', () => {
     expect(
       plan(
         { sectionNumber: 1, sectionTitle: 'Lectures', activityName: 'W01 - Machine Reasoning' },
-        'W01_Machine_Reasoning.pdf',
-        { normalizeFilenames: false }
-      ).filename
-    ).toBe('Week 01 - MODU0047 - Machine_Reasoning.pdf');
-    expect(
-      plan(
-        { sectionNumber: 1, sectionTitle: 'Lectures', activityName: 'W01 - Machine Reasoning' },
-        'W01_Machine_Reasoning.pdf',
-        { normalizeFilenames: true }
+        'W01_Machine_Reasoning.pdf'
       ).filename
     ).toBe('Week 01 - MODU0047 - Machine Reasoning.pdf');
     expect(
       plan(
         { sectionNumber: 1, sectionTitle: 'Lectures', activityName: 'Week 4 - Logic' },
-        'Week 4 - Logic.pdf',
-        { normalizeFilenames: false }
+        'Week 4 - Logic.pdf'
       ).filename
     ).toBe('Week 04 - MODU0047 - Logic.pdf');
 
@@ -2004,7 +1959,7 @@ describe('v0.2.3 deep-review edge-case fixes', () => {
       plan(
         { sectionNumber: 1, sectionTitle: 'Week 1: Intro', activityName: 'MODB0002 - Week 1 - Intro' },
         'MODB0002 - Week 1 - Intro.pdf',
-        { normalizeFilenames: false },
+        {},
         crossListed
       ).filename
     ).toBe('Week 01 - MODA0001 - Intro.pdf');

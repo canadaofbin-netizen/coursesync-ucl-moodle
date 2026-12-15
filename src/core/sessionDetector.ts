@@ -43,6 +43,24 @@ export class SyncNetworkError extends Error {
   }
 }
 
+export class ExternalRedirectError extends Error {
+  constructor(
+    public readonly targetUrl: string,
+    message = `Moodle resource redirected to external host: ${targetUrl}`
+  ) {
+    super(message);
+    this.name = 'ExternalRedirectError';
+  }
+}
+
+export class BridgeTabDisconnectedError extends TypeError {
+  readonly isBridgeDisconnect = true;
+  constructor(message = 'UCL Moodle bridge tab disconnected') {
+    super(message);
+    this.name = 'BridgeTabDisconnectedError';
+  }
+}
+
 export interface TimeoutController {
   controller: AbortController;
   signal: AbortSignal;
@@ -287,6 +305,29 @@ export function isMoodleErrorHtml(html: string): boolean {
     (lower.includes('id="page-site-index"') && lower.includes('alert-danger')) ||
     lower.includes('class="errormessage"') ||
     lower.includes('errormessage alert alert-danger')
+  );
+}
+
+/**
+ * Strict DOM-marker check for an actual Moodle error/restricted page when validating downloaded
+ * `.html`/template files so Quarto/RMarkdown/Bootstrap lecture notes that define `.errormessage`
+ * CSS or mention `"you are not logged in"` in tutorial prose are never falsely blocked.
+ */
+export function isStrongMoodleErrorPageHtml(html: string): boolean {
+  const lower = html.toLowerCase();
+  if (isStrongMoodleLoginPageHtml(html)) return true;
+  const hasMoodlePageShell =
+    /<body\b[^>]*\bid\s*=\s*["']page-[a-z0-9_-]+["']/.test(lower) ||
+    lower.includes('m.cfg') ||
+    lower.includes('moodle.ucl.ac.uk/theme/') ||
+    lower.includes('id="region-main"');
+  if (!hasMoodlePageShell) return false;
+  return (
+    isLockedActivityHtml(html) ||
+    lower.includes('id="page-site-index"') ||
+    /<div\b[^>]*\bclass\s*=\s*["'][^"']*\berrormessage\b/.test(lower) ||
+    lower.includes('data-rel="fatalerror"') ||
+    /"userid"\s*:\s*0\b/.test(lower)
   );
 }
 

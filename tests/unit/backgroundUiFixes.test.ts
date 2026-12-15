@@ -182,41 +182,41 @@ describe('Service Worker background fixes', () => {
     await h.local.set({
       [STORAGE_KEYS.CONFIG]: {
         coursePreferences: {
-          1: { courseId: 1, enabled: true, customFolderName: 'Keep Me' },
+          1: { courseId: 1, enabled: true, sectionFolderNames: { 1: 'Week 01 - Keep Me' } },
           2: { courseId: 2, enabled: false },
         },
         discoveredCourses: [{ id: 3, isInProgress: true }],
       },
     });
 
-    // Engine sends a partial map containing only course 1's assigned folder
+    // Engine sends a partial map containing only course 1's pinned smart root
     await h.send({
       type: 'RPC_SAVE_COURSE_PREFERENCES',
-      coursePreferences: { 1: { courseId: 1, assignedFolderName: 'COMP0001 Intro' } },
+      coursePreferences: { 1: { courseId: 1, pinnedSmartRoot: '2026-27/COMP0001 - Intro' } },
     });
     // Rapid UI clicks fired concurrently must both survive
     await Promise.all([
       h.send({ type: 'UI_SET_COURSE_PREF', courseId: 2, pref: { enabled: true } }),
-      h.send({ type: 'UI_SET_COURSE_PREF', courseId: 3, pref: { categoryOverride: 'support' } }),
+      h.send({ type: 'UI_SET_COURSE_PREF', courseId: 3, pref: { academicYearOverride: '26/27' } }),
     ]);
 
     const prefs = (h.local.data.get(STORAGE_KEYS.CONFIG) as any).coursePreferences;
     expect(prefs[1]).toEqual({
       courseId: 1,
       enabled: true,
-      customFolderName: 'Keep Me',
-      assignedFolderName: 'COMP0001 Intro',
+      sectionFolderNames: { 1: 'Week 01 - Keep Me' },
+      pinnedSmartRoot: '2026-27/COMP0001 - Intro',
     });
     expect(prefs[2]).toEqual({ courseId: 2, enabled: true });
     // Non-toggle updates omit `enabled` so the course keeps following `course.isInProgress` across academic years
-    expect(prefs[3]).toEqual({ courseId: 3, categoryOverride: 'support' });
+    expect(prefs[3]).toEqual({ courseId: 3, academicYearOverride: '26/27' });
 
     const bulk = await h.send({
       type: 'UI_SET_COURSE_PREFS',
       prefs: { 1: { enabled: false }, 2: { enabled: null } },
     });
     expect(bulk.ok).toBe(true);
-    expect(bulk.config.coursePreferences[1].customFolderName).toBe('Keep Me');
+    expect(bulk.config.coursePreferences[1].sectionFolderNames).toEqual({ 1: 'Week 01 - Keep Me' });
     expect(bulk.config.coursePreferences[1].enabled).toBe(false);
     // `enabled: null` clears manual override back to Auto (omitted)
     expect('enabled' in bulk.config.coursePreferences[2]).toBe(false);
@@ -227,7 +227,12 @@ describe('Service Worker background fixes', () => {
     await h.local.set({
       [STORAGE_KEYS.CONFIG]: {
         coursePreferences: {
-          1: { courseId: 1, enabled: true, customFolderName: 'Keep Me', sectionFolderNames: { 1: 'Week 01 - Intro' } },
+          1: {
+            courseId: 1,
+            enabled: true,
+            pinnedSmartRoot: '2026-27/COMP0001 - Keep Me',
+            sectionFolderNames: { 1: 'Week 01 - Intro' },
+          },
         },
         discoveredCourses: [],
       },
@@ -239,12 +244,12 @@ describe('Service Worker background fixes', () => {
     await h.send({
       type: 'UI_SET_COURSE_PREF',
       courseId: 1,
-      pref: { customFolderName: undefined, termOverride: null },
+      pref: { pinnedSmartRoot: undefined, academicYearOverride: null },
     });
     const prefs = (h.local.data.get(STORAGE_KEYS.CONFIG) as any).coursePreferences;
     expect(prefs[1].sectionFolderNames).toEqual({ 1: 'Week 01 - Intro', 2: 'Week 02 - Logic' });
-    expect(prefs[1].customFolderName).toBe('Keep Me');
-    expect(prefs[1].termOverride).toBeNull();
+    expect(prefs[1].pinnedSmartRoot).toBe('2026-27/COMP0001 - Keep Me');
+    expect(prefs[1].academicYearOverride).toBeNull();
     expect(prefs[1].enabled).toBe(true);
   });
 
@@ -255,12 +260,14 @@ describe('Service Worker background fixes', () => {
     // A contradictory patch: the mode wins and the flags are re-derived from it
     res = await h.send({
       type: 'UI_SAVE_CONFIG',
-      patch: { fileFormatMode: 'originals_only', allyEnabled: true, allyAlwaysKeepCopy: true },
+      patch: { fileFormatMode: 'pdf_unified', allyEnabled: false, allyAlwaysKeepCopy: true },
     });
-    expect(res.config).toMatchObject({ fileFormatMode: 'originals_only', allyEnabled: false, allyAlwaysKeepCopy: false });
+    expect(res.config).toMatchObject({ fileFormatMode: 'pdf_unified', allyEnabled: true, allyAlwaysKeepCopy: false });
 
-    // Legacy-only patch is translated into a mode
-    res = await h.send({ type: 'UI_SAVE_CONFIG', patch: { allyEnabled: true } });
+    // Legacy-only patch is translated into a supported mode (`allyEnabled: false` -> `keep_both` so originals survive)
+    res = await h.send({ type: 'UI_SAVE_CONFIG', patch: { allyEnabled: false } });
+    expect(res.config).toMatchObject({ fileFormatMode: 'keep_both', allyEnabled: true, allyAlwaysKeepCopy: true });
+    res = await h.send({ type: 'UI_SAVE_CONFIG', patch: { allyAlwaysKeepCopy: false } });
     expect(res.config).toMatchObject({ fileFormatMode: 'pdf_unified', allyEnabled: true, allyAlwaysKeepCopy: false });
     res = await h.send({ type: 'UI_SAVE_CONFIG', patch: { allyAlwaysKeepCopy: true } });
     expect(res.config).toMatchObject({ fileFormatMode: 'keep_both', allyEnabled: true, allyAlwaysKeepCopy: true });
@@ -282,7 +289,7 @@ describe('Service Worker background fixes', () => {
     expect(buildCompletionMessage({ newFilesCount: 1, updatedFilesCount: 2, allyPdfsCount: 0 }, 'pdf_unified')).toBe(
       'Synced 1 new and 2 updated files.'
     );
-    expect(buildCompletionMessage({ newFilesCount: 1, updatedFilesCount: 0, allyPdfsCount: 0 }, 'originals_only')).toBe(
+    expect(buildCompletionMessage({ newFilesCount: 1, updatedFilesCount: 0, allyPdfsCount: 0 }, 'keep_both')).toBe(
       'Synced 1 new file.'
     );
     expect(buildCompletionMessage({ newFilesCount: 3, updatedFilesCount: 0, allyPdfsCount: 2 }, 'keep_both')).toBe(

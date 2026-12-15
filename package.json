@@ -1,7 +1,7 @@
 {
   "name": "coursesync-ucl-moodle",
   "private": true,
-  "version": "0.2.4",
+  "version": "0.2.5",
   "license": "MIT",
   "type": "module",
   "description": "Unofficial browser extension for Chrome and Edge that organizes and syncs UCL Moodle course files.",

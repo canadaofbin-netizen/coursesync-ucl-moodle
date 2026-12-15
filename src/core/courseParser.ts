@@ -250,10 +250,17 @@ async function fetchMoodleHtml(
         });
       } catch (err) {
         activeTimeout.cleanup();
-        if (err instanceof SyncAuthError || signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        if (
+          err instanceof SyncAuthError ||
+          err instanceof SyncNetworkError ||
+          signal?.aborted ||
+          (err instanceof DOMException && err.name === 'AbortError')
+        ) {
           throw err;
         }
-        return { ok: false, locked: true };
+        throw new SyncNetworkError(
+          err instanceof Error ? err.message : 'Network error following Moodle redirect'
+        );
       }
       if ((resp.url || '').includes('/enrol/')) {
         activeTimeout.cleanup();
@@ -349,7 +356,8 @@ export function extractLinksFromCourseHtml(
 
   const root = doc.querySelector('#region-main, .course-content') ?? doc.body ?? doc;
 
-  // Track which sections already have their activities rendered on this page (avoids redundant section.php crawls)
+  // Track which sections already have their module activities rendered on this page (avoids redundant section.php crawls,
+  // while ensuring multi-page summary stubs with only a summary image/link still get crawled in full)
   root
     .querySelectorAll('[data-number], li.section, div.course-section, section.section, [data-for="section"]')
     .forEach((secEl) => {
@@ -357,7 +365,13 @@ export function extractLinksFromCourseHtml(
         secEl.getAttribute('data-number') ||
         secEl.getAttribute('id')?.match(/section-(\d+)/)?.[1];
       if (attrNum !== undefined && attrNum !== null && /^\d+$/.test(attrNum)) {
-        if (secEl.querySelector('.activity, a[href*="/mod/"], a[href*="pluginfile.php"]')) {
+        if (secEl.classList.contains('section-summary')) return;
+        const hasRenderedActivity =
+          Boolean(secEl.querySelector('.activity, [data-for="cmitem"]')) ||
+          Array.from(secEl.querySelectorAll('a[href*="/mod/"]')).some(
+            (a) => !a.closest('.summary, .summarytext, [data-for="sectioninfo"]')
+          );
+        if (hasRenderedActivity) {
           renderedSectionNumbers.add(Number(attrNum));
         }
       }
@@ -634,7 +648,10 @@ export function parsePageOrBookHtml(
       subfolderSegments: [],
       url: withQueryParam(absUrl, 'forcedownload', '1'),
       filenameHint: extractPluginfileFilenameHint(absUrl),
-      allyContentHash: null,
+      allyContentHash:
+        a.closest('[data-ally-content-id]')?.getAttribute('data-ally-content-id') ??
+        a.getAttribute('data-ally-content-id') ??
+        null,
     });
   });
 
@@ -726,6 +743,16 @@ export async function parseCourse(options: ParseCourseOptions): Promise<ParsedCo
         }
         if (existing.sectionId == null && secId !== null) {
           existing.sectionId = secId;
+        }
+        // Backfill mod_folder container & nested subfolder hierarchy if first seen via a flat/inline link
+        if (!existing.folderName && enriched.folderName) {
+          existing.folderName = enriched.folderName;
+        }
+        if (existing.subfolderSegments.length === 0 && enriched.subfolderSegments.length > 0) {
+          existing.subfolderSegments = enriched.subfolderSegments;
+        }
+        if (existing.kind === 'inline_pluginfile' && enriched.kind === 'folder_file') {
+          existing.kind = 'folder_file';
         }
       }
     }
@@ -906,10 +933,38 @@ export async function parseCourse(options: ParseCourseOptions): Promise<ParsedCo
 
   // Step 4: Crawl distinct multi-page section URLs ONLY when not already rendered on the main page
   const renderedSections = new Set<number>(mainExtracted.renderedSectionNumbers);
+  const visitedSectionNumbers = new Set<number>();
+  const matchSectionForUrl = (sUrl: string): ParsedSection | undefined => {
+    const direct = Array.from(sectionsMap.values()).find((s) => s.sectionUrl === sUrl);
+    if (direct) return direct;
+    try {
+      const u = new URL(sUrl, MOODLE_ORIGIN);
+      const path = u.pathname.replace(/\/+$/, '');
+      if (path === '/course/section.php') {
+        const sid = Number(u.searchParams.get('id'));
+        if (Number.isInteger(sid) && sid > 0) {
+          return Array.from(sectionsMap.values()).find((s) => s.id === sid);
+        }
+      }
+      if (path === '/course/view.php' && u.searchParams.get('id') === String(courseId)) {
+        const sNum = Number(u.searchParams.get('section'));
+        if (Number.isInteger(sNum) && sNum >= 0) {
+          return sectionsMap.get(sNum);
+        }
+      }
+    } catch {
+      // Fall back to undefined
+    }
+    return undefined;
+  };
+
   for (const sUrl of sectionUrlsToVisit) {
-    const matchedSec = Array.from(sectionsMap.values()).find((s) => s.sectionUrl === sUrl);
-    if (matchedSec && renderedSections.has(matchedSec.number)) {
-      continue;
+    const matchedSec = matchSectionForUrl(sUrl);
+    if (matchedSec) {
+      if (renderedSections.has(matchedSec.number) || visitedSectionNumbers.has(matchedSec.number)) {
+        continue;
+      }
+      visitedSectionNumbers.add(matchedSec.number);
     }
     try {
       const secPage = await fetchMoodleHtml(sUrl, rateLimiter, fetchImpl, signal, true);

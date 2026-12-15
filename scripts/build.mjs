@@ -102,6 +102,7 @@ async function run() {
       __BUILD_TARGET__: JSON.stringify(target),
       __ENABLE_GDRIVE__: JSON.stringify(env.VITE_ENABLE_GDRIVE === 'true'),
       __DEFAULT_PICKER_API_KEY__: JSON.stringify(env.VITE_GOOGLE_PICKER_API_KEY || ''),
+      __DEFAULT_WEB_OAUTH_CLIENT_ID__: JSON.stringify(env.VITE_GOOGLE_WEB_OAUTH_CLIENT_ID || ''),
     },
     build: {
       outDir: distDir,
@@ -131,6 +132,7 @@ async function run() {
       __BUILD_TARGET__: JSON.stringify(target),
       __ENABLE_GDRIVE__: JSON.stringify(env.VITE_ENABLE_GDRIVE === 'true'),
       __DEFAULT_PICKER_API_KEY__: JSON.stringify(env.VITE_GOOGLE_PICKER_API_KEY || ''),
+      __DEFAULT_WEB_OAUTH_CLIENT_ID__: JSON.stringify(env.VITE_GOOGLE_WEB_OAUTH_CLIENT_ID || ''),
     },
     build: {
       outDir: distDir,

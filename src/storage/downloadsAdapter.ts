@@ -4,7 +4,6 @@ import {
   OPFS_SPOOL_THRESHOLD_BYTES,
   OPFS_TEMP_PREFIX,
 } from '../shared/constants';
-import { hasCandidateCopy } from '../shared/db';
 import { callSwRpc } from '../shared/messaging';
 import { sanitizePathSegment } from '../core/filenameResolver';
 import { computeStringSha256, consumeStreamWithHash } from '../core/streamPipeline';
@@ -13,6 +12,7 @@ import {
   type DeleteOwnedFileOptions,
   type DeleteOwnedFileResult,
   DownloadUserCanceledError,
+  type ExistingFileProbe,
   LocalDiskFullError,
   type StorageAdapter,
   type StreamSource,
@@ -35,6 +35,8 @@ export interface DownloadsRpcTransport {
   ): Promise<{ downloadId: number; state: 'complete' | 'interrupted'; error?: string }>;
   setDownloadsUi(enabled: boolean): Promise<void>;
   searchDownloadExists(downloadId: number): Promise<boolean>;
+  findDownloadByPath?(expectedPathSuffix: string): Promise<{ exists: boolean; downloadId?: number }>;
+  listDownloadsForSubfolder?(rootSubfolder: string): Promise<Record<string, number>>;
 }
 
 /** Separator-, case- and Unicode-normalized (NFC; macOS reports NFD) path for comparisons. */
@@ -126,6 +128,9 @@ export class DownloadsAdapter implements StorageAdapter {
   private readonly rootSubfolder: string;
   private readonly transport: DownloadsRpcTransport;
   private downloadsUiSuppressed = false;
+  private inBatch = false;
+  private batchPathIndex: Map<string, number> | null = null;
+  private batchIndexPromise: Promise<Map<string, number> | null> | null = null;
 
   constructor(rootSubfolder: string, transport: DownloadsRpcTransport) {
     this.rootSubfolder = safeRootSubfolder(rootSubfolder);
@@ -145,26 +150,95 @@ export class DownloadsAdapter implements StorageAdapter {
   }
 
   async beginBatch(): Promise<void> {
-    // Lazy suppression: do NOT hide Chrome's download shelf until an actual file write occurs
-    // so 0-new-file mornings never interfere with the user's normal browser downloads!
+    // Lazy suppression & lazy 1-shot path indexing: 0-new-file mornings make ZERO downloads API calls
     this.downloadsUiSuppressed = false;
+    this.inBatch = true;
+    this.batchPathIndex = null;
+    this.batchIndexPromise = null;
   }
 
   async endBatch(): Promise<void> {
+    this.inBatch = false;
+    this.batchPathIndex = null;
+    this.batchIndexPromise = null;
     if (this.downloadsUiSuppressed) {
       this.downloadsUiSuppressed = false;
       await this.transport.setDownloadsUi(true).catch(() => {});
     }
   }
 
-  async fileExists(_relativePath: string, remoteId?: string): Promise<boolean> {
-    if (!remoteId) return true; // IndexedDB journal tracks existence when no downloadId is stored
+  private async ensureBatchPathIndex(): Promise<Map<string, number> | null> {
+    if (!this.inBatch || !this.transport.listDownloadsForSubfolder) return null;
+    if (this.batchPathIndex) return this.batchPathIndex;
+    if (this.batchIndexPromise) return this.batchIndexPromise;
+    this.batchIndexPromise = (async () => {
+      try {
+        const raw = await this.transport.listDownloadsForSubfolder!(this.rootSubfolder);
+        const map = new Map<string, number>();
+        for (const [normSuffix, id] of Object.entries(raw ?? {})) {
+          if (typeof id === 'number' && id > 0) {
+            map.set(normalizePathForCompare(normSuffix).replace(/^\/+/, ''), id);
+          }
+        }
+        this.batchPathIndex = map;
+        return map;
+      } catch {
+        return null;
+      } finally {
+        this.batchIndexPromise = null;
+      }
+    })();
+    return this.batchIndexPromise;
+  }
+
+  async fileExists(relativePath: string, remoteId?: string): Promise<boolean> {
+    if (!remoteId) {
+      if (this.transport.findDownloadByPath || this.transport.listDownloadsForSubfolder) {
+        const probe = await this.probeExistingFile(relativePath);
+        return probe.exists;
+      }
+      return true; // IndexedDB journal tracks existence when no downloadId is stored
+    }
     const idNum = Number(remoteId);
     if (!Number.isInteger(idNum) || idNum <= 0) return true;
     try {
       return await this.transport.searchDownloadExists(idNum);
     } catch {
       return true;
+    }
+  }
+
+  async probeExistingFile(relativePath: string): Promise<ExistingFileProbe> {
+    let fullFilename: string;
+    try {
+      fullFilename = buildDownloadsFilename(this.rootSubfolder, relativePath);
+    } catch {
+      return { exists: false };
+    }
+
+    const index = await this.ensureBatchPathIndex();
+    if (index) {
+      const key = normalizePathForCompare(fullFilename).replace(/^\/+/, '');
+      const hitId = index.get(key);
+      return typeof hitId === 'number' && hitId > 0
+        ? { exists: true, remoteId: String(hitId) }
+        : { exists: false };
+    }
+
+    if (!this.transport.findDownloadByPath) return { exists: false };
+    try {
+      const res = await this.transport.findDownloadByPath(fullFilename);
+      if (res?.exists) {
+        return {
+          exists: true,
+          ...(typeof res.downloadId === 'number' && res.downloadId > 0
+            ? { remoteId: String(res.downloadId) }
+            : {}),
+        };
+      }
+      return { exists: false };
+    } catch {
+      return { exists: false };
     }
   }
 
@@ -183,26 +257,18 @@ export class DownloadsAdapter implements StorageAdapter {
     source: StreamSource,
     signal?: AbortSignal
   ): Promise<WriteResult> {
-    return this.executeDownload(relativePath, source, 'overwrite', signal);
-  }
-
-  async createIfNotExistsStream(
-    relativePath: string,
-    source: StreamSource,
-    signal?: AbortSignal
-  ): Promise<WriteResult> {
-    if (await hasCandidateCopy(relativePath)) {
-      await source.restStream?.cancel().catch(() => {});
-      return {
-        path: relativePath,
-        bytesWritten: 0,
-        sha256: '',
-        skippedExisting: true,
-      };
+    const res = await this.executeDownload(relativePath, source, 'overwrite', signal);
+    if (this.batchPathIndex && res.remoteId) {
+      try {
+        const full = buildDownloadsFilename(this.rootSubfolder, relativePath);
+        const key = normalizePathForCompare(full).replace(/^\/+/, '');
+        const idNum = Number(res.remoteId);
+        if (Number.isInteger(idNum) && idNum > 0) this.batchPathIndex.set(key, idNum);
+      } catch {
+        // Ignore index update error
+      }
     }
-    // NEVER pass `conflictAction: 'overwrite'` for Candidate Number copies!
-    // `uniquify` guarantees an existing edited file on disk is never clobbered even if IDB was cleared.
-    return this.executeDownload(relativePath, source, 'uniquify', signal);
+    return res;
   }
 
   async writeText(
@@ -438,6 +504,20 @@ export function createOffscreenDownloadsTransport(
         downloadId,
       });
       return Boolean(res?.exists);
+    },
+    async findDownloadByPath(expectedPathSuffix) {
+      const res = await callSwRpc<{ exists: boolean; downloadId?: number }>({
+        type: 'RPC_FIND_DOWNLOAD_BY_PATH',
+        expectedPathSuffix,
+      });
+      return { exists: Boolean(res?.exists), downloadId: res?.downloadId };
+    },
+    async listDownloadsForSubfolder(rootSubfolder) {
+      const res = await callSwRpc<{ items?: Record<string, number> }>({
+        type: 'RPC_LIST_DOWNLOADS_FOR_SUBFOLDER',
+        rootSubfolder,
+      });
+      return res?.items ?? {};
     },
   };
 }

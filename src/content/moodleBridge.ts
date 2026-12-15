@@ -18,6 +18,7 @@
 const MOODLE_ORIGIN = 'https://moodle.ucl.ac.uk';
 const MAIN_BRIDGE_INIT_EVENT = '__COURSESYNC_MAIN_BRIDGE_PORT__';
 const CHUNK_SIZE_BYTES = 512 * 1024; // 512 KiB chunks keep Port messages fast & memory-bounded
+const MAX_IN_FLIGHT_CHUNKS = 4;
 const FRESH_DOC_MAX_AGE_MS = 60_000;
 const MAIN_PING_TIMEOUT_MS = 1_000;
 const PAGE_LOADED_AT_MS = Date.now();
@@ -88,7 +89,8 @@ type BridgePortRequest =
       credentials?: RequestCredentials;
       redirect?: RequestRedirect;
     }
-  | { type: 'ABORT'; reqId: string };
+  | { type: 'ABORT'; reqId: string }
+  | { type: 'PULL'; reqId: string };
 
 type MainChannelEvent =
   | { type: 'PONG'; reqId: string }
@@ -203,6 +205,7 @@ async function pingMainBridge(): Promise<boolean> {
 function attachBridgePort(bridgeId: string): void {
   const port = chrome.runtime.connect({ name: `coursesync-moodle-bridge:${bridgeId}` });
   const activeAborts = new Map<string, () => void>();
+  const activePullers = new Map<string, () => void>();
   let disconnected = false;
 
   port.onDisconnect.addListener(() => {
@@ -211,6 +214,7 @@ function attachBridgePort(bridgeId: string): void {
       abortFn();
     }
     activeAborts.clear();
+    activePullers.clear();
   });
 
   port.onMessage.addListener((raw: unknown) => {
@@ -218,6 +222,7 @@ function attachBridgePort(bridgeId: string): void {
     if (!msg || typeof msg !== 'object') return;
 
     if (msg.type === 'ABORT') {
+      activePullers.delete(msg.reqId);
       const abortFn = activeAborts.get(msg.reqId);
       if (abortFn) {
         activeAborts.delete(msg.reqId);
@@ -226,8 +231,13 @@ function attachBridgePort(bridgeId: string): void {
       return;
     }
 
+    if (msg.type === 'PULL') {
+      activePullers.get(msg.reqId)?.();
+      return;
+    }
+
     if (msg.type === 'FETCH') {
-      void handlePortFetch(port, msg, activeAborts, () => disconnected);
+      void handlePortFetch(port, msg, activeAborts, activePullers, () => disconnected);
     }
   });
 }
@@ -236,6 +246,7 @@ async function handlePortFetch(
   port: chrome.runtime.Port,
   msg: Extract<BridgePortRequest, { type: 'FETCH' }>,
   activeAborts: Map<string, () => void>,
+  activePullers: Map<string, () => void>,
   isDisconnected: () => boolean
 ): Promise<void> {
   const { reqId } = msg;
@@ -302,12 +313,21 @@ async function handlePortFetch(
       finished = true;
       ch.listeners.delete(relayId);
       activeAborts.delete(reqId);
+      activePullers.delete(reqId);
     };
 
     activeAborts.set(reqId, () => {
       cleanup();
       try {
         ch.port.postMessage({ type: 'ABORT', reqId: relayId });
+      } catch {
+        // Ignore
+      }
+    });
+    activePullers.set(reqId, () => {
+      if (finished) return;
+      try {
+        ch.port.postMessage({ type: 'PULL', reqId: relayId });
       } catch {
         // Ignore
       }
@@ -396,7 +416,25 @@ async function handlePortFetch(
 
   // Defensive fallback if MAIN-world relay is unavailable in a test/custom harness
   const ac = new AbortController();
-  activeAborts.set(reqId, () => ac.abort(new DOMException('Aborted by offscreen caller', 'AbortError')));
+  let unackedChunks = 0;
+  let pullWaiter: (() => void) | null = null;
+  const wakePullWaiter = () => {
+    const w = pullWaiter;
+    if (w) {
+      pullWaiter = null;
+      w();
+    }
+  };
+  activeAborts.set(reqId, () => {
+    ac.abort(new DOMException('Aborted by offscreen caller', 'AbortError'));
+    wakePullWaiter();
+  });
+  activePullers.set(reqId, () => {
+    unackedChunks = Math.max(0, unackedChunks - 1);
+    if (unackedChunks < MAX_IN_FLIGHT_CHUNKS) {
+      wakePullWaiter();
+    }
+  });
 
   try {
     const init: RequestInit = {
@@ -456,11 +494,17 @@ async function handlePortFetch(
         if (!value || value.byteLength === 0) continue;
 
         for (let offset = 0; offset < value.byteLength; offset += CHUNK_SIZE_BYTES) {
+          if (unackedChunks >= MAX_IN_FLIGHT_CHUNKS && !isDisconnected() && !ac.signal.aborted) {
+            await new Promise<void>((resolve) => {
+              pullWaiter = resolve;
+            });
+          }
           if (isDisconnected() || ac.signal.aborted) {
             await reader.cancel().catch(() => {});
             return;
           }
           const slice = value.subarray(offset, Math.min(offset + CHUNK_SIZE_BYTES, value.byteLength));
+          unackedChunks += 1;
           if (!safePost(port, { type: 'CHUNK', reqId, b64: uint8ToBase64(slice) })) {
             await reader.cancel().catch(() => {});
             return;
@@ -478,6 +522,19 @@ async function handlePortFetch(
     safePost(port, { type: 'ERROR', reqId, name, message });
   } finally {
     activeAborts.delete(reqId);
+    activePullers.delete(reqId);
+  }
+}
+
+function notifySessionReadyOnce(): void {
+  try {
+    if (location.origin !== MOODLE_ORIGIN) return;
+    if (isCloudflareTitle(document.title) || !pageHasSesskey()) return;
+    chrome.runtime?.sendMessage?.({ type: 'MOODLE_SESSION_READY' }, () => {
+      void chrome.runtime?.lastError;
+    });
+  } catch {
+    // Ignore in test harnesses or unloaded extension contexts
   }
 }
 
@@ -512,4 +569,10 @@ if (!g[BRIDGE_FLAG]) {
 
     return false;
   });
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', notifySessionReadyOnce, { once: true });
+  } else {
+    notifySessionReadyOnce();
+  }
 }

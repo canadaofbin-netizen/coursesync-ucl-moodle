@@ -90,7 +90,7 @@ async function launchWebAuthFallback(
   if (!webClientId) {
     if (!interactive) return null;
     throw new Error(
-      'Google OAuth Client ID is not configured in this build. Use a store build or set VITE_GOOGLE_CHROME_OAUTH_CLIENT_ID in .env.local.'
+      'Google Web OAuth Client ID is not configured in this build. Use a store build or set VITE_GOOGLE_WEB_OAUTH_CLIENT_ID in .env.local.'
     );
   }
 

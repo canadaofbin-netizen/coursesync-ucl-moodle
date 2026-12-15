@@ -326,7 +326,7 @@ describe('OptionsApp Files & Courses tabs (smart hierarchy, file format, preview
 
     expect(container.querySelector('[role="tree"]')).not.toBeNull();
     expect(container.querySelectorAll('#panel-organization input[type="checkbox"]').length).toBe(2);
-    expect(container.textContent).toContain('Include assignment submissions & feedback');
+    expect(container.textContent).toContain('Include assignment feedback files');
     expect(container.textContent).not.toContain('Recommended');
     expect(container.textContent).not.toContain('Group courses by term');
     expect(container.textContent).not.toContain('Readings layout');
@@ -358,7 +358,7 @@ describe('OptionsApp Files & Courses tabs (smart hierarchy, file format, preview
   it('Courses tab shows a clean checklist grouped by year/hubs with zero dropdown clutter', async () => {
     mockConfig = {
       ...DEFAULT_CONFIG,
-      yearGrouping: 'academic_year',
+      courseSelectionConfirmed: true,
       discoveredCourses: [
         demoCourse({}),
         demoCourse({

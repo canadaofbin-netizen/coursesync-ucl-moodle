@@ -329,7 +329,7 @@ function isMeaningfulTitle(title: string): boolean {
 function isGenericActivityName(name: string): boolean {
   const n = name.trim();
   if (!n) return true;
-  if (/^(?:slides?|file|files|download|resource(?:\s*\d+)?|document|pdf|handout|lecture|untitled|link|here|click\s+here|view|open)$/i.test(n)) {
+  if (/^(?:slides?|file|files|download|resource(?:\s*\d+)?|document|pdf|handout|lecture|untitled|link|here|click\s+here|view|open|(?:(?:essential|required|recommended|further|background|optional|key|core|supplementary|additional)\s+)?readings?)$/i.test(n)) {
     return true;
   }
   if (/^[\d\s_.\-#]+$/.test(n)) return true;

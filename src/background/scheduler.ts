@@ -123,6 +123,35 @@ function getLocalResetTimestamp(now: Date, dayOffset: number, resetTime: string,
 }
 
 /**
+ * Returns the local academic-day key (`YYYY-MM-DD`) anchored at `resetTime` (default `05:00` local).
+ * Timestamps between `00:00` and `04:59:59.999` belong to the previous calendar day so late-night
+ * study sessions keep their synced list intact until the next 05:00 boundary.
+ */
+export function getAcademicDayKey(
+  now: Date = new Date(),
+  resetTime: string = DEFAULT_ONCE_DAILY_RESET_TIME
+): string {
+  const { hours, minutes } = parseDailyTime(resetTime);
+  const todayReset = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate(),
+    hours,
+    minutes,
+    0,
+    0
+  );
+  const anchor =
+    now.getTime() < todayReset.getTime()
+      ? new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1)
+      : now;
+  const y = anchor.getFullYear();
+  const m = String(anchor.getMonth() + 1).padStart(2, '0');
+  const d = String(anchor.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+/**
  * Computes the next alarm timestamp for flexible once-a-day sync (`once_daily`).
  * Anchors to local 05:00 (+ per-install jitter) so late-night work (00:00–04:59) belongs to
  * the previous academic day, and once synced after today's reset it waits until tomorrow's reset.

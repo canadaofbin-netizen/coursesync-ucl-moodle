@@ -14,8 +14,9 @@ import {
   getSyncLogs,
   saveFsaaRootHandle,
 } from '../../shared/db';
+import { computeDestinationKey } from '../../shared/destinationKey';
 import { sendUiMessage } from '../../shared/messaging';
-import { mergeCoursePreference } from '../../shared/configMigration';
+import { isCourseEnabledByConfig, mergeCoursePreference } from '../../shared/configMigration';
 import { resolveAcademicYearFolder } from '../../core/smartHierarchy';
 import { safeRootSubfolder } from '../../storage/downloadsAdapter';
 import { FolderTreePreview } from './FolderTreePreview';
@@ -69,10 +70,10 @@ function getBrandIconUrl(): string | null {
 function getExtensionVersion(): string {
   try {
     return typeof chrome !== 'undefined' && chrome.runtime?.getManifest
-      ? chrome.runtime.getManifest().version || '0.2.4'
-      : '0.2.4';
+      ? chrome.runtime.getManifest().version || '0.2.5'
+      : '0.2.5';
   } catch {
-    return '0.2.4';
+    return '0.2.5';
   }
 }
 
@@ -146,7 +147,7 @@ export const OptionsApp: React.FC = () => {
   const isRegrantMode = actionParam === 'regrant-fsaa';
   const isPickFsaaMode = actionParam === 'pick-fsaa' && !pickFsaaResolved;
   const isGDriveEnabled = typeof __ENABLE_GDRIVE__ === 'undefined' ? true : __ENABLE_GDRIVE__;
-  const isRunning = progress?.status === 'running' || progress?.status === 'scanning';
+  const isRunning = progress?.status === 'running';
   const brandIconUrl = getBrandIconUrl();
   const extVersion = getExtensionVersion();
 
@@ -330,7 +331,7 @@ export const OptionsApp: React.FC = () => {
   };
 
   const triggerSync = async (
-    msg: { mode: 'sync' | 'scan'; forceVerify?: boolean; forceRebuildIndex?: boolean },
+    msg: { mode: 'sync'; forceVerify?: boolean },
     startedText: string
   ) => {
     try {
@@ -372,13 +373,13 @@ export const OptionsApp: React.FC = () => {
   const confirmDestinationReset = async (): Promise<boolean> => {
     let count = 0;
     try {
-      count = await countJournalEntries();
+      count = await countJournalEntries(computeDestinationKey(config));
     } catch {
       count = 0;
     }
     if (count <= 0) return true;
     return window.confirm(
-      'Switch storage destination? Sync history will reset for the new destination so files can be saved there. Existing files in your previous folder will stay untouched.'
+      'Switch storage destination? Existing files in your previous folder will stay untouched. Sync history is kept per destination, and any files already present in the new folder are automatically detected and preserved.'
     );
   };
 
@@ -386,6 +387,19 @@ export const OptionsApp: React.FC = () => {
     if (nextMode === config.destinationMode) return;
     if (isRunning) {
       showToast('warn', 'Cannot change the destination while a sync is running. Cancel it first.');
+      return;
+    }
+    if (nextMode === 'local_fsaa' && !config.fsaaFolderName) {
+      showToast('warn', 'Choose a local folder below to switch to Custom local folder.');
+      return;
+    }
+    if (nextMode === 'google_drive' && !(config.googleConnected && config.googleDriveFolderId)) {
+      showToast(
+        'warn',
+        !config.googleConnected
+          ? 'Connect Google Drive and choose a folder below to switch.'
+          : 'Choose or create a Google Drive folder below to switch.'
+      );
       return;
     }
     if (!(await confirmDestinationReset())) return;
@@ -481,7 +495,42 @@ export const OptionsApp: React.FC = () => {
         showToast(res?.alreadyRunning ? 'warn' : 'danger', res?.error ?? 'Course refresh failed.');
         return;
       }
-      await new Promise((r) => setTimeout(r, 2000));
+      // Wait reactively if background discovery is still running (or finish immediately if synchronous)
+      const latest = await sendUiMessage<{ config?: SyncConfig; progress?: SyncProgressState }>({
+        type: 'UI_GET_STATE',
+      }).catch(() => null);
+      if (latest?.progress?.status === 'running') {
+        await new Promise<void>((resolve) => {
+          const timer = window.setTimeout(() => {
+            cleanup();
+            resolve();
+          }, 25_000);
+          const onChanged = (
+            changes: Record<string, chrome.storage.StorageChange>,
+            areaName: string
+          ) => {
+            if (areaName === 'session' && changes[STORAGE_KEYS.PROGRESS]) {
+              const nextProg = changes[STORAGE_KEYS.PROGRESS].newValue as
+                | SyncProgressState
+                | undefined;
+              if (!nextProg || nextProg.status !== 'running') {
+                cleanup();
+                resolve();
+              }
+            }
+          };
+          const cleanup = () => {
+            window.clearTimeout(timer);
+            chrome.storage?.onChanged?.removeListener?.(onChanged);
+          };
+          if (chrome.storage?.onChanged?.addListener) {
+            chrome.storage.onChanged.addListener(onChanged);
+          } else {
+            cleanup();
+            resolve();
+          }
+        });
+      }
       await refreshState();
     } catch (err) {
       showToast('danger', `Course refresh failed: ${String(err)}`);
@@ -612,7 +661,7 @@ export const OptionsApp: React.FC = () => {
     const res = await sendUiMessage<ConfigResponse>({ type: 'UI_CLEAR_CACHE' });
     if (res?.ok) {
       if (res.config) applyConfig(res.config);
-      showToast('success', 'Cleared sync journal & folder cache (Candidate Number locks preserved).');
+      showToast('success', 'Cleared sync cache for current destination.');
     } else {
       showToast('danger', res?.error ?? 'Failed to clear sync cache.');
     }
@@ -667,15 +716,12 @@ export const OptionsApp: React.FC = () => {
       )
     : config.discoveredCourses;
 
-  const isSmart = config.namingPreset === 'smart_hierarchy';
-  const isStrict = config.namingPreset === 'ucl_strict';
   const nowMs = Date.now();
 
   // Group discovered courses by where their folder actually lands (Support hubs separate from academic years)
   const groupedCourses = visibleCourses.reduce<Record<string, DiscoveredCourse[]>>((acc, c) => {
     const pref = config.coursePreferences[c.id];
-    const effectiveCat = pref?.categoryOverride ?? c.categoryType;
-    if ((isSmart || isStrict) && effectiveCat === 'support') {
+    if (c.categoryType === 'support') {
       const key = 'Department & Hubs';
       acc[key] = acc[key] ?? [];
       acc[key].push(c);
@@ -712,7 +758,7 @@ export const OptionsApp: React.FC = () => {
           <div className="row" style={{ gap: 8 }}>
             <span className="badge badge-running" role="status">
               <Loader2 size={11} className="spin" aria-hidden="true" />{' '}
-              {progress?.status === 'scanning' ? 'Scanning' : 'Syncing'}
+              {progress?.mode === 'discover' ? 'Scanning' : 'Syncing'}
             </span>
             <button
               type="button"
@@ -893,7 +939,29 @@ export const OptionsApp: React.FC = () => {
         </div>
       )}
 
-      {(isPickFsaaMode || progress?.status === 'needs_folder_selection') && (
+      {isPickFsaaMode && progress?.status !== 'needs_folder_selection' && !config.fsaaFolderName && (
+        <div className="alert alert-info" role="status" style={{ marginBottom: 16 }}>
+          <div className="row-between" style={{ flexWrap: 'wrap' }}>
+            <div>
+              <strong>Choose a local folder</strong>
+              <div>
+                Select a folder on your computer where CourseSync should organize your UCL Moodle
+                files.
+              </div>
+            </div>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => void handlePickLocalFolder()}
+            >
+              Choose folder...
+            </button>
+          </div>
+        </div>
+      )}
+
+      {((isPickFsaaMode && Boolean(config.fsaaFolderName)) ||
+        progress?.status === 'needs_folder_selection') && (
         <div className="alert alert-warn" role="alert" style={{ marginBottom: 16 }}>
           <div className="row-between" style={{ flexWrap: 'wrap' }}>
             <div>
@@ -1213,6 +1281,18 @@ export const OptionsApp: React.FC = () => {
                         </button>
                         <button
                           type="button"
+                          className="btn btn-sm"
+                          onClick={() =>
+                            void handleGoogleAction(
+                              'UI_GOOGLE_CONNECT',
+                              'Google Drive reconnected.'
+                            )
+                          }
+                        >
+                          Reconnect
+                        </button>
+                        <button
+                          type="button"
                           className="btn btn-danger btn-sm"
                           onClick={() =>
                             void handleGoogleAction(
@@ -1236,6 +1316,11 @@ export const OptionsApp: React.FC = () => {
               </div>
             )}
           </div>
+          <p className="muted" style={{ margin: '2px 2px 0' }}>
+            Switching destinations leaves existing files untouched in your previous folder. If you
+            move or copy your synced folder to a new destination, already-present files are detected
+            automatically and preserved without overwriting.
+          </p>
         </div>
       )}
 
@@ -1457,12 +1542,7 @@ export const OptionsApp: React.FC = () => {
                 Active courses sync automatically and uncheck once a term or academic year ends.
               </span>
               <span className="tnum">
-                {
-                  config.discoveredCourses.filter((c) => {
-                    const p = config.coursePreferences[c.id];
-                    return typeof p?.enabled === 'boolean' ? p.enabled : c.isInProgress;
-                  }).length
-                }{' '}
+                {config.discoveredCourses.filter((c) => isCourseEnabledByConfig(c, config)).length}{' '}
                 of {config.discoveredCourses.length} selected
               </span>
             </div>
@@ -1490,9 +1570,7 @@ export const OptionsApp: React.FC = () => {
                     </thead>
                     <tbody>
                       {list.map((c) => {
-                        const pref = config.coursePreferences[c.id];
-                        const enabled =
-                          typeof pref?.enabled === 'boolean' ? pref.enabled : c.isInProgress;
+                        const enabled = isCourseEnabledByConfig(c, config);
                         return (
                           <tr key={c.id}>
                             <td>
@@ -1544,7 +1622,8 @@ export const OptionsApp: React.FC = () => {
               </label>
               <span className="muted" style={{ marginLeft: 22 }}>
                 Off by default — keeps one clean PDF per lecture while code, data, and editable
-                templates stay as-is. Unmodified temporary originals may be moved to Drive Trash or
+                templates stay as-is. Applies to newly synced files; already-synced files in your
+                folder stay untouched. Unmodified temporary originals may be moved to Drive Trash or
                 removed from a custom local folder once replaced.
               </span>
             </div>
@@ -1560,7 +1639,7 @@ export const OptionsApp: React.FC = () => {
                     })
                   }
                 />
-                <span>Include assignment submissions &amp; feedback</span>
+                <span>Include assignment feedback files</span>
               </label>
               <span className="muted" style={{ marginLeft: 22 }}>
                 Off by default — downloads assignment briefs and rubrics only unless enabled.
@@ -1681,7 +1760,20 @@ export const OptionsApp: React.FC = () => {
 
           <div className="card col" style={{ gap: 10 }}>
             <strong style={{ fontSize: 13 }}>Maintenance</strong>
-            <div className="row" style={{ flexWrap: 'wrap' }}>
+            <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={isRunning || !isOnline}
+                onClick={() =>
+                  void triggerSync(
+                    { mode: 'sync', forceVerify: true },
+                    'Verifying destination and re-downloading any missing files...'
+                  )
+                }
+              >
+                Verify &amp; re-download missing files
+              </button>
               <button
                 type="button"
                 className="btn btn-sm"

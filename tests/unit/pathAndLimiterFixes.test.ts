@@ -6,14 +6,12 @@ import {
   splitFilenameExt,
   truncateCodePoints,
 } from '../../src/core/filenameResolver';
-import { buildCourseRootFolder, organizeItemPath } from '../../src/core/fileOrganizer';
-import { buildCourseIndexMarkdown, buildMasterIndexAndManifest } from '../../src/core/indexGenerator';
+import { organizeItemPath } from '../../src/core/fileOrganizer';
 import { validateHeaderBytes } from '../../src/core/magicByteValidator';
 import { RateLimiter, parseRetryAfterMs } from '../../src/core/rateLimiter';
-import type { DiscoveredCourse, DiscoveredItem, SyncJournalEntry } from '../../src/shared/types';
+import type { DiscoveredCourse, DiscoveredItem } from '../../src/shared/types';
 
 const dirOf = (p: string) => p.slice(0, p.lastIndexOf('/'));
-const fileOf = (p: string) => p.slice(p.lastIndexOf('/') + 1);
 const hasLoneSurrogate = (s: string) =>
   /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(s);
 
@@ -77,7 +75,7 @@ describe('clampRelativePath: deterministic directory truncation (fix 1)', () => 
       cleanTitle: 'Intermediate Statistical Methods and Very Long Course Title Extension',
       categoryType: 'credit',
     };
-    const root = buildCourseRootFolder(course, 'clean_mirror', 1, 0);
+    const root = '2026-27/PALS0045 - Intermediate Statistical Methods';
     const base: DiscoveredItem = {
       resourceKey: 'rid:1',
       rid: '1',
@@ -97,8 +95,6 @@ describe('clampRelativePath: deterministic directory truncation (fix 1)', () => 
         courseRootFolder: root,
         item: base,
         resolvedFilename: name,
-        preset: 'clean_mirror',
-        candidateNumber: '',
         allyAlwaysKeepCopy: false,
         maxRelativePathLength: 130,
         maxSegmentLength: 65,
@@ -215,58 +211,6 @@ describe('RFC 5987 non-UTF-8 charsets (fix 5)', () => {
   });
 });
 
-describe('candidate copy name includes template stem (fix 6)', () => {
-  it('gives two blank templates in the same folder distinct candidate copies', () => {
-    const course: DiscoveredCourse = {
-      id: 2,
-      fullname: 'PALS0045 Stats',
-      shortname: 'PALS0045',
-      viewUrl: 'https://moodle.ucl.ac.uk/course/view.php?id=1',
-      courseCategory: 'PALS',
-      hidden: false,
-      isInProgress: true,
-      codes: ['PALS0045'],
-      primaryCode: 'PALS0045',
-      academicYear: '26/27',
-      cleanTitle: 'Stats',
-      categoryType: 'credit',
-    };
-    const item: DiscoveredItem = {
-      resourceKey: 'rid:5',
-      rid: '5',
-      courseId: 2,
-      sectionNumber: 3,
-      sectionTitle: 'Week 3',
-      kind: 'resource',
-      activityName: 'Homework blank template',
-      folderName: null,
-      subfolderSegments: [],
-      url: 'https://moodle.ucl.ac.uk/x',
-      allyContentHash: null,
-    };
-    const plan = (name: string) =>
-      organizeItemPath({
-        course,
-        courseRootFolder: buildCourseRootFolder(course, 'ucl_strict', 1, 0),
-        item,
-        resolvedFilename: name,
-        preset: 'ucl_strict',
-        candidateNumber: 'ABCD1',
-        allyAlwaysKeepCopy: false,
-        maxRelativePathLength: 130,
-        maxSegmentLength: 65,
-      });
-    const a = plan('homework_blank_A.Rmd');
-    const b = plan('homework_blank_B.Rmd');
-    expect(a.isHomeworkBlankTemplate).toBe(true);
-    expect(a.candidateCopyRelativePath).not.toBeNull();
-    expect(a.candidateCopyRelativePath).not.toBe(b.candidateCopyRelativePath);
-    expect(a.candidateCopyRelativePath).toBe(`${a.directoryPath}/ABCD1_${a.filename.replace(/\.Rmd$/, '')}.Rmd`);
-    expect(dirOf(b.candidateCopyRelativePath!)).toBe(b.directoryPath);
-    expect(fileOf(b.candidateCopyRelativePath!).startsWith('ABCD1_')).toBe(true);
-  });
-});
-
 describe('ISO BMFF leading boxes (fix 7)', () => {
   const box = (type: string) => {
     const h = new Uint8Array(16);
@@ -280,62 +224,6 @@ describe('ISO BMFF leading boxes (fix 7)', () => {
   });
   it('still rejects HTML/garbage', () => {
     expect(validateHeaderBytes('clip.mp4', box('html')).valid).toBe(false);
-  });
-});
-
-describe('indexGenerator escaping & fingerprints (fix 8)', () => {
-  const course: DiscoveredCourse = {
-    id: 9,
-    fullname: 'COMP0009 Test',
-    shortname: 'COMP0009',
-    viewUrl: 'https://moodle.ucl.ac.uk/course/view.php?id=1',
-    courseCategory: 'CS',
-    hidden: false,
-    isInProgress: true,
-    codes: ['COMP0009'],
-    primaryCode: 'COMP0009',
-    academicYear: '26/27',
-    cleanTitle: 'Test',
-    categoryType: 'credit',
-  };
-  const entry = (over: Partial<SyncJournalEntry> = {}): SyncJournalEntry =>
-    ({
-      resourceKey: 'rid:1',
-      courseId: 9,
-      relativePath: 'Root/a|b`c.pdf',
-      originalSynced: true,
-      bytesWritten: 100,
-      sha256: 'f'.repeat(64),
-      allyPdfStatus: 'synced',
-      allyRelativePath: 'Root/a|b`c_Ally.pdf',
-      allySha256: 'e'.repeat(64),
-      allyRetryCount: 0,
-      ...over,
-    }) as SyncJournalEntry;
-
-  it('escapes pipes/backticks in master manifest code spans', () => {
-    const { masterManifest } = buildMasterIndexAndManifest([{ course, rootFolder: 'Root' }], [entry()]);
-    expect(masterManifest.content).toContain('| `Root/a\\|b\'c.pdf` |');
-    expect(masterManifest.content).toContain('| `Root/a\\|b\'c_Ally.pdf` |');
-    expect(masterManifest.content).not.toContain('a|b`c');
-  });
-
-  it('master fingerprint changes with effectiveCategory, cleanTitle and bytesWritten', () => {
-    const h = (c: DiscoveredCourse, cat?: 'credit' | 'support', e = entry()) =>
-      buildMasterIndexAndManifest([{ course: c, rootFolder: 'Root', effectiveCategory: cat }], [e]).masterIndex
-        .inventoryHash;
-    const base = h(course, 'credit');
-    expect(h(course, 'support')).not.toBe(base);
-    expect(h({ ...course, cleanTitle: 'Renamed' }, 'credit')).not.toBe(base);
-    expect(h(course, 'credit', entry({ bytesWritten: 200 }))).not.toBe(base);
-    expect(h(course, 'credit')).toBe(base);
-  });
-
-  it('course fingerprint changes with bytesWritten', () => {
-    const a = buildCourseIndexMarkdown(course, 'Root', [entry()]).inventoryHash;
-    const b = buildCourseIndexMarkdown(course, 'Root', [entry({ bytesWritten: 101 })]).inventoryHash;
-    expect(a).not.toBe(b);
-    expect(buildCourseIndexMarkdown(course, 'Root', [entry()]).inventoryHash).toBe(a);
   });
 });
 

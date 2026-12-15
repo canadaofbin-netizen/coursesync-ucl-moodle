@@ -6,19 +6,17 @@ import {
   STREAM_STALL_TIMEOUT_MS,
   resolveFetch,
 } from '../shared/constants';
+import { isCourseEnabledByConfig } from '../shared/configMigration';
 import {
   appendSyncLog,
-  deleteJournalEntry,
-  getAllJournalEntries,
-  getIndexHash,
-  getJournalByCourse,
-  getJournalEntry,
-  hasCandidateCopy,
-  migrateJournalKey,
-  putIndexHash,
-  putJournalEntry,
-  recordCandidateCopy,
+  deleteJournalEntry as dbDeleteJournalEntry,
+  getJournalByCourse as dbGetJournalByCourse,
+  getJournalEntry as dbGetJournalEntry,
+  migrateJournalKey as dbMigrateJournalKey,
+  migrateLegacyJournalToDestination,
+  putJournalEntry as dbPutJournalEntry,
 } from '../shared/db';
+import { computeDestinationKey, isDestinationConfigured } from '../shared/destinationKey';
 import type {
   AllyPdfStatus,
   CourseCategoryType,
@@ -29,9 +27,11 @@ import type {
   SyncConfig,
   SyncJournalEntry,
   SyncProgressState,
+  SyncedFileRef,
 } from '../shared/types';
 import {
   DownloadUserCanceledError,
+  type ExistingFileProbe,
   type StorageAdapter,
   type StreamSource,
   isFsaaPermissionError,
@@ -56,7 +56,6 @@ import { normalizePluginfileRevision, parseCourse } from './courseParser';
 import { appendCourseRootSuffix, clampCourseRootFolder, clampRelativePath, splitFilenameExt } from './filenameResolver';
 import {
   type OrganizedFilePlan,
-  buildCourseRootFolder,
   detectMediaFromItemHint,
   disambiguateCollisionPath,
   isLargeMediaSkipped,
@@ -73,13 +72,10 @@ import {
   smartCourseSegmentMaxFor,
   termFolderName,
 } from './smartHierarchy';
-import {
-  buildCourseIndexMarkdown,
-  buildMasterIndexAndManifest,
-} from './indexGenerator';
 import { MoodleAjaxClient, extractSesskey } from './moodleAjax';
 import { RateLimiter } from './rateLimiter';
 import {
+  BridgeTabDisconnectedError,
   SyncAuthError,
   SyncNetworkError,
   preflightMoodleSession,
@@ -109,10 +105,9 @@ export interface SyncEngineDeps {
 }
 
 export interface RunSyncOptions {
-  mode: 'sync' | 'scan';
+  mode?: 'sync';
   courseIds?: number[];
   forceVerify?: boolean;
-  forceRebuildIndex?: boolean;
   signal?: AbortSignal;
 }
 
@@ -127,6 +122,10 @@ function shouldProbeCachedEntry(
   // Rolling 30-day window
   const thirtyDaysMs = 30 * 24 * 60 * 60 * 1000;
   return Date.now() - entry.syncedAt <= thirtyDaysMs;
+}
+
+function isTransientSyncNetworkError(err: unknown): boolean {
+  return err instanceof SyncNetworkError || err instanceof BridgeTabDisconnectedError;
 }
 
 function isFatalBatchError(err: unknown, signal?: AbortSignal): boolean {
@@ -168,7 +167,6 @@ function deriveAllyPdfPathFromOriginal(
   return clampRelativePath(dir ? `${dir}/${pdfName}` : pdfName, maxRelativePathLength, maxSegmentLength);
 }
 
-const CANDIDATE_TEMPLATE_BUFFER_CAP = 5 * 1024 * 1024;
 /** Max size buffered in RAM to check SHA-256 content dedup before writing a duplicate file in the same folder. */
 const DEDUP_BUFFER_CAP = 25 * 1024 * 1024;
 
@@ -194,7 +192,7 @@ function extOf(pathOrName: string): string {
  */
 function isPdfUnificationCandidate(resolvedFilename: string, activityName: string, org: OrganizedFilePlan): boolean {
   if (!isAllyConvertibleExtension(extOf(resolvedFilename))) return false;
-  if (org.isHomeworkBlankTemplate || org.candidateCopyRelativePath) return false;
+  if (org.isHomeworkBlankTemplate) return false;
   return !mustKeepOriginalFilename(resolvedFilename, activityName);
 }
 
@@ -316,7 +314,7 @@ export type BufferedTemplateResult =
  */
 export async function bufferSmallStreamSource(
   source: StreamSource,
-  maxBytes = CANDIDATE_TEMPLATE_BUFFER_CAP,
+  maxBytes = 5 * 1024 * 1024,
   signal?: AbortSignal,
   stallTimeoutMs = STREAM_STALL_TIMEOUT_MS
 ): Promise<BufferedTemplateResult> {
@@ -452,45 +450,55 @@ export class SyncEngine {
     return courses;
   }
 
-  async run(options: RunSyncOptions): Promise<SyncProgressState> {
+  async run(options: RunSyncOptions = {}): Promise<SyncProgressState> {
     const { config, adapter } = this.deps;
-    const { mode, signal, forceVerify = false, forceRebuildIndex = false } = options;
+    const { signal, forceVerify = false } = options;
     this.lastRunHadNetworkError = false;
+    const destKey = computeDestinationKey(config);
+    const getJournalEntry = (key: string) => dbGetJournalEntry(key, destKey);
+    const putJournalEntry = (entry: SyncJournalEntry) => dbPutJournalEntry(entry, destKey);
+    const deleteJournalEntry = (key: string) => dbDeleteJournalEntry(key, destKey);
+    const migrateJournalKey = (oldKey: string, nextEntry: SyncJournalEntry) =>
+      dbMigrateJournalKey(oldKey, nextEntry, destKey);
+    const getJournalByCourse = (courseId: number) => dbGetJournalByCourse(courseId, destKey);
+
     // PDF unification: same content is kept as ONE PDF (lecturer PDF > Ally PDF > original as last resort)
     const unify = config.fileFormatMode === 'pdf_unified' && config.allyEnabled && !config.allyAlwaysKeepCopy;
 
     const progress: SyncProgressState = {
       ...INITIAL_PROGRESS,
-      status: mode === 'scan' ? 'scanning' : 'running',
-      mode,
+      status: 'running',
+      mode: 'sync',
       startedAt: Date.now(),
       recentFiles: [],
       courseSummaries: [],
       authUrl: null,
       errorMessage: null,
-      scanPreview: mode === 'scan' ? [] : null,
     };
 
     const emit = () => this.deps.onProgress?.({ ...progress });
     emit();
 
-    // 1. Check destination readiness (sync mode only)
-    if (mode === 'sync') {
-      const readyCheck = await adapter.checkReady();
-      if (!readyCheck.ready) {
-        progress.finishedAt = Date.now();
-        progress.status =
-          readyCheck.reason === 'PERMISSION_PROMPT'
-            ? 'needs_folder_permission'
-            : readyCheck.reason === 'NO_FOLDER'
-              ? 'needs_folder_selection'
-              : readyCheck.reason === 'NO_AUTH'
-                ? 'needs_google_auth'
-                : 'error';
-        progress.errorMessage = readyCheck.detail ?? 'Destination not ready';
-        emit();
-        return progress;
-      }
+    // 1. Check destination readiness
+    const readyCheck = await adapter.checkReady();
+    if (!readyCheck.ready) {
+      progress.finishedAt = Date.now();
+      progress.status =
+        readyCheck.reason === 'PERMISSION_PROMPT'
+          ? 'needs_folder_permission'
+          : readyCheck.reason === 'NO_FOLDER'
+            ? 'needs_folder_selection'
+            : readyCheck.reason === 'NO_AUTH'
+              ? 'needs_google_auth'
+              : 'error';
+      progress.errorMessage = readyCheck.detail ?? 'Destination not ready';
+      emit();
+      return progress;
+    }
+    // Atomically namespace any pre-v0.2.5 unscoped journal entries under the active destination
+    // so upgrading users experience zero re-downloads and future destination switches stay isolated.
+    if (isDestinationConfigured(config)) {
+      await migrateLegacyJournalToDestination(destKey).catch(() => 0);
     }
 
     // 2. Deterministic Moodle session preflight (redirect: 'manual')
@@ -549,25 +557,19 @@ export class SyncEngine {
       } catch (err) {
         if (isFatalBatchError(err, signal) || catalog.length === 0) throw err;
         // If periodic refresh failed transiently, continue cleanly with cached catalog
-        if (err instanceof SyncNetworkError) this.lastRunHadNetworkError = true;
+        if (isTransientSyncNetworkError(err)) this.lastRunHadNetworkError = true;
       }
     }
 
-    // Compute stable root folders across ALL enabled courses FIRST so single-course sync or toggles
-    // never shift ucl_strict `01_`/`02_` numbering or drop other courses from Master INDEX.md
-    const allEnabledCourses = catalog.filter((c) => {
-      const pref = effectivePrefs[c.id];
-      // A stored preference without `enabled` (e.g. only pinned folders were saved) keeps the default
-      return typeof pref?.enabled === 'boolean' ? pref.enabled : c.isInProgress;
-    });
+    const allEnabledCourses = catalog.filter((c) =>
+      isCourseEnabledByConfig(c, {
+        coursePreferences: effectivePrefs,
+        courseSelectionConfirmed: config.courseSelectionConfirmed,
+      })
+    );
 
-    // Only course entries the engine itself changes (e.g. newly assigned ucl_strict folder) are sent back,
-    // so toggles/renames the user makes while this run is in progress are never clobbered by the
-    // stale snapshot read at sync start.
     const updatedPrefs: Record<number, CoursePreference> = { ...effectivePrefs };
     const changedPrefs: Record<number, Partial<CoursePreference>> = {};
-    let creditIdx = 0;
-    let supportIdx = 0;
     const planNowMs = Date.now();
 
     type CoursePlan = {
@@ -577,127 +579,66 @@ export class SyncEngine {
       naturalRootFolder: string;
       effectiveCategory: CourseCategoryType;
       isRootPinned: boolean;
-      /** Priority on actual-root collisions: 2 = already-synced pinned/assigned root, 1 = customFolderName, 0 = unpinned. */
-      pinPriority: 0 | 1 | 2;
+      /** Priority on actual-root collisions: 2 = already-synced pinned root, 0 = unpinned. */
+      pinPriority: 0 | 2;
       autoPinnedAcademicYear?: string;
     };
 
     const planCourse = (course: DiscoveredCourse, opts: { mutatePrefs?: boolean } = {}): CoursePlan => {
       const mutatePrefs = opts.mutatePrefs ?? true;
       const pref = updatedPrefs[course.id];
-      const effectiveCat: CourseCategoryType = pref?.categoryOverride ?? course.categoryType;
-      const idx = mutatePrefs ? (effectiveCat === 'support' ? ++supportIdx : ++creditIdx) : 0;
+      const effectiveCat: CourseCategoryType = course.categoryType;
 
       let rootFolder: string;
-      let naturalRootFolder: string;
       let isRootPinned = false;
-      let pinPriority: 0 | 1 | 2 = 0;
+      let pinPriority: 0 | 2 = 0;
       let autoPinnedAcademicYear: string | undefined;
 
-      if (config.namingPreset === 'smart_hierarchy') {
-        let effectivePref = pref;
-        // If a credit course has neither a year in its title nor a Moodle startDate, pin the resolved
-        // academic year on first sync so files uploaded after rollover never split — EXCEPT when the
-        // course came from HTML fallback (which lacks startDate and must not lock in a guessed year).
-        if (
-          mutatePrefs &&
-          mode === 'sync' &&
-          effectiveCat === 'credit' &&
-          !course.fromHtmlFallback &&
-          !pref?.pinnedSmartRoot &&
-          resolveKnownAcademicYear(course, pref) === null
-        ) {
-          const resolvedYear = resolveAcademicYearFolder(course, pref, planNowMs);
-          const shortMatch = resolvedYear.match(/^20(\d{2})-(\d{2})$/);
-          if (shortMatch) {
-            autoPinnedAcademicYear = `${shortMatch[1]}/${shortMatch[2]}`;
-            effectivePref = {
-              ...(pref ?? {}),
-              courseId: course.id,
-              academicYearOverride: autoPinnedAcademicYear,
-            };
-            updatedPrefs[course.id] = effectivePref;
-          }
+      let effectivePref = pref;
+      // If a credit course has neither a year in its title nor a Moodle startDate, pin the resolved
+      // academic year on first sync so files uploaded after rollover never split — EXCEPT when the
+      // course came from HTML fallback (which lacks startDate and must not lock in a guessed year).
+      if (
+        mutatePrefs &&
+        effectiveCat === 'credit' &&
+        !course.fromHtmlFallback &&
+        !pref?.pinnedSmartRoot &&
+        resolveKnownAcademicYear(course, pref) === null
+      ) {
+        const resolvedYear = resolveAcademicYearFolder(course, pref, planNowMs);
+        const shortMatch = resolvedYear.match(/^20(\d{2})-(\d{2})$/);
+        if (shortMatch) {
+          autoPinnedAcademicYear = `${shortMatch[1]}/${shortMatch[2]}`;
+          effectivePref = {
+            ...(pref ?? {}),
+            courseId: course.id,
+            academicYearOverride: autoPinnedAcademicYear,
+          };
+          updatedPrefs[course.id] = effectivePref;
         }
-        const computedNatural = buildSmartCourseRoot({
-          course,
-          effectiveCategory: effectiveCat,
-          yearGrouping: config.yearGrouping,
-          pref: effectivePref,
-          nowMs: planNowMs,
-          maxCourseSegmentLength: smartCourseSegmentMaxFor(adapter.maxRelativePathLength),
-        });
-        naturalRootFolder = clampCourseRootFolder(
-          computedNatural,
-          adapter.maxRelativePathLength,
-          adapter.maxSegmentLength
-        );
-        if (pref?.customFolderName && pref.customFolderName.trim()) {
-          rootFolder = naturalRootFolder;
-          isRootPinned = true;
-          pinPriority = 1;
-        } else if (pref?.pinnedSmartRoot && pref.pinnedSmartRoot.trim()) {
-          rootFolder = clampCourseRootFolder(
-            pref.pinnedSmartRoot.trim(),
-            adapter.maxRelativePathLength,
-            adapter.maxSegmentLength
-          );
-          isRootPinned = true;
-          pinPriority = 2;
-        } else {
-          rootFolder = naturalRootFolder;
-        }
-      } else if (pref?.customFolderName && pref.customFolderName.trim()) {
-        // buildCourseRootFolder sanitizes the custom name (so 'A/B' can never nest folders)
+      }
+      const computedNatural = buildSmartCourseRoot({
+        course,
+        effectiveCategory: effectiveCat,
+        pref: effectivePref,
+        nowMs: planNowMs,
+        maxCourseSegmentLength: smartCourseSegmentMaxFor(adapter.maxRelativePathLength),
+      });
+      const naturalRootFolder = clampCourseRootFolder(
+        computedNatural,
+        adapter.maxRelativePathLength,
+        adapter.maxSegmentLength
+      );
+      if (pref?.pinnedSmartRoot && pref.pinnedSmartRoot.trim()) {
         rootFolder = clampCourseRootFolder(
-          buildCourseRootFolder(
-            course,
-            config.namingPreset,
-            effectiveCat === 'credit' ? idx : 0,
-            effectiveCat === 'support' ? idx : 0,
-            effectiveCat,
-            pref.customFolderName
-          ),
+          pref.pinnedSmartRoot.trim(),
           adapter.maxRelativePathLength,
           adapter.maxSegmentLength
         );
-        naturalRootFolder = rootFolder;
-        isRootPinned = true;
-        pinPriority = 1;
-      } else if (config.namingPreset === 'ucl_strict' && pref?.assignedFolderName) {
-        rootFolder = clampCourseRootFolder(
-          pref.assignedFolderName,
-          adapter.maxRelativePathLength,
-          adapter.maxSegmentLength
-        );
-        naturalRootFolder = rootFolder;
         isRootPinned = true;
         pinPriority = 2;
       } else {
-        rootFolder = clampCourseRootFolder(
-          buildCourseRootFolder(
-            course,
-            config.namingPreset,
-            effectiveCat === 'credit' ? idx : 0,
-            effectiveCat === 'support' ? idx : 0,
-            effectiveCat,
-            undefined
-          ),
-          adapter.maxRelativePathLength,
-          adapter.maxSegmentLength
-        );
-        naturalRootFolder = rootFolder;
-        if (mutatePrefs && config.namingPreset === 'ucl_strict') {
-          const nextPref: CoursePreference = {
-            ...(pref ?? {}),
-            courseId: course.id,
-            assignedFolderName: rootFolder,
-          };
-          updatedPrefs[course.id] = nextPref;
-          // Patch only what the engine changed. `enabled` is never sent: the engine must not override a
-          // toggle the user flips while this run is in progress (or lock `enabled` across future years).
-          changedPrefs[course.id] = { courseId: course.id, assignedFolderName: rootFolder };
-        }
+        rootFolder = naturalRootFolder;
       }
       return {
         course,
@@ -750,7 +691,7 @@ export class SyncEngine {
         sorted.map((p) => resolveKnownAcademicYear(p.course, updatedPrefs[p.course.id]) ?? '')
       );
       const distinctTerms = new Set(
-        sorted.map((p) => resolveCourseTerm(p.course, updatedPrefs[p.course.id]) ?? '')
+        sorted.map((p) => resolveCourseTerm(p.course) ?? '')
       );
       const startIdx = opts.keepFirst ? 1 : 0;
       for (let i = startIdx; i < sorted.length; i++) {
@@ -758,7 +699,7 @@ export class SyncEngine {
         if (!opts.forcePinned && plan.isRootPinned) continue;
         const pref = updatedPrefs[plan.course.id];
         const yr = resolveKnownAcademicYear(plan.course, pref);
-        const term = resolveCourseTerm(plan.course, pref);
+        const term = resolveCourseTerm(plan.course);
         const termLabel = term ? termFolderName(term) : null;
         const rootLower = plan.rootFolder.toLowerCase();
         const hasYr = yr ? rootLower.includes(yr.toLowerCase()) : false;
@@ -784,15 +725,6 @@ export class SyncEngine {
           if (usedRootsLower.has(cand.toLowerCase())) return false;
           plan.rootFolder = cand;
           usedRootsLower.add(cand.toLowerCase());
-          if (changedPrefs[plan.course.id]?.assignedFolderName) {
-            changedPrefs[plan.course.id].assignedFolderName = cand;
-            if (updatedPrefs[plan.course.id]) {
-              updatedPrefs[plan.course.id] = {
-                ...updatedPrefs[plan.course.id],
-                assignedFolderName: cand,
-              };
-            }
-          }
           return true;
         };
 
@@ -843,7 +775,7 @@ export class SyncEngine {
             .filter((p): p is CoursePlan => p !== null)
         : allActiveCoursePlans;
 
-    if (Object.keys(changedPrefs).length > 0 && mode === 'sync') {
+    if (Object.keys(changedPrefs).length > 0) {
       await this.deps.onCoursePreferencesUpdated?.(changedPrefs);
     }
 
@@ -855,45 +787,46 @@ export class SyncEngine {
       return progress;
     }
 
-    if (mode === 'sync') {
-      await adapter.beginBatch?.();
-    }
+    await adapter.beginBatch?.();
 
-    const writeIndexIfDirty = async (relativePath: string, content: string, inventoryHash: string) => {
-      const prev = await getIndexHash(relativePath);
-      if (!forceRebuildIndex && prev?.contentHash === inventoryHash) return;
-      const w = await adapter.writeText(relativePath, content);
-      await putIndexHash({
-        path: relativePath,
-        contentHash: inventoryHash,
-        remoteId: w.remoteId,
-        updatedAt: Date.now(),
-      });
-    };
-
-    // INDEX.md / manifest failures are non-fatal (files are already synced): log, count, continue.
-    const handleIndexWriteError = async (err: unknown, what: string, courseCode?: string) => {
-      if (isFatalBatchError(err, signal)) throw err;
-      if (err instanceof SyncNetworkError) this.lastRunHadNetworkError = true;
-      progress.errorCount++;
-      await appendSyncLog({
-        timestamp: Date.now(),
-        level: 'error',
-        courseCode,
-        message: `Failed writing ${what}`,
-        detail: err instanceof Error ? err.message : String(err),
-      });
-      emit();
+    const probeExistingAtDestination = async (relativePath: string): Promise<ExistingFileProbe> => {
+      try {
+        if (adapter.probeExistingFile) {
+          return await adapter.probeExistingFile(relativePath, signal);
+        }
+        if (adapter.mode === 'downloads') return { exists: false };
+        const exists = await adapter.fileExists(relativePath);
+        return { exists };
+      } catch (err) {
+        if (isFatalBatchError(err, signal)) throw err;
+        if (isTransientSyncNetworkError(err)) this.lastRunHadNetworkError = true;
+        return { exists: false };
+      }
     };
 
     try {
       for (const { course, rootFolder, effectiveCategory, autoPinnedAcademicYear } of targetCoursePlans) {
         if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
         const courseStartCount = progress.newFilesCount + progress.updatedFilesCount;
-        const courseFiles: string[] = [];
-        const recordCourseFile = (p: string) => {
-          if (p && !courseFiles.includes(p) && courseFiles.length < 20) {
-            courseFiles.push(p);
+        const courseFileRefs: SyncedFileRef[] = [];
+        const courseRemovedFiles: string[] = [];
+        const recordCourseFile = (p: string, remoteId?: string) => {
+          if (!p) return;
+          const idx = courseFileRefs.findIndex((f) => f.path.toLowerCase() === p.toLowerCase());
+          if (idx >= 0) {
+            courseFileRefs[idx] = remoteId ? { path: p, remoteId } : { path: p };
+            return;
+          }
+          if (courseFileRefs.length < 30) {
+            courseFileRefs.push(remoteId ? { path: p, remoteId } : { path: p });
+          }
+        };
+        const removeCourseFile = (p: string) => {
+          if (!p) return;
+          const idx = courseFileRefs.findIndex((f) => f.path.toLowerCase() === p.toLowerCase());
+          if (idx >= 0) courseFileRefs.splice(idx, 1);
+          if (!courseRemovedFiles.some((x) => x.toLowerCase() === p.toLowerCase())) {
+            courseRemovedFiles.push(p);
           }
         };
 
@@ -913,7 +846,7 @@ export class SyncEngine {
           });
         } catch (err) {
           if (isFatalBatchError(err, signal)) throw err;
-          if (err instanceof SyncNetworkError) this.lastRunHadNetworkError = true;
+          if (isTransientSyncNetworkError(err)) this.lastRunHadNetworkError = true;
           progress.errorCount++;
           await appendSyncLog({
             timestamp: Date.now(),
@@ -1041,7 +974,6 @@ export class SyncEngine {
         };
 
         const activeCourseResourceKeys = new Set(parsed.items.map((it) => it.resourceKey));
-        const legacyNormalizedJournal = new Map<string, SyncJournalEntry>();
         const rawCourseEntries = await getJournalByCourse(course.id);
         const canonicalByKey = new Map<string, SyncJournalEntry>();
         for (const entry of rawCourseEntries) {
@@ -1060,50 +992,71 @@ export class SyncEngine {
           const normKey = `url:${normalizePluginfileRevision(entry.resourceKey.slice(4))}`;
           if (normKey === entry.resourceKey) continue;
           const existingCanonical = canonicalByKey.get(normKey);
-          if (mode === 'sync') {
-            const legacyIsNewer =
-              !existingCanonical ||
-              (entry.lastCheckedAt || entry.syncedAt) > (existingCanonical.lastCheckedAt || existingCanonical.syncedAt);
-            if (legacyIsNewer) {
-              const migrated: SyncJournalEntry = { ...entry, resourceKey: normKey };
-              await migrateJournalKey(entry.resourceKey, migrated);
-              canonicalByKey.set(normKey, migrated);
-            } else {
-              await deleteJournalEntry(entry.resourceKey);
-            }
-          } else if (!existingCanonical) {
-            // Read-only scan mode: keep the newest legacy entry in memory under its canonical normKey
-            // so `courseUsedPaths` recognizes it as the same resource (never mutating IDB).
-            const prev = legacyNormalizedJournal.get(normKey);
-            const entryTs = entry.lastCheckedAt || entry.syncedAt;
-            const prevTs = prev ? prev.lastCheckedAt || prev.syncedAt : -1;
-            if (!prev || entryTs > prevTs) {
-              legacyNormalizedJournal.set(normKey, { ...entry, resourceKey: normKey });
-            }
+          const legacyIsNewer =
+            !existingCanonical ||
+            (entry.lastCheckedAt || entry.syncedAt) > (existingCanonical.lastCheckedAt || existingCanonical.syncedAt);
+          if (legacyIsNewer) {
+            const migrated: SyncJournalEntry = { ...entry, resourceKey: normKey };
+            await migrateJournalKey(entry.resourceKey, migrated);
+            canonicalByKey.set(normKey, migrated);
+          } else {
+            await deleteJournalEntry(entry.resourceKey);
           }
-        }
-        for (const entry of legacyNormalizedJournal.values()) {
-          existingCourseEntries.push(entry);
         }
         for (const entry of canonicalByKey.values()) {
           existingCourseEntries.push(entry);
         }
+        const verifiedMissingPrimaryKeys = new Set<string>();
+        const verifiedMissingAllyKeys = new Set<string>();
         for (const entry of existingCourseEntries) {
           if (entry.relativePath) {
-            registerCourseUsedPath(entry.relativePath, {
-              sha256: entry.sha256,
-              key: entry.resourceKey,
-              isAllyPdf: entry.pdfUnification === 'unified_by_ally_pdf' || entry.allyRelativePath === entry.relativePath,
-              s3ObjectKey: entry.s3ObjectKey,
-            });
+            let primaryPresent = true;
+            if (forceVerify) {
+              try {
+                primaryPresent = await adapter.fileExists(entry.relativePath, entry.remoteId);
+              } catch (err) {
+                if (isFatalBatchError(err, signal)) throw err;
+                if (isTransientSyncNetworkError(err)) this.lastRunHadNetworkError = true;
+                primaryPresent = true;
+              }
+            }
+            if (primaryPresent) {
+              registerCourseUsedPath(entry.relativePath, {
+                sha256: entry.sha256,
+                key: entry.resourceKey,
+                isAllyPdf:
+                  entry.pdfUnification === 'unified_by_ally_pdf' ||
+                  entry.allyRelativePath === entry.relativePath,
+                s3ObjectKey: entry.s3ObjectKey,
+              });
+            } else {
+              verifiedMissingPrimaryKeys.add(entry.resourceKey);
+            }
           }
           if (entry.allyRelativePath && entry.allyRelativePath !== entry.relativePath) {
-            registerCourseUsedPath(entry.allyRelativePath, {
-              sha256: entry.allySha256,
-              key: `${entry.resourceKey}:ally`,
-              isAllyPdf: true,
-              s3ObjectKey: null,
-            });
+            let allyPresent = true;
+            if (forceVerify) {
+              try {
+                allyPresent = await adapter.fileExists(
+                  entry.allyRelativePath,
+                  entry.allyRemoteId ?? undefined
+                );
+              } catch (err) {
+                if (isFatalBatchError(err, signal)) throw err;
+                if (isTransientSyncNetworkError(err)) this.lastRunHadNetworkError = true;
+                allyPresent = true;
+              }
+            }
+            if (allyPresent) {
+              registerCourseUsedPath(entry.allyRelativePath, {
+                sha256: entry.allySha256,
+                key: `${entry.resourceKey}:ally`,
+                isAllyPdf: true,
+                s3ObjectKey: null,
+              });
+            } else {
+              verifiedMissingAllyKeys.add(entry.resourceKey);
+            }
           }
         }
 
@@ -1117,7 +1070,6 @@ export class SyncEngine {
           parsedSectionFoldersById.set(sec.id, buildSmartSectionFolderName(sec.number, sec.title));
         }
         const ensureCourseRootPinned = () => {
-          if (mode !== 'sync' || config.namingPreset !== 'smart_hierarchy') return;
           // Pin L2 course root once the course has synced files so mid-term title typo fixes or
           // catalog changes never split it across two folders (skip when year had to be guessed
           // during HTML fallback so AJAX recovery can still place it accurately).
@@ -1128,7 +1080,6 @@ export class SyncEngine {
           if (
             canPinSmartRoot &&
             !smartRootPinnedThisCourse &&
-            !updatedPrefs[course.id]?.customFolderName?.trim() &&
             updatedPrefs[course.id]?.pinnedSmartRoot !== rootFolder
           ) {
             const prev = updatedPrefs[course.id];
@@ -1181,33 +1132,27 @@ export class SyncEngine {
             courseRootFolder: rootFolder,
             item,
             resolvedFilename,
-            preset: config.namingPreset,
-            candidateNumber: config.candidateNumber,
             allyAlwaysKeepCopy: config.allyAlwaysKeepCopy,
             maxRelativePathLength: adapter.maxRelativePathLength,
             maxSegmentLength: adapter.maxSegmentLength,
             effectiveCategory,
-            normalizeFilenames: config.normalizeFilenames,
-            readingsLayout: config.readingsLayout,
             pinnedSectionFolderName: pinned ?? null,
           });
-          if (mode === 'sync' && config.namingPreset === 'smart_hierarchy') {
-            ensureCourseRootPinned();
-            // Pin the section folder/week label on first use so a later Moodle section rename never
-            // splits a week, skipping generic placeholders like "Topic 5" that lecturers rename later.
-            if (
-              org.sectionFolderName &&
-              (!pinned || migratedLegacyPin) &&
-              !PLACEHOLDER_SECTION_RE.test(org.sectionFolderName)
-            ) {
-              const prev = updatedPrefs[course.id];
-              updatedPrefs[course.id] = {
-                ...(prev ?? {}),
-                courseId: course.id,
-                sectionFolderNames: { ...(prev?.sectionFolderNames ?? {}), [pinKey]: org.sectionFolderName },
-              };
-              coursePinsChanged = true;
-            }
+          ensureCourseRootPinned();
+          // Pin the section folder/week label on first use so a later Moodle section rename never
+          // splits a week, skipping generic placeholders like "Topic 5" that lecturers rename later.
+          if (
+            org.sectionFolderName &&
+            (!pinned || migratedLegacyPin) &&
+            !PLACEHOLDER_SECTION_RE.test(org.sectionFolderName)
+          ) {
+            const prev = updatedPrefs[course.id];
+            updatedPrefs[course.id] = {
+              ...(prev ?? {}),
+              courseId: course.id,
+              sectionFolderNames: { ...(prev?.sectionFolderNames ?? {}), [pinKey]: org.sectionFolderName },
+            };
+            coursePinsChanged = true;
           }
           return org;
         };
@@ -1306,7 +1251,7 @@ export class SyncEngine {
             return res.removed ? { removed: true } : { removed: false, reason: res.reason ?? 'not removed' };
           } catch (err) {
             if (isFatalBatchError(err, signal)) throw err;
-            if (err instanceof SyncNetworkError) this.lastRunHadNetworkError = true;
+            if (isTransientSyncNetworkError(err)) this.lastRunHadNetworkError = true;
             return { removed: false, reason: err instanceof Error ? err.message : String(err) };
           }
         };
@@ -1354,9 +1299,17 @@ export class SyncEngine {
           await putJournalEntry(next);
         };
 
-        const pushRecent = (path: string, bytes: number, kind: 'original' | 'ally_pdf') => {
-          recordCourseFile(path);
-          progress.recentFiles = [{ path, bytes, kind, timestamp: Date.now() }, ...progress.recentFiles].slice(0, 10);
+        const pushRecent = (
+          path: string,
+          bytes: number,
+          kind: 'original' | 'ally_pdf',
+          remoteId?: string
+        ) => {
+          recordCourseFile(path, remoteId);
+          progress.recentFiles = [
+            { path, bytes, kind, timestamp: Date.now(), ...(remoteId ? { remoteId } : {}) },
+            ...progress.recentFiles,
+          ].slice(0, 10);
         };
 
         type AllyPdfOutcome =
@@ -1413,7 +1366,7 @@ export class SyncEngine {
             return { kind: 'ok', opened };
           } catch (err) {
             if (isFatalBatchError(err, signal)) throw err;
-            if (err instanceof SyncNetworkError) this.lastRunHadNetworkError = true;
+            if (isTransientSyncNetworkError(err)) this.lastRunHadNetworkError = true;
             return { kind: 'transient', reason: redactUrlQueries(err instanceof Error ? err.message : String(err)) };
           }
         };
@@ -1423,11 +1376,10 @@ export class SyncEngine {
          * the scan preview uses it too so `ally_pending` / `willGenerateAllyPdf` never disagree with a real sync.
          */
         const isAllyRetryQueued = (existing: SyncJournalEntry, ext: string): boolean => {
-          if (!config.allyEnabled || config.fileFormatMode === 'originals_only') return false;
+          if (!config.allyEnabled) return false;
           if (!isAllyConvertibleExtension(ext) || !existing.relativePath) return false;
           if (existing.allyRetryCount >= ALLY_MAX_RETRY_SYNCS) return false;
           if (unify) {
-            // Temporary originals, plus legacy entries migrated while their Ally PDF was still pending
             return (
               existing.allyPdfStatus === 'pending_retry' &&
               (existing.pdfUnification === 'pdf_pending' || existing.pdfUnification === undefined)
@@ -1442,12 +1394,9 @@ export class SyncEngine {
 
         /** Same decision as Phase A uses when it journals a freshly downloaded original (`pending_retry`). */
         const shouldQueueAllyForNewOriginal = (ext: string, existing: SyncJournalEntry | undefined): boolean => {
-          if (!config.allyEnabled || config.fileFormatMode === 'originals_only') return false;
+          if (!config.allyEnabled) return false;
           if (!isAllyConvertibleExtension(ext)) return false;
-          // If this Office file was previously unified with a lecturer's native PDF and the user later
-          // turned on `keep_both`, download the `.pptx` original without creating a redundant `_Ally.pdf`.
           if (!unify && existing?.pdfUnification === 'unified_by_native_pdf') return false;
-          // Unify mode: no Ally copy for kept-original files (templates), except refreshing a legacy entry that had one
           return !unify || (existing?.pdfUnification === undefined && existing?.allyPdfStatus === 'synced');
         };
 
@@ -1476,6 +1425,7 @@ export class SyncEngine {
           const res = await tryDeleteOwned(entry.relativePath, entry.remoteId, entry.sha256, entry.bytesWritten);
           if (res.removed) {
             unregisterCourseUsedPath(entry.relativePath);
+            removeCourseFile(entry.relativePath);
             registerCourseUsedPath(pdfPath, {
               sha256: pdf.sha256,
               key: entry.resourceKey,
@@ -1534,6 +1484,7 @@ export class SyncEngine {
           );
           if (res.removed) {
             unregisterCourseUsedPath(basePath);
+            removeCourseFile(basePath);
             await putJournalEntry({
               ...ownerEntry,
               relativePath: '',
@@ -1570,7 +1521,7 @@ export class SyncEngine {
         // smart_hierarchy: newly pinned course roots & week folders are persisted even when the course
         // aborts midway (cancel, auth loss, fatal error), so the next run never splits a folder.
         const flushPins = async (rethrowFatal: boolean) => {
-          if (mode !== 'sync' || !coursePinsChanged) return;
+          if (!coursePinsChanged) return;
           coursePinsChanged = false;
           const latest = updatedPrefs[course.id];
           const patch: Partial<CoursePreference> = {
@@ -1664,7 +1615,7 @@ export class SyncEngine {
           };
 
           // --- PHASE A: Resolve & Sync Originals First ---
-          for (const item of sectionItems) {
+          sectionItemLoop: for (const item of sectionItems) {
             if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
 
             progress.currentStep = `${course.primaryCode}: ${item.activityName.slice(0, 48)}`;
@@ -1673,16 +1624,6 @@ export class SyncEngine {
             if (item.isLocked) {
               progress.skippedCount++;
               progress.completedItems++;
-              progress.scanPreview?.push({
-                courseCode: course.primaryCode,
-                courseTitle: course.cleanTitle,
-                sectionTitle: item.sectionTitle,
-                filename: item.activityName,
-                relativePath: '',
-                kind: item.kind,
-                status: 'locked',
-                willGenerateAllyPdf: false,
-              });
               continue;
             }
 
@@ -1695,46 +1636,22 @@ export class SyncEngine {
             if (preSkipMediaName) {
               progress.skippedCount++;
               progress.completedItems++;
-              progress.scanPreview?.push({
+              await appendSyncLog({
+                timestamp: Date.now(),
+                level: 'info',
                 courseCode: course.primaryCode,
-                courseTitle: course.cleanTitle,
-                sectionTitle: item.sectionTitle,
-                filename: preSkipMediaName,
-                relativePath: '',
-                kind: item.kind,
-                status: 'skipped_media',
-                willGenerateAllyPdf: false,
+                message: `Skipped video/audio file (${preSkipMediaName})`,
               });
-              if (mode === 'sync') {
-                await appendSyncLog({
-                  timestamp: Date.now(),
-                  level: 'info',
-                  courseCode: course.primaryCode,
-                  message: `Skipped video/audio file (${preSkipMediaName})`,
-                });
-              }
               emit();
               continue;
             }
 
-            const existing =
-              (await getJournalEntry(item.resourceKey)) ??
-              legacyNormalizedJournal.get(item.resourceKey);
+            let existing = await getJournalEntry(item.resourceKey);
 
             // Also pre-skip if an already-known filename in the journal is a video/audio file
             if (existing?.finalFilename && isLargeMediaSkipped(existing.finalFilename)) {
               progress.skippedCount++;
               progress.completedItems++;
-              progress.scanPreview?.push({
-                courseCode: course.primaryCode,
-                courseTitle: course.cleanTitle,
-                sectionTitle: item.sectionTitle,
-                filename: existing.finalFilename,
-                relativePath: '',
-                kind: item.kind,
-                status: 'skipped_media',
-                willGenerateAllyPdf: false,
-              });
               emit();
               continue;
             }
@@ -1754,9 +1671,10 @@ export class SyncEngine {
                 s3ObjectKey: existing.s3ObjectKey,
               };
               if (shouldProbeCachedEntry(existing, config.revisionCheckWindow, forceVerify)) {
+                const cachedEntry = existing;
                 try {
                   const probe = await this.rateLimiter.schedule(
-                    () => probeResourceMetadata(item.url, this.fetchImpl, signal, existing.finalFilename),
+                    () => probeResourceMetadata(item.url, this.fetchImpl, signal, cachedEntry.finalFilename),
                     signal
                   );
                   if (probe.status === 'ok' && detectInPlaceRevision(existing, probe)) {
@@ -1771,7 +1689,7 @@ export class SyncEngine {
                   }
                 } catch (err) {
                   if (isFatalBatchError(err, signal)) throw err;
-                  if (err instanceof SyncNetworkError) this.lastRunHadNetworkError = true;
+                  if (isTransientSyncNetworkError(err)) this.lastRunHadNetworkError = true;
                   await log('warn', `Skipped revision check for ${existing.finalFilename}`, err instanceof Error ? err.message : String(err));
                 }
               }
@@ -1782,16 +1700,16 @@ export class SyncEngine {
             let needsDownload = !existing || !existing.originalSynced;
             let isRevision = false;
             let probedFilename: string | null = existing?.finalFilename ?? null;
-            let probedContentLength: number | null = existing?.httpContentLength ?? null;
             let revisionProbe: Awaited<ReturnType<typeof probeResourceMetadata>> | null = null;
 
             // Check in-place revision ONLY when explicitly configured (default is pure Append-Only `manual_only`)
             if (existing && existing.originalSynced) {
               const checkWindow = shouldProbeCachedEntry(existing, config.revisionCheckWindow, forceVerify);
               if (checkWindow) {
+                const existingEntry = existing;
                 try {
                   const probe = await this.rateLimiter.schedule(
-                    () => probeResourceMetadata(item.url, this.fetchImpl, signal, existing.finalFilename),
+                    () => probeResourceMetadata(item.url, this.fetchImpl, signal, existingEntry.finalFilename),
                     signal
                   );
                   if (probe.status === 'external_redirect') {
@@ -1801,37 +1719,97 @@ export class SyncEngine {
                   }
                   if (probe.status === 'ok') {
                     probedFilename = probe.resolvedFilename ?? probedFilename;
-                    probedContentLength = probe.httpContentLength;
-                    if (detectInPlaceRevision(existing, probe)) {
+                    const isAdoptedWithoutBaseline =
+                      existingEntry.etag === null &&
+                      existingEntry.s3ObjectKey === null &&
+                      existingEntry.httpContentLength === null &&
+                      existingEntry.sha256 === null;
+                    const adoptedBinarySizeChanged =
+                      isAdoptedWithoutBaseline &&
+                      existingEntry.bytesWritten > 0 &&
+                      probe.httpContentLength !== null &&
+                      probe.httpContentLength !== existingEntry.bytesWritten &&
+                      !/^(?:text\/|application\/(?:json|javascript|xml|xhtml))/i.test(probe.mimeType);
+                    if (detectInPlaceRevision(existingEntry, probe) || adoptedBinarySizeChanged) {
                       needsDownload = true;
                       isRevision = true;
                       revisionProbe = probe;
-                    } else if (mode === 'sync') {
-                      await putJournalEntry({ ...existing, lastCheckedAt: Date.now() });
+                    } else {
+                      existing = {
+                        ...existingEntry,
+                        s3ObjectKey: existingEntry.s3ObjectKey ?? probe.s3ObjectKey,
+                        etag: existingEntry.etag ?? probe.etag,
+                        lastModified: existingEntry.lastModified ?? probe.lastModified,
+                        httpContentLength: existingEntry.httpContentLength ?? probe.httpContentLength,
+                        lastCheckedAt: Date.now(),
+                      };
+                      await putJournalEntry(existing);
                     }
                   }
                 } catch (err) {
                   if (isFatalBatchError(err, signal)) throw err;
-                  if (err instanceof SyncNetworkError) this.lastRunHadNetworkError = true;
+                  if (isTransientSyncNetworkError(err)) this.lastRunHadNetworkError = true;
                   progress.errorCount++;
                   await appendSyncLog({
                     timestamp: Date.now(),
                     level: 'warn',
                     courseCode: course.primaryCode,
-                    message: `Skipped revision check for ${existing.finalFilename}`,
+                    message: `Skipped revision check for ${existingEntry.finalFilename}`,
                     detail: err instanceof Error ? err.message : String(err),
                   });
                 }
               }
 
-              // Check destination existence only when Force Verify is explicitly requested (skip for legacy_import)
-              if (!needsDownload && forceVerify && existing.source !== 'legacy_import' && existing.relativePath) {
-                try {
-                  const existsAtDest = await adapter.fileExists(existing.relativePath, existing.remoteId);
-                  if (!existsAtDest) needsDownload = true;
-                } catch (err) {
-                  if (isFatalBatchError(err, signal)) throw err;
-                  if (err instanceof SyncNetworkError) this.lastRunHadNetworkError = true;
+              // Check destination existence only when Force Verify is explicitly requested
+              if (!needsDownload && forceVerify && existing.relativePath) {
+                if (verifiedMissingPrimaryKeys.has(existing.resourceKey)) {
+                  needsDownload = true;
+                } else {
+                  try {
+                    const existsAtDest = await adapter.fileExists(existing.relativePath, existing.remoteId);
+                    if (!existsAtDest) {
+                      unregisterCourseUsedPath(existing.relativePath);
+                      needsDownload = true;
+                    }
+                  } catch (err) {
+                    if (isFatalBatchError(err, signal)) throw err;
+                    if (isTransientSyncNetworkError(err)) this.lastRunHadNetworkError = true;
+                  }
+                }
+              }
+
+              // In keep_both / replace_blocked, also recover a deleted companion `_Ally.pdf` during Force Verify
+              if (
+                !needsDownload &&
+                forceVerify &&
+                existing.allyPdfStatus === 'synced' &&
+                existing.allyRelativePath &&
+                existing.allyRelativePath !== existing.relativePath
+              ) {
+                let allyMissing = verifiedMissingAllyKeys.has(existing.resourceKey);
+                if (!allyMissing) {
+                  try {
+                    allyMissing = !(await adapter.fileExists(
+                      existing.allyRelativePath,
+                      existing.allyRemoteId ?? undefined
+                    ));
+                  } catch (err) {
+                    if (isFatalBatchError(err, signal)) throw err;
+                    if (isTransientSyncNetworkError(err)) this.lastRunHadNetworkError = true;
+                  }
+                }
+                if (allyMissing) {
+                  unregisterCourseUsedPath(existing.allyRelativePath);
+                  existing = {
+                    ...existing,
+                    allyPdfStatus: 'pending_retry',
+                    allyRetryCount: 0,
+                    allyRelativePath: null,
+                    allySha256: null,
+                    allyRemoteId: null,
+                    allyBytesWritten: null,
+                  };
+                  await putJournalEntry(existing);
                 }
               }
             }
@@ -1843,7 +1821,7 @@ export class SyncEngine {
               const revisedOrg = organizeFor(item, revisedName);
               if (
                 isPdfUnificationCandidate(revisedName, item.activityName, revisedOrg) &&
-                !isLargeMediaSkipped(revisedName, revisionProbe.httpContentLength, config.skipLargeMedia, config.maxMediaSizeBytes)
+                !isLargeMediaSkipped(revisedName)
               ) {
                 deferredOffice.push({
                   item,
@@ -1879,9 +1857,6 @@ export class SyncEngine {
                 replaceableExisting.push({ item, entry: existing });
               }
 
-              // Queue Ally retry OR backfill if user enabled Ally / allyAlwaysKeepCopy after initial download.
-              // Unify mode: temporary originals (pdf_pending) and legacy entries migrated with a pending Ally
-              // retry are retried; other legacy entries never get a new Ally PDF (that would be a duplicate).
               const willQueueAlly = isAllyRetryQueued(existing, ext);
               if (willQueueAlly) {
                 const allyPath = deriveAllyPdfPathFromOriginal(
@@ -1901,7 +1876,6 @@ export class SyncEngine {
 
               // Interrupted Phase B swap (PDF journaled as synced, temporary original still recorded): finish it
               if (
-                mode === 'sync' &&
                 existing.pdfUnification === 'pdf_pending' &&
                 existing.allyPdfStatus === 'synced' &&
                 existing.allyRelativePath &&
@@ -1916,96 +1890,12 @@ export class SyncEngine {
 
               progress.skippedCount++;
               progress.completedItems++;
-              progress.scanPreview?.push({
-                courseCode: course.primaryCode,
-                courseTitle: course.cleanTitle,
-                sectionTitle: item.sectionTitle,
-                filename: existing.finalFilename,
-                relativePath: existing.relativePath,
-                kind: item.kind,
-                status: willQueueAlly ? 'ally_pending' : 'exists',
-                willGenerateAllyPdf: willQueueAlly,
-              });
               emit();
               continue;
             }
 
-            // Scan Preview mode: probe metadata without downloading body
-            if (mode === 'scan') {
-              try {
-                const probe = await this.rateLimiter.schedule(
-                  () => probeResourceMetadata(item.url, this.fetchImpl, signal, item.activityName),
-                  signal
-                );
-                progress.completedItems++;
-                if (probe.status === 'error') {
-                  progress.errorCount++;
-                  emit();
-                  continue;
-                }
-                if (probe.status !== 'ok' || !probe.resolvedFilename) {
-                  progress.skippedCount++;
-                  emit();
-                  continue;
-                }
-                const skipMedia = isLargeMediaSkipped(
-                  probe.resolvedFilename,
-                  probe.httpContentLength,
-                  config.skipLargeMedia,
-                  config.maxMediaSizeBytes
-                );
-                const org = organizeFor(item, probe.resolvedFilename);
-                const { ext } = splitFilenameExt(probe.resolvedFilename);
-                if (ext.toLowerCase() === '.pdf') {
-                  registerSectionPdf(item, org.relativePath, probe.resolvedFilename, !skipMedia);
-                }
-                if (unifyItem && !skipMedia && isPdfUnificationCandidate(probe.resolvedFilename, item.activityName, org)) {
-                  progress.completedItems--; // counted when the deferred decision is made
-                  deferredOffice.push({
-                    item,
-                    existing,
-                    isRevision,
-                    resolvedFilename: probe.resolvedFilename,
-                    httpContentLength: probe.httpContentLength,
-                    etag: probe.etag,
-                    lastModified: probe.lastModified,
-                    s3ObjectKey: probe.s3ObjectKey,
-                    org,
-                  });
-                  emit();
-                  continue;
-                }
-                progress.scanPreview?.push({
-                  courseCode: course.primaryCode,
-                  courseTitle: course.cleanTitle,
-                  sectionTitle: item.sectionTitle,
-                  filename: probe.resolvedFilename,
-                  relativePath: org.relativePath,
-                  kind: item.kind,
-                  status: skipMedia ? 'skipped_media' : isRevision ? 'modified' : 'new',
-                  willGenerateAllyPdf: !skipMedia && shouldQueueAllyForNewOriginal(ext, existing),
-                });
-              } catch (err) {
-                if (isFatalBatchError(err, signal)) throw err;
-                if (err instanceof SyncNetworkError) this.lastRunHadNetworkError = true;
-                progress.errorCount++;
-                progress.completedItems++;
-                registerExistingPdfAfterError(item, existing);
-              }
-              emit();
-              continue;
-            }
-
-            // Live Sync mode: check video/audio skip before downloading if already known
-            if (
-              probedFilename &&
-              isLargeMediaSkipped(
-                probedFilename,
-                probedContentLength,
-                config.skipLargeMedia,
-                config.maxMediaSizeBytes
-              )
-            ) {
+            // Check video/audio skip before downloading if already known
+            if (probedFilename && isLargeMediaSkipped(probedFilename)) {
               progress.skippedCount++;
               progress.completedItems++;
               await appendSyncLog({
@@ -2018,9 +1908,92 @@ export class SyncEngine {
               continue;
             }
 
-            // Open single-pass validated streaming download.
+            // Pre-stream adoption for items whose filename is already known (e.g. pluginfile URLs):
+            // if the destination already contains the file (user moved folder / switched destination)
+            // and no other item in this course owns that path, adopt it with zero download & zero overwrite.
+            let alreadyProbedHintPath: string | null = null;
+            if (
+              !existing &&
+              !isRevision &&
+              item.filenameHint &&
+              !isLargeMediaSkipped(item.filenameHint)
+            ) {
+              const hintOrg = organizeFor(item, item.filenameHint);
+              const deferHint = unifyItem && isPdfUnificationCandidate(item.filenameHint, item.activityName, hintOrg);
+              if (!deferHint && !courseUsedPaths.has(hintOrg.relativePath.toLowerCase())) {
+                alreadyProbedHintPath = hintOrg.relativePath.toLowerCase();
+                const existingAtDest = await probeExistingAtDestination(hintOrg.relativePath);
+                if (existingAtDest.exists) {
+                  const now = Date.now();
+                  registerCourseUsedPath(hintOrg.relativePath, {
+                    sha256: null,
+                    key: item.resourceKey,
+                    isAllyPdf: false,
+                    s3ObjectKey: null,
+                  });
+                  const { ext: hintExt } = splitFilenameExt(item.filenameHint);
+                  if (hintExt.toLowerCase() === '.pdf') {
+                    registerSectionPdf(item, hintOrg.relativePath, item.filenameHint, true);
+                  }
+                  const queueAllyForAdopted = shouldQueueAllyForNewOriginal(hintExt, undefined);
+                  const adoptedEntry: SyncJournalEntry = {
+                    resourceKey: item.resourceKey,
+                    rid: item.rid,
+                    courseId: course.id,
+                    s3ObjectKey: null,
+                    etag: null,
+                    lastModified: null,
+                    httpContentLength: null,
+                    finalFilename: item.filenameHint,
+                    relativePath: hintOrg.relativePath,
+                    sha256: null,
+                    bytesWritten: existingAtDest.bytes ?? 0,
+                    originalSynced: true,
+                    allyPdfStatus: queueAllyForAdopted ? 'pending_retry' : 'not_applicable',
+                    allyRetryCount: 0,
+                    allyRelativePath: null,
+                    allySha256: null,
+                    ...(unifyItem ? { pdfUnification: 'not_applicable' as const } : {}),
+                    syncedAt: now,
+                    lastCheckedAt: now,
+                    remoteId: existingAtDest.remoteId,
+                    source: 'live',
+                  };
+                  await putJournalEntry(adoptedEntry);
+                  if (queueAllyForAdopted) {
+                    const allyPath = deriveAllyPdfPathFromOriginal(
+                      hintOrg.relativePath,
+                      config.allyAlwaysKeepCopy,
+                      adapter.maxRelativePathLength,
+                      adapter.maxSegmentLength
+                    );
+                    if (allyPath) {
+                      allyCandidates.push({
+                        item,
+                        entry: adoptedEntry,
+                        allyPdfRelativePath: allyPath,
+                      });
+                    }
+                  }
+                  progress.skippedCount++;
+                  progress.completedItems++;
+                  await log(
+                    'info',
+                    `Adopted existing ${item.filenameHint} (already in destination; kept untouched)`,
+                    hintOrg.relativePath
+                  );
+                  emit();
+                  continue;
+                }
+              }
+            }
+
+            // Open single-pass validated streaming download (with 1-shot retry if the Moodle bridge tab
+            // disconnects mid-stream after HEAD due to user navigation).
             // `pendingSource` tracks a response body that has not been fully consumed yet; the finally
             // below cancels it on ANY early throw/continue so the connection is never leaked.
+            let bridgeStreamRetried = false;
+            streamAttemptLoop: while (true) {
             let pendingSource: StreamSource | null = null;
             try {
               const opened = await this.rateLimiter.schedule(
@@ -2053,19 +2026,12 @@ export class SyncEngine {
                   message: `Skipped ${item.activityName}: ${opened.reason}`,
                 });
                 emit();
-                continue;
+                continue sectionItemLoop;
               }
               pendingSource = opened.source;
 
               // Post-probe media skip for `/mod/resource/view.php?id=...` URLs whose extension is only known after headers
-              if (
-                isLargeMediaSkipped(
-                  opened.resolvedFilename,
-                  opened.httpContentLength,
-                  config.skipLargeMedia,
-                  config.maxMediaSizeBytes
-                )
-              ) {
+              if (isLargeMediaSkipped(opened.resolvedFilename)) {
                 await cancelStreamSource(opened.source);
                 pendingSource = null;
                 progress.skippedCount++;
@@ -2077,7 +2043,7 @@ export class SyncEngine {
                   message: `Skipped video/audio file (${opened.resolvedFilename})`,
                 });
                 emit();
-                continue;
+                continue sectionItemLoop;
               }
 
               const org = organizeFor(item, opened.resolvedFilename);
@@ -2098,7 +2064,7 @@ export class SyncEngine {
                   s3ObjectKey: opened.s3ObjectKey,
                   org,
                 });
-                continue;
+                continue sectionItemLoop;
               }
 
               const resolvedIsPdf = extOf(opened.resolvedFilename) === '.pdf';
@@ -2162,11 +2128,88 @@ export class SyncEngine {
                     s3Dup.path
                   );
                   emit();
-                  continue;
+                  continue sectionItemLoop;
                 }
               }
 
               const targetPath = pickOriginalTargetPath(org.relativePath, item, existing, isRevision);
+
+              // Post-header adoption: for `/mod/resource/view.php?id=...` items (and collision-disambiguated
+              // paths like `Notes_rid202.pdf`), check destination existence before downloading/writing the body
+              // so user-annotated or previously moved files are adopted untouched without overwriting!
+              if (
+                !existing &&
+                !isRevision &&
+                !courseUsedPaths.has(targetPath.toLowerCase()) &&
+                targetPath.toLowerCase() !== alreadyProbedHintPath
+              ) {
+                const existingAtDest = await probeExistingAtDestination(targetPath);
+                if (existingAtDest.exists) {
+                  await cancelStreamSource(opened.source);
+                  pendingSource = null;
+                  const now = Date.now();
+                  registerCourseUsedPath(targetPath, {
+                    sha256: null,
+                    key: item.resourceKey,
+                    isAllyPdf: false,
+                    s3ObjectKey: opened.s3ObjectKey,
+                  });
+                  const { ext: adoptedExt } = splitFilenameExt(opened.resolvedFilename);
+                  if (adoptedExt.toLowerCase() === '.pdf') {
+                    registerSectionPdf(item, targetPath, opened.resolvedFilename, true);
+                  }
+                  const queueAllyForAdopted = shouldQueueAllyForNewOriginal(adoptedExt, undefined);
+                  const adoptedEntry: SyncJournalEntry = {
+                    resourceKey: item.resourceKey,
+                    rid: item.rid,
+                    courseId: course.id,
+                    s3ObjectKey: opened.s3ObjectKey,
+                    etag: opened.etag,
+                    lastModified: opened.lastModified,
+                    httpContentLength: opened.httpContentLength,
+                    finalFilename: opened.resolvedFilename,
+                    relativePath: targetPath,
+                    sha256: null,
+                    bytesWritten: existingAtDest.bytes ?? 0,
+                    originalSynced: true,
+                    allyPdfStatus: queueAllyForAdopted ? 'pending_retry' : 'not_applicable',
+                    allyRetryCount: 0,
+                    allyRelativePath: null,
+                    allySha256: null,
+                    ...(unifyItem ? { pdfUnification: 'not_applicable' as const } : {}),
+                    syncedAt: now,
+                    lastCheckedAt: now,
+                    remoteId: existingAtDest.remoteId,
+                    source: 'live',
+                  };
+                  await putJournalEntry(adoptedEntry);
+                  if (queueAllyForAdopted) {
+                    const allyPath = deriveAllyPdfPathFromOriginal(
+                      targetPath,
+                      config.allyAlwaysKeepCopy,
+                      adapter.maxRelativePathLength,
+                      adapter.maxSegmentLength
+                    );
+                    if (allyPath) {
+                      allyCandidates.push({
+                        item,
+                        entry: adoptedEntry,
+                        allyPdfRelativePath: allyPath,
+                      });
+                    }
+                  }
+                  progress.skippedCount++;
+                  progress.completedItems++;
+                  await log(
+                    'info',
+                    `Adopted existing ${opened.resolvedFilename} (already in destination; kept untouched)`,
+                    targetPath
+                  );
+                  emit();
+                  continue sectionItemLoop;
+                }
+              }
+
               const dirHasExistingHashes = (courseDirHashes.get(org.directoryPath.toLowerCase())?.size ?? 0) > 0;
               const isPathCollision = !isRevision && targetPath.toLowerCase() !== org.relativePath.toLowerCase();
               const shouldCheckShaDedup =
@@ -2176,19 +2219,9 @@ export class SyncEngine {
                   opened.source.expectedBytes === undefined ||
                   opened.source.expectedBytes <= DEDUP_BUFFER_CAP);
 
-              const needCandidateCopy =
-                Boolean(org.candidateCopyRelativePath) &&
-                !(await hasCandidateCopy(org.candidateCopyRelativePath!));
-
-              // Buffer tiny homework blank templates (<= 5 MiB) or same-folder dedup candidates (<= 25 MiB)
-              // so we can verify SHA-256 before writing (and create Candidate copies with zero double-fetch).
+              // Buffer same-folder dedup candidates (<= 25 MiB) to verify SHA-256 before writing.
               let writeRes;
-              let templateBytesForCandidate: Uint8Array | null = null;
-              let candidateSkipReason: string | null = null;
               const knownDecodedBytes = opened.source.expectedBytes;
-              if (needCandidateCopy && knownDecodedBytes !== undefined && knownDecodedBytes > CANDIDATE_TEMPLATE_BUFFER_CAP) {
-                candidateSkipReason = `template is ${knownDecodedBytes} B (> ${CANDIDATE_TEMPLATE_BUFFER_CAP} B buffer cap)`;
-              }
               if (shouldCheckShaDedup && (knownDecodedBytes === undefined || knownDecodedBytes <= DEDUP_BUFFER_CAP)) {
                 const buffered = await bufferSmallStreamSource(opened.source, DEDUP_BUFFER_CAP, signal);
                 if (buffered.kind === 'buffered') {
@@ -2226,14 +2259,7 @@ export class SyncEngine {
                       hashDup.path
                     );
                     emit();
-                    continue;
-                  }
-                  if (needCandidateCopy && candidateSkipReason === null) {
-                    if (buffered.bytes.byteLength <= CANDIDATE_TEMPLATE_BUFFER_CAP) {
-                      templateBytesForCandidate = buffered.bytes;
-                    } else {
-                      candidateSkipReason = `template exceeded ${CANDIDATE_TEMPLATE_BUFFER_CAP} B buffer cap while streaming`;
-                    }
+                    continue sectionItemLoop;
                   }
                   writeRes = await adapter.writeStream(
                     targetPath,
@@ -2246,34 +2272,6 @@ export class SyncEngine {
                     signal
                   );
                 } else {
-                  if (needCandidateCopy && candidateSkipReason === null) {
-                    candidateSkipReason = `template exceeded ${CANDIDATE_TEMPLATE_BUFFER_CAP} B buffer cap while streaming`;
-                  }
-                  pendingSource = buffered.source;
-                  writeRes = await adapter.writeStream(targetPath, buffered.source, signal);
-                  pendingSource = null;
-                }
-              } else if (needCandidateCopy && candidateSkipReason === null) {
-                const buffered = await bufferSmallStreamSource(
-                  opened.source,
-                  CANDIDATE_TEMPLATE_BUFFER_CAP,
-                  signal
-                );
-                if (buffered.kind === 'buffered') {
-                  templateBytesForCandidate = buffered.bytes;
-                  pendingSource = null;
-                  writeRes = await adapter.writeStream(
-                    targetPath,
-                    {
-                      headerChunk: templateBytesForCandidate,
-                      restStream: null,
-                      expectedBytes: templateBytesForCandidate.byteLength,
-                      mimeType: opened.source.mimeType,
-                    },
-                    signal
-                  );
-                } else {
-                  candidateSkipReason = `template exceeded ${CANDIDATE_TEMPLATE_BUFFER_CAP} B buffer cap while streaming`;
                   pendingSource = buffered.source;
                   writeRes = await adapter.writeStream(targetPath, buffered.source, signal);
                   pendingSource = null;
@@ -2295,10 +2293,6 @@ export class SyncEngine {
                 registerSectionPdf(item, targetPath, opened.resolvedFilename, true);
               }
 
-              // Persist the journal entry IMMEDIATELY after the original is written so a later
-              // Candidate-copy failure can never orphan the original (and force a re-download).
-              // Unify mode: no Ally copy for kept-original files (templates), except refreshing a legacy
-              // entry that already had one.
               const queueAlly = shouldQueueAllyForNewOriginal(ext, existing);
               const newEntry: SyncJournalEntry = {
                 resourceKey: item.resourceKey,
@@ -2325,66 +2319,6 @@ export class SyncEngine {
               };
               await putJournalEntry(newEntry);
 
-              // Create-once Candidate Number anonymous submission copy (NEVER overwrites!). Best-effort:
-              // failures are logged & counted but never undo the already-journaled original.
-              if (org.candidateCopyRelativePath && templateBytesForCandidate) {
-                try {
-                  const candRes = await adapter.createIfNotExistsStream(
-                    org.candidateCopyRelativePath,
-                    {
-                      headerChunk: templateBytesForCandidate,
-                      restStream: null,
-                      expectedBytes: templateBytesForCandidate.byteLength,
-                      mimeType: opened.source.mimeType,
-                    },
-                    signal
-                  );
-                  await recordCandidateCopy({
-                    relativePath: org.candidateCopyRelativePath,
-                    sourceResourceKey: item.resourceKey,
-                    candidateNumber: config.candidateNumber.trim(),
-                    createdAt: Date.now(),
-                  });
-                  if (!candRes.skippedExisting) {
-                    recordCourseFile(org.candidateCopyRelativePath);
-                    progress.recentFiles = [
-                      {
-                        path: org.candidateCopyRelativePath,
-                        bytes: candRes.bytesWritten,
-                        kind: 'candidate_copy' as const,
-                        timestamp: Date.now(),
-                      },
-                      ...progress.recentFiles,
-                    ].slice(0, 10);
-                  }
-                } catch (candErr) {
-                  if (isFatalBatchError(candErr, signal)) throw candErr;
-                  if (candErr instanceof SyncNetworkError) this.lastRunHadNetworkError = true;
-                  progress.errorCount++;
-                  await appendSyncLog({
-                    timestamp: Date.now(),
-                    level: 'warn',
-                    courseCode: course.primaryCode,
-                    message: `Failed creating Candidate copy ${org.candidateCopyRelativePath} (original ${targetPath} was synced)`,
-                    detail: candErr instanceof Error ? candErr.message : String(candErr),
-                  });
-                }
-              } else if (org.candidateCopyRelativePath && candidateSkipReason) {
-                await appendSyncLog({
-                  timestamp: Date.now(),
-                  level: 'warn',
-                  courseCode: course.primaryCode,
-                  message: `Skipped Candidate copy ${org.candidateCopyRelativePath}: ${candidateSkipReason}`,
-                });
-              } else if (isRevision && org.candidateCopyRelativePath) {
-                await appendSyncLog({
-                  timestamp: Date.now(),
-                  level: 'info',
-                  courseCode: course.primaryCode,
-                  message: `Upstream template updated; preserved existing ${org.candidateCopyRelativePath} untouched`,
-                });
-              }
-
               if (queueAlly) {
                 const allyPath = deriveAllyPdfPathFromOriginal(
                   targetPath,
@@ -2404,12 +2338,25 @@ export class SyncEngine {
               if (isRevision) progress.updatedFilesCount++;
               else progress.newFilesCount++;
               progress.bytesDownloaded += writeRes.bytesWritten;
-              pushRecent(targetPath, writeRes.bytesWritten, 'original');
+              pushRecent(targetPath, writeRes.bytesWritten, 'original', writeRes.remoteId);
               progress.completedItems++;
               emit();
+              break streamAttemptLoop;
             } catch (err) {
+              if (
+                err instanceof BridgeTabDisconnectedError &&
+                !bridgeStreamRetried &&
+                !signal?.aborted
+              ) {
+                bridgeStreamRetried = true;
+                if (pendingSource) {
+                  await cancelStreamSource(pendingSource);
+                  pendingSource = null;
+                }
+                continue streamAttemptLoop;
+              }
               if (isFatalBatchError(err, signal)) throw err;
-              if (err instanceof SyncNetworkError) this.lastRunHadNetworkError = true;
+              if (isTransientSyncNetworkError(err)) this.lastRunHadNetworkError = true;
               progress.errorCount++;
               progress.completedItems++;
               registerExistingPdfAfterError(item, existing);
@@ -2421,8 +2368,10 @@ export class SyncEngine {
                 detail: err instanceof Error ? err.message : String(err),
               });
               emit();
+              break streamAttemptLoop;
             } finally {
               if (pendingSource) await cancelStreamSource(pendingSource);
+            }
             }
           }
 
@@ -2458,6 +2407,7 @@ export class SyncEngine {
               if (res.removed) {
                 removed.add(t.path);
                 unregisterCourseUsedPath(t.path);
+                removeCourseFile(t.path);
               } else {
                 failures.push(`${res.reason ?? 'not removed'} (${t.path})`);
               }
@@ -2583,6 +2533,53 @@ export class SyncEngine {
               const s3Dup = findSameDirS3Dup(pdfDir, d.s3ObjectKey, item.resourceKey);
               if (s3Dup) {
                 await unifyWithNativePdf(d);
+                return;
+              }
+            }
+
+            // Adopt pre-existing PDF at destination (natural or collision-disambiguated path) with zero Ally call & zero overwrite.
+            const candidatePdfPath = pickPdfTargetPath(pdfBase, item.resourceKey, item.rid);
+            if (!existing && !isRevision && !courseUsedPaths.has(candidatePdfPath.toLowerCase())) {
+              const existingPdfProbe = await probeExistingAtDestination(candidatePdfPath);
+              if (existingPdfProbe.exists) {
+                const now = Date.now();
+                registerCourseUsedPath(candidatePdfPath, {
+                  sha256: null,
+                  key: item.resourceKey,
+                  isAllyPdf: true,
+                  s3ObjectKey: d.s3ObjectKey,
+                });
+                await putJournalEntry({
+                  resourceKey: item.resourceKey,
+                  rid: item.rid,
+                  courseId: course.id,
+                  s3ObjectKey: d.s3ObjectKey,
+                  etag: d.etag,
+                  lastModified: d.lastModified,
+                  httpContentLength: d.httpContentLength,
+                  finalFilename: d.resolvedFilename,
+                  relativePath: candidatePdfPath,
+                  sha256: null,
+                  bytesWritten: existingPdfProbe.bytes ?? 0,
+                  originalSynced: true,
+                  allyPdfStatus: 'synced',
+                  allyRetryCount: 0,
+                  allyRelativePath: candidatePdfPath,
+                  allySha256: null,
+                  allyRemoteId: existingPdfProbe.remoteId ?? null,
+                  allyBytesWritten: existingPdfProbe.bytes ?? null,
+                  pdfUnification: 'unified_by_ally_pdf',
+                  syncedAt: now,
+                  lastCheckedAt: now,
+                  remoteId: existingPdfProbe.remoteId,
+                  source: 'live',
+                });
+                progress.skippedCount++;
+                await log(
+                  'info',
+                  `Adopted existing PDF for ${d.resolvedFilename} (already in destination; kept untouched)`,
+                  candidatePdfPath
+                );
                 return;
               }
             }
@@ -2715,6 +2712,7 @@ export class SyncEngine {
                       : { removed: false, reason: 'not a temporary copy' };
                   if (res.removed) {
                     unregisterCourseUsedPath(oldOriginal.relativePath);
+                    removeCourseFile(oldOriginal.relativePath);
                     await putJournalEntry(unified);
                   } else {
                     await logReplaceBlocked(res.reason, oldOriginal.relativePath);
@@ -2726,7 +2724,7 @@ export class SyncEngine {
                 else progress.newFilesCount++;
                 progress.allyPdfsCount++;
                 progress.bytesDownloaded += w.bytesWritten;
-                pushRecent(pdfPath, w.bytesWritten, 'ally_pdf');
+                pushRecent(pdfPath, w.bytesWritten, 'ally_pdf', w.remoteId);
                 await log('info', `Saved ${d.resolvedFilename} as PDF only (Ally)`);
               } finally {
                 if (pending) await cancelStreamSource(pending);
@@ -2772,6 +2770,50 @@ export class SyncEngine {
               const org =
                 opened.resolvedFilename === d.resolvedFilename ? d.org : organizeFor(item, opened.resolvedFilename);
               const targetPath = pickOriginalTargetPath(org.relativePath, item, existing, isRevision);
+              if (!existing && !isRevision && !courseUsedPaths.has(targetPath.toLowerCase())) {
+                const existingOrigProbe = await probeExistingAtDestination(targetPath);
+                if (existingOrigProbe.exists) {
+                  await cancelStreamSource(opened.source);
+                  pending = null;
+                  const now = Date.now();
+                  registerCourseUsedPath(targetPath, {
+                    sha256: null,
+                    key: item.resourceKey,
+                    isAllyPdf: false,
+                    s3ObjectKey: opened.s3ObjectKey,
+                  });
+                  await putJournalEntry({
+                    resourceKey: item.resourceKey,
+                    rid: item.rid,
+                    courseId: course.id,
+                    s3ObjectKey: opened.s3ObjectKey,
+                    etag: opened.etag,
+                    lastModified: opened.lastModified,
+                    httpContentLength: opened.httpContentLength,
+                    finalFilename: opened.resolvedFilename,
+                    relativePath: targetPath,
+                    sha256: null,
+                    bytesWritten: existingOrigProbe.bytes ?? 0,
+                    originalSynced: true,
+                    allyPdfStatus: 'not_applicable',
+                    allyRetryCount: 0,
+                    allyRelativePath: null,
+                    allySha256: null,
+                    pdfUnification: 'original_kept_permanent',
+                    syncedAt: now,
+                    lastCheckedAt: now,
+                    remoteId: existingOrigProbe.remoteId,
+                    source: 'live',
+                  });
+                  progress.skippedCount++;
+                  await log(
+                    'info',
+                    `Adopted existing ${opened.resolvedFilename} (already in destination; kept untouched)`,
+                    targetPath
+                  );
+                  return;
+                }
+              }
               const dirHasHashes = (courseDirHashes.get(org.directoryPath.toLowerCase())?.size ?? 0) > 0;
               let sourceToWrite: StreamSource = opened.source;
               if (
@@ -2882,7 +2924,7 @@ export class SyncEngine {
               if (isRevision) progress.updatedFilesCount++;
               else progress.newFilesCount++;
               progress.bytesDownloaded += w.bytesWritten;
-              pushRecent(targetPath, w.bytesWritten, 'original');
+              pushRecent(targetPath, w.bytesWritten, 'original', w.remoteId);
               await log(
                 'info',
                 transient
@@ -2899,31 +2941,24 @@ export class SyncEngine {
             if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
             const nativeMatch = hasSameContentPdf(d.item, d.resolvedFilename);
 
-            if (mode === 'scan') {
-              progress.completedItems++;
-              if (nativeMatch) progress.skippedCount++;
-              progress.scanPreview?.push({
-                courseCode: course.primaryCode,
-                courseTitle: course.cleanTitle,
-                sectionTitle: d.item.sectionTitle,
-                filename: d.resolvedFilename,
-                relativePath: nativeMatch ? '' : (d.org.allyPdfRelativePath ?? d.org.relativePath),
-                kind: d.item.kind,
-                status: nativeMatch ? 'unified_pdf' : d.isRevision ? 'modified' : 'new',
-                willGenerateAllyPdf: !nativeMatch,
-              });
-              emit();
-              continue;
-            }
-
             progress.currentStep = `${course.primaryCode}: ${d.item.activityName.slice(0, 48)}`;
             emit();
             try {
               if (nativeMatch) await unifyWithNativePdf(d);
-              else await unifyViaAllyFirst(d);
+              else {
+                try {
+                  await unifyViaAllyFirst(d);
+                } catch (firstErr) {
+                  if (firstErr instanceof BridgeTabDisconnectedError && !signal?.aborted) {
+                    await unifyViaAllyFirst(d);
+                  } else {
+                    throw firstErr;
+                  }
+                }
+              }
             } catch (err) {
               if (isFatalBatchError(err, signal)) throw err;
-              if (err instanceof SyncNetworkError) this.lastRunHadNetworkError = true;
+              if (isTransientSyncNetworkError(err)) this.lastRunHadNetworkError = true;
               progress.errorCount++;
               await appendSyncLog({
                 timestamp: Date.now(),
@@ -2939,24 +2974,22 @@ export class SyncEngine {
           }
 
           // Lecturer PDF uploaded after we stored the Office file (or its Ally PDF): keep only the lecturer PDF
-          if (mode === 'sync') {
-            for (const { item, entry } of replaceableExisting) {
-              if (!hasSameContentPdf(item, entry.finalFilename)) continue;
-              const queued = allyCandidates.findIndex((c) => c.entry.resourceKey === entry.resourceKey);
-              if (queued >= 0) allyCandidates.splice(queued, 1);
-              try {
-                await replaceWithNativePdf(entry);
-              } catch (err) {
-                if (isFatalBatchError(err, signal)) throw err;
-                if (err instanceof SyncNetworkError) this.lastRunHadNetworkError = true;
-                progress.errorCount++;
-                await log('warn', `Failed replacing ${entry.finalFilename} with the lecturer PDF`, err instanceof Error ? err.message : String(err));
-              }
+          for (const { item, entry } of replaceableExisting) {
+            if (!hasSameContentPdf(item, entry.finalFilename)) continue;
+            const queued = allyCandidates.findIndex((c) => c.entry.resourceKey === entry.resourceKey);
+            if (queued >= 0) allyCandidates.splice(queued, 1);
+            try {
+              await replaceWithNativePdf(entry);
+            } catch (err) {
+              if (isFatalBatchError(err, signal)) throw err;
+              if (isTransientSyncNetworkError(err)) this.lastRunHadNetworkError = true;
+              progress.errorCount++;
+              await log('warn', `Failed replacing ${entry.finalFilename} with the lecturer PDF`, err instanceof Error ? err.message : String(err));
             }
           }
 
           // --- PHASE B: Blackboard Ally Tagged PDFs (strictly after all directory native PDFs are known) ---
-          if (mode === 'sync' && config.allyEnabled && allyCandidates.length > 0) {
+          if (config.allyEnabled && allyCandidates.length > 0) {
             for (const cand of allyCandidates) {
               if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
 
@@ -2985,6 +3018,38 @@ export class SyncEngine {
                 if (cand.entry.bytesWritten > ALLY_MAX_FILE_BYTES) {
                   await putAllyFailure(cand.entry, 'unsupported_too_large', cand.entry.allyRetryCount);
                   continue;
+                }
+
+                // Adopt pre-existing Ally PDF at destination (e.g. keep_both after switching destination) without overwriting
+                if (
+                  !cand.entry.allyRelativePath &&
+                  cand.entry.pdfUnification !== 'pdf_pending' &&
+                  !courseUsedPaths.has(cand.allyPdfRelativePath.toLowerCase())
+                ) {
+                  const existingAllyProbe = await probeExistingAtDestination(cand.allyPdfRelativePath);
+                  if (existingAllyProbe.exists) {
+                    registerCourseUsedPath(cand.allyPdfRelativePath, {
+                      sha256: null,
+                      key: `${cand.entry.resourceKey}:ally`,
+                      isAllyPdf: true,
+                      s3ObjectKey: null,
+                    });
+                    await putJournalEntry({
+                      ...cand.entry,
+                      allyPdfStatus: 'synced',
+                      allyRetryCount: 0,
+                      allyRelativePath: cand.allyPdfRelativePath,
+                      allySha256: null,
+                      allyRemoteId: existingAllyProbe.remoteId ?? null,
+                      allyBytesWritten: existingAllyProbe.bytes ?? null,
+                    });
+                    await log(
+                      'info',
+                      `Adopted existing Ally PDF for ${cand.entry.finalFilename} (already in destination; kept untouched)`,
+                      cand.allyPdfRelativePath
+                    );
+                    continue;
+                  }
                 }
 
                 const contentHash = resolveAllyContentHash(allyCtx, {
@@ -3131,6 +3196,7 @@ export class SyncEngine {
                         );
                         if (del.removed) {
                           unregisterCourseUsedPath(cand.entry.relativePath);
+                          removeCourseFile(cand.entry.relativePath);
                           nextRelPath = '';
                           nextBytes = 0;
                           nextRemoteId = undefined;
@@ -3198,20 +3264,21 @@ export class SyncEngine {
 
                 progress.allyPdfsCount++;
                 progress.bytesDownloaded += pdfWrite.bytesWritten;
-                recordCourseFile(allyTargetPath);
+                recordCourseFile(allyTargetPath, pdfWrite.remoteId);
                 progress.recentFiles = [
                   {
                     path: allyTargetPath,
                     bytes: pdfWrite.bytesWritten,
                     kind: 'ally_pdf' as const,
                     timestamp: Date.now(),
+                    ...(pdfWrite.remoteId ? { remoteId: pdfWrite.remoteId } : {}),
                   },
                   ...progress.recentFiles,
                 ].slice(0, 10);
                 emit();
               } catch (err) {
                 if (isFatalBatchError(err, signal)) throw err;
-                if (err instanceof SyncNetworkError) this.lastRunHadNetworkError = true;
+                if (isTransientSyncNetworkError(err)) this.lastRunHadNetworkError = true;
                 const nextRetry = cand.entry.allyRetryCount + 1;
                 await putAllyFailure(
                   cand.entry,
@@ -3236,90 +3303,45 @@ export class SyncEngine {
           await flushPins(sectionsCompleted);
         }
 
-        // Dirty-hash-gated per-course INDEX.md (when enabled or UCL Strict preset active)
-        if (mode === 'sync' && (config.generateIndexMd || config.namingPreset === 'ucl_strict')) {
-          try {
-            const courseEntries = await getJournalByCourse(course.id);
-            const idxDoc = buildCourseIndexMarkdown(course, rootFolder, courseEntries, {
-              academicYear: resolveKnownAcademicYear(course, updatedPrefs[course.id]),
-            });
-            await writeIndexIfDirty(idxDoc.relativePath, idxDoc.content, idxDoc.inventoryHash);
-          } catch (err) {
-            await handleIndexWriteError(err, `INDEX.md for ${course.primaryCode}`, course.primaryCode);
-          }
-        }
-
         // Record clean per-course summary for the Popup (1 row per synced course + files for expandable dropdown)
-        if (mode === 'sync') {
-          const courseDelta = Math.max(0, progress.newFilesCount + progress.updatedFilesCount - courseStartCount);
-          const effectiveNew = courseDelta > 0 ? courseDelta : courseFiles.length;
-          progress.courseSummaries = [
-            ...(progress.courseSummaries ?? []),
-            {
-              courseId: course.id,
-              courseCode: course.primaryCode,
-              courseTitle: course.cleanTitle,
-              newFilesCount: effectiveNew,
-              files: courseFiles,
-            },
-          ];
-          emit();
-        }
+        const courseDelta = Math.max(0, progress.newFilesCount + progress.updatedFilesCount - courseStartCount);
+        const effectiveNew = courseDelta > 0 ? courseDelta : courseFileRefs.length;
+        progress.courseSummaries = [
+          ...(progress.courseSummaries ?? []),
+          {
+            courseId: course.id,
+            courseCode: course.primaryCode,
+            courseTitle: course.cleanTitle,
+            newFilesCount: effectiveNew,
+            files: courseFileRefs.map((f) => f.path),
+            fileRefs: [...courseFileRefs],
+            ...(courseRemovedFiles.length > 0 ? { removedFiles: [...courseRemovedFiles] } : {}),
+          },
+        ];
+        emit();
       }
 
-      // Dirty-hash-gated Master INDEX.md & SHA-256 Manifest across ALL active courses
-      if (mode === 'sync' && (config.generateIndexMd || config.namingPreset === 'ucl_strict')) {
-        let master: ReturnType<typeof buildMasterIndexAndManifest> | null = null;
-        try {
-          const allEntries = await getAllJournalEntries();
-          master = buildMasterIndexAndManifest(allActiveCoursePlans, allEntries);
-        } catch (err) {
-          await handleIndexWriteError(err, 'Master INDEX.md / manifest');
-        }
-        if (master) {
-          const { masterIndex, masterManifest } = master;
-          try {
-            await writeIndexIfDirty(masterIndex.relativePath, masterIndex.content, masterIndex.inventoryHash);
-          } catch (err) {
-            await handleIndexWriteError(err, masterIndex.relativePath);
-          }
-          try {
-            await writeIndexIfDirty(
-              masterManifest.relativePath,
-              masterManifest.content,
-              masterManifest.inventoryHash
-            );
-          } catch (err) {
-            await handleIndexWriteError(err, masterManifest.relativePath);
-          }
-        }
-      }
-
-      progress.status =
-        progress.errorCount > 0
-          ? 'partial_error'
-          : mode === 'scan'
-            ? 'idle'
-            : 'up_to_date';
+      progress.status = progress.errorCount > 0 ? 'partial_error' : 'up_to_date';
       progress.currentCourse = null;
       progress.currentStep =
-        mode === 'scan'
-          ? 'Scan preview complete'
-          : progress.errorCount > 0
-            ? `Sync finished with ${progress.errorCount} error(s)`
-            : 'Sync complete';
+        progress.errorCount > 0
+          ? `Sync finished with ${progress.errorCount} error(s)`
+          : 'Sync complete';
       progress.finishedAt = Date.now();
-      if (mode === 'sync' && progress.errorCount === 0) {
+      // Advance lastSuccessAt on clean runs OR non-network partial_error runs where items were synced/checked
+      // so a single broken lecturer 404 link never freezes Last Synced forever.
+      const madeCleanProgress =
+        progress.errorCount === 0 ||
+        (!this.lastRunHadNetworkError &&
+          progress.newFilesCount + progress.updatedFilesCount + progress.skippedCount > 0);
+      if (madeCleanProgress) {
         progress.lastSuccessAt = progress.finishedAt;
       }
 
       await appendSyncLog({
         timestamp: Date.now(),
         level: progress.errorCount > 0 ? 'warn' : 'success',
-        message:
-          mode === 'scan'
-            ? `Scan complete: ${progress.scanPreview?.filter((i) => i.status === 'new' || i.status === 'modified').length ?? 0} new/updated items found`
-            : `Sync complete: ${progress.newFilesCount} new, ${progress.updatedFilesCount} updated, ${progress.allyPdfsCount} Ally PDFs${progress.errorCount > 0 ? `, ${progress.errorCount} errors` : ''}`,
+        message: `Sync complete: ${progress.newFilesCount} new, ${progress.updatedFilesCount} updated, ${progress.allyPdfsCount} Ally PDFs${progress.errorCount > 0 ? `, ${progress.errorCount} errors` : ''}`,
       });
       emit();
       return progress;
@@ -3339,9 +3361,7 @@ export class SyncEngine {
       }
       throw err;
     } finally {
-      if (mode === 'sync') {
-        await adapter.endBatch?.();
-      }
+      await adapter.endBatch?.();
     }
   }
 }

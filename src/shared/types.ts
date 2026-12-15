@@ -1,20 +1,11 @@
 export type DestinationMode = 'downloads' | 'local_fsaa' | 'google_drive';
 
-export type NamingPreset = 'clean_mirror' | 'ucl_strict' | 'smart_hierarchy';
-
 /**
  * How Office lecture files (.pptx/.docx) relate to PDFs.
  * - `pdf_unified`: same content is kept as exactly ONE PDF (lecturer PDF > Ally PDF > original as last resort).
- * - `keep_both`: original + Ally `_Ally.pdf` copy (legacy `allyAlwaysKeepCopy: true`).
- * - `originals_only`: no Ally conversion; every Moodle file is saved as uploaded.
+ * - `keep_both`: original + Ally `_Ally.pdf` copy.
  */
-export type FileFormatMode = 'pdf_unified' | 'keep_both' | 'originals_only';
-
-/** `smart_hierarchy` L1 grouping: academic year only, or academic year + term. */
-export type YearGrouping = 'academic_year' | 'year_and_term';
-
-/** `smart_hierarchy` layout inside `03 Readings/`. */
-export type ReadingsLayout = 'by_week' | 'flat_tagged';
+export type FileFormatMode = 'pdf_unified' | 'keep_both';
 
 export type CourseTerm = 'term_1' | 'term_2' | 'term_3' | 'full_year';
 
@@ -45,7 +36,6 @@ export type AllyPdfStatus =
 export type SyncStatusCode =
   | 'idle'
   | 'running'
-  | 'scanning'
   | 'needs_login'
   | 'needs_verification'
   | 'needs_action' // Moodle policy acceptance / MFA / interstitial page needs the user in a real tab
@@ -67,16 +57,11 @@ export interface CoursePreference {
   courseId: number;
   /** Omitted when the user never explicitly toggled this course (follows `course.isInProgress`). */
   enabled?: boolean;
-  categoryOverride?: CourseCategoryType;
-  customFolderName?: string;
-  assignedFolderName?: string;
-  /** smart_hierarchy: pinned L1/L2 course root so later title typos or catalog changes never split a folder. */
+  /** Pinned L1/L2 course root so later title typos or catalog changes never split a folder. */
   pinnedSmartRoot?: string;
-  /** smart_hierarchy: manual term (null = auto-detect). */
-  termOverride?: CourseTerm | null;
-  /** smart_hierarchy: manual academic year in `YY/YY` form (null = auto-detect). */
+  /** Pinned academic year in `YY/YY` form (null = auto-detect). */
   academicYearOverride?: string | null;
-  /** smart_hierarchy: section key (`id:<moodleSectionId>` or legacy section number) -> pinned folder name. */
+  /** Section key (`id:<moodleSectionId>` or legacy section number) -> pinned folder name. */
   sectionFolderNames?: Record<string, string>;
 }
 
@@ -141,25 +126,17 @@ export interface SyncConfig {
   notificationsEnabled: boolean;
   revisionCheckWindow: RevisionCheckWindow;
 
-  namingPreset: NamingPreset;
-  generateIndexMd: boolean;
   /** Source of truth for PPT/PDF handling. `allyEnabled`/`allyAlwaysKeepCopy` are derived from it. */
   fileFormatMode: FileFormatMode;
-  /** Clean up inconsistent lecturer file names (clean_mirror & smart_hierarchy; ucl_strict has its own scheme). */
-  normalizeFilenames: boolean;
-  yearGrouping: YearGrouping;
-  readingsLayout: ReadingsLayout;
   allyEnabled: boolean;
   allyAlwaysKeepCopy: boolean;
-  candidateNumber: string;
   includeAssignmentFeedback: boolean;
-  exportPagesAndBooks: boolean;
-  maxMediaSizeBytes: number; // default 100 MiB
-  skipLargeMedia: boolean;
 
   courseSelectionConfirmed: boolean;
   /** Persisted first-run popup wizard step (1-4) so reopening after Moodle login/folder pick resumes cleanly. */
   onboardingStep?: 1 | 2 | 3 | 4;
+  /** Persisted first-run popup wizard draft course selection (Steps 3-4) before final confirmation. */
+  onboardingSelectedCourseIds?: number[];
   coursePreferences: Record<number, CoursePreference>;
   discoveredCourses: DiscoveredCourse[];
   lastCourseDiscoveryAt: number | null;
@@ -226,21 +203,9 @@ export interface SyncJournalEntry {
   syncedAt: number;
   lastCheckedAt: number;
   remoteId?: string;
-  source: 'live' | 'legacy_import';
-}
-
-export interface CandidateCopyRecord {
-  relativePath: string;
-  sourceResourceKey: string;
-  candidateNumber: string;
-  createdAt: number;
-}
-
-export interface IndexHashRecord {
-  path: string;
-  contentHash: string;
-  remoteId?: string;
-  updatedAt: number;
+  /** Destination namespace owning this entry (absent on pre-v0.2.5 legacy entries). */
+  destinationKey?: string;
+  source: 'live';
 }
 
 export interface SyncLogEntry {
@@ -252,15 +217,9 @@ export interface SyncLogEntry {
   detail?: string;
 }
 
-export interface ScanPreviewItem {
-  courseCode: string;
-  courseTitle: string;
-  sectionTitle: string;
-  filename: string;
-  relativePath: string;
-  kind: MoodleItemKind;
-  status: 'new' | 'modified' | 'exists' | 'skipped_media' | 'locked' | 'ally_pending' | 'unified_pdf';
-  willGenerateAllyPdf: boolean;
+export interface SyncedFileRef {
+  path: string;
+  remoteId?: string;
 }
 
 export interface CourseSyncSummary {
@@ -268,13 +227,37 @@ export interface CourseSyncSummary {
   courseCode: string;
   courseTitle: string;
   newFilesCount: number;
-  /** Relative paths of files written for this course in the latest run (capped for compact session storage). */
+  /** Relative paths of files written for this course (kept for compact storage & backward compatibility). */
   files?: string[];
+  /** Detailed file refs (`path` + destination `remoteId`) for 1-click open/reveal in Popup. */
+  fileRefs?: SyncedFileRef[];
+  /** Relative paths removed & replaced during this run (e.g. temporary original swapped for Ally PDF). */
+  removedFiles?: string[];
+}
+
+export interface PersistedDailySummary {
+  dayKey: string;
+  destinationKey: string;
+  updatedAt: number;
+  lastSuccessAt: number | null;
+  newFilesCount: number;
+  updatedFilesCount: number;
+  allyPdfsCount: number;
+  courseSummaries: CourseSyncSummary[];
+  recentFiles: SyncProgressState['recentFiles'];
+}
+
+export interface UiOpenFileResponse {
+  ok: boolean;
+  action?: 'shown_in_folder' | 'opened_drive_file' | 'opened_drive_folder' | 'fsaa_local_only';
+  message?: string;
+  error?: string;
+  displayPath?: string;
 }
 
 export interface SyncProgressState {
   status: SyncStatusCode;
-  mode: 'sync' | 'scan' | 'discover' | null;
+  mode: 'sync' | 'discover' | null;
   startedAt: number | null;
   finishedAt: number | null;
   lastSuccessAt: number | null;
@@ -291,13 +274,13 @@ export interface SyncProgressState {
   recentFiles: Array<{
     path: string;
     bytes: number;
-    kind: 'original' | 'ally_pdf' | 'candidate_copy' | 'index';
+    kind: 'original' | 'ally_pdf';
     timestamp: number;
+    remoteId?: string;
   }>;
   courseSummaries?: CourseSyncSummary[];
   authUrl?: string | null;
   errorMessage?: string | null;
-  scanPreview?: ScanPreviewItem[] | null;
   /** Per-run id of the offscreen run that last wrote this state (guards late progress updates). */
   runId?: string | null;
 }
@@ -353,13 +336,8 @@ export type SwRpcRequest =
       opfsTempName: string | null;
     }
   | { type: 'RPC_SEARCH_DOWNLOAD'; downloadId: number }
-  /** Deletes a file this extension downloaded (PDF unification). Answered with `{ ok, removed }`. */
-  | {
-      type: 'RPC_REMOVE_DOWNLOAD';
-      downloadId: number;
-      /** `<rootSubfolder>/<relativePath>`; the SW refuses unless the item's absolute filename ends with it. */
-      expectedPathSuffix: string;
-    }
+  | { type: 'RPC_FIND_DOWNLOAD_BY_PATH'; expectedPathSuffix: string }
+  | { type: 'RPC_LIST_DOWNLOADS_FOR_SUBFOLDER'; rootSubfolder: string }
   | { type: 'RPC_GOOGLE_GET_TOKEN'; interactive: boolean }
   | { type: 'RPC_GOOGLE_INVALIDATE_TOKEN'; token: string }
   | { type: 'RPC_ENSURE_MOODLE_BRIDGE'; bridgeId: string }
@@ -372,10 +350,11 @@ export type SwRpcRequest =
   | { type: 'RPC_NOTIFY_DRIVE_AUTH_EXPIRED'; runId?: string }
   | { type: 'RPC_NOTIFY_DISK_FULL'; detail?: string; runId?: string }
   | { type: 'RPC_DISCOVERY_FINISHED'; progress: Partial<SyncProgressState>; runId?: string }
-  | { type: 'RPC_SYNC_FINISHED'; result: SyncProgressState; hadNetworkError: boolean; runId?: string };
+  | { type: 'RPC_SYNC_FINISHED'; result: SyncProgressState; hadNetworkError: boolean; runId?: string }
+  | { type: 'MOODLE_SESSION_READY' };
 
 export type OffscreenCommand =
-  | { type: 'OFFSCREEN_START_SYNC'; mode: 'sync' | 'scan'; courseIds?: number[]; forceVerify?: boolean; forceRebuildIndex?: boolean }
+  | { type: 'OFFSCREEN_START_SYNC'; mode?: 'sync'; courseIds?: number[]; forceVerify?: boolean }
   | { type: 'OFFSCREEN_DISCOVER_COURSES' }
   | { type: 'OFFSCREEN_CANCEL_SYNC' }
   /** Answered with {@link OffscreenSyncActiveResponse} via navigator.locks.query(). */
@@ -410,7 +389,8 @@ export type UiToSwMessage =
   | { type: 'UI_GET_STATE' }
   | { type: 'UI_ACK_BADGE' }
   | { type: 'UI_OPEN_DESTINATION' }
-  | { type: 'UI_TRIGGER_SYNC'; mode: 'sync' | 'scan'; courseIds?: number[]; forceVerify?: boolean; forceRebuildIndex?: boolean }
+  | { type: 'UI_OPEN_FILE'; path: string; remoteId?: string }
+  | { type: 'UI_TRIGGER_SYNC'; mode?: 'sync'; courseIds?: number[]; forceVerify?: boolean }
   | { type: 'UI_DISCOVER_COURSES' }
   | { type: 'UI_CANCEL_SYNC' }
   | { type: 'UI_SAVE_CONFIG'; patch: Partial<SyncConfig> }

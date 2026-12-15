@@ -63,13 +63,6 @@ class MockMemAdapter implements StorageAdapter {
     this.writes.push(relativePath);
     return { path: relativePath, bytesWritten, sha256 };
   }
-  async createIfNotExistsStream(relativePath: string, source: StreamSource): Promise<WriteResult> {
-    if (this.files.has(relativePath)) {
-      await source.restStream?.cancel().catch(() => {});
-      return { path: relativePath, bytesWritten: 0, sha256: '', skippedExisting: true };
-    }
-    return this.writeStream(relativePath, source);
-  }
   async writeText(relativePath: string, content: string): Promise<WriteResult> {
     const bytes = new TextEncoder().encode(content);
     this.files.set(relativePath, bytes);
@@ -401,8 +394,7 @@ describe('Hardening regressions — daily append-only reliability & P0/P1 fixes'
     const engine = new SyncEngine({
       config: {
         ...DEFAULT_CONFIG,
-        namingPreset: 'ucl_strict',
-        generateIndexMd: true,
+        courseSelectionConfirmed: true,
         allyEnabled: false,
         discoveredCourses: courses,
         lastCourseDiscoveryAt: Date.now(),
@@ -412,15 +404,12 @@ describe('Hardening regressions — daily append-only reliability & P0/P1 fixes'
       rateLimiter: new RateLimiter(2, 0, 0),
     });
 
-    // Single-course sync on course 102 MUST keep 02_STAT0002_Second and keep COMP0001 in Master INDEX.md!
+    // Single-course sync on course 102 MUST plan its canonical Smart Hierarchy folder cleanly!
     const res = await engine.run({ mode: 'sync', courseIds: [102] });
     expect(res.status).toBe('up_to_date');
-    expect(adapter.writes.some((p) => p.startsWith('02_STAT0002_Second/'))).toBe(true);
-    const masterMd = new TextDecoder().decode(adapter.files.get('INDEX.md')!);
-    expect(masterMd).toContain('01_COMP0001_First');
-    expect(masterMd).toContain('02_STAT0002_Second');
+    expect(adapter.writes.some((p) => p.includes('STAT0002 - Second/'))).toBe(true);
 
-    // categoryOverride='support' must NOT insert 02_Lectures/
+    // effectiveCategory='support' must NOT insert 01 Lectures/
     const item: DiscoveredItem = {
       resourceKey: 'rid:1',
       rid: '1',
@@ -436,17 +425,15 @@ describe('Hardening regressions — daily append-only reliability & P0/P1 fixes'
     };
     const org = organizeItemPath({
       course: courses[0],
-      courseRootFolder: '90_Support_and_Handbooks/01_First',
+      courseRootFolder: '99 Department & Hubs/First',
       item,
       resolvedFilename: 'Handbook.pdf',
-      preset: 'ucl_strict',
-      candidateNumber: '',
       allyAlwaysKeepCopy: false,
       maxRelativePathLength: 130,
       maxSegmentLength: 65,
       effectiveCategory: 'support',
     });
-    expect(org.relativePath).not.toContain('/02_Lectures/');
+    expect(org.relativePath).not.toContain('/01 Lectures/');
   });
 
   it('prevents Drive HTTP 308 without Range from advancing offset and detects trashed root folder in checkReady', async () => {
@@ -541,7 +528,7 @@ describe('Hardening regressions — daily append-only reliability & P0/P1 fixes'
           round === 1
             ? [{ id: 100, name: 'Lec', module: 'resource', url: 'https://moodle.ucl.ac.uk/mod/resource/view.php?id=100', visible: true }]
             : [
-                { id: 200, name: 'Lec New', module: 'resource', url: 'https://moodle.ucl.ac.uk/mod/resource/view.php?id=200', visible: true },
+                { id: 200, name: 'Lec', module: 'resource', url: 'https://moodle.ucl.ac.uk/mod/resource/view.php?id=200', visible: true },
                 { id: 100, name: 'Lec', module: 'resource', url: 'https://moodle.ucl.ac.uk/mod/resource/view.php?id=100', visible: true },
                 { id: 300, name: 'Transient Fail', module: 'resource', url: 'https://moodle.ucl.ac.uk/mod/resource/view.php?id=300', visible: true },
               ];
@@ -570,8 +557,7 @@ describe('Hardening regressions — daily append-only reliability & P0/P1 fixes'
     });
 
     const engine = new SyncEngine({
-      // Pinned to the legacy layout: this test asserts exact clean_mirror paths
-      config: { ...DEFAULT_CONFIG, namingPreset: 'clean_mirror', normalizeFilenames: false, allyEnabled: false },
+      config: { ...DEFAULT_CONFIG, courseSelectionConfirmed: true, allyEnabled: false },
       adapter,
       fetchImpl: mockFetch as unknown as typeof fetch,
       rateLimiter: new RateLimiter(2, 0, 0),
@@ -579,7 +565,8 @@ describe('Hardening regressions — daily append-only reliability & P0/P1 fixes'
 
     const r1 = await engine.run({ mode: 'sync' });
     expect(r1.status).toBe('up_to_date');
-    const origPath = 'COMP0055 - Test/01_Week 1/Lecture.pdf';
+    const origPath = Array.from(adapter.files.keys())[0];
+    expect(origPath).toMatch(/\/01 Lectures\/Week 01 - COMP0055 - Lec\.pdf$/);
     expect(new TextDecoder().decode(adapter.files.get(origPath)!)).toBe('%PDF-1.7 original 100');
 
     round = 2;
@@ -589,6 +576,7 @@ describe('Hardening regressions — daily append-only reliability & P0/P1 fixes'
     expect(engine.lastRunHadNetworkError).toBe(true);
     // Original file untouched; new rid:200 saved cleanly under disambiguated _rid200 path!
     expect(new TextDecoder().decode(adapter.files.get(origPath)!)).toBe('%PDF-1.7 original 100');
-    expect(adapter.files.has('COMP0055 - Test/01_Week 1/Lecture_rid200.pdf')).toBe(true);
+    const disambiguatedPath = origPath.replace(/\.pdf$/, '_rid200.pdf');
+    expect(adapter.files.has(disambiguatedPath)).toBe(true);
   });
 });

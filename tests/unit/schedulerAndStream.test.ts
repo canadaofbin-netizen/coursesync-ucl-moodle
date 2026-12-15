@@ -19,10 +19,10 @@ import {
   probeResourceMetadata,
   splitStreamHeader,
 } from '../../src/core/streamPipeline';
-import { clearAllDbStores, getJournalEntry, importLegacyRidCache } from '../../src/shared/db';
+import { clearAllDbStores } from '../../src/shared/db';
 import type { SyncJournalEntry } from '../../src/shared/types';
 
-describe('scheduler, streamPipeline & legacy RID import', () => {
+describe('scheduler & streamPipeline', () => {
   beforeEach(async () => {
     await clearAllDbStores();
   });
@@ -226,18 +226,5 @@ describe('scheduler, streamPipeline & legacy RID import', () => {
         probe
       )
     ).toBe(false);
-  });
-
-  it('imports legacy .moodle_rid_cache.json with source=legacy_import cleanly', async () => {
-    const res = await importLegacyRidCache({
-      '8850997': 'BASC0047 Lecture 5 .pptx',
-      '9523975': 'CW1.2 Paper Assignments.xlsx',
-      badKey: 'ignored.pdf',
-    });
-    expect(res).toEqual({ imported: 2, skippedExisting: 0 });
-    const entry = await getJournalEntry('rid:8850997');
-    expect(entry?.source).toBe('legacy_import');
-    expect(entry?.originalSynced).toBe(true);
-    expect(entry?.sha256).toBeNull();
   });
 });
