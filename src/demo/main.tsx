@@ -5,11 +5,13 @@ import { PopupApp } from '../ui/popup/PopupApp';
 import { OptionsApp } from '../ui/options/OptionsApp';
 import '../ui/styles.css';
 
+const CHROME_STORE_URL =
+  'https://chromewebstore.google.com/detail/coursesync-for-ucl-moodle/hdkdmgioloffoldbloohehfjdjbdghoo';
 const EDGE_STORE_URL =
   'https://microsoftedge.microsoft.com/addons/detail/coursesync-for-ucl-moodle/gnglnkmoiheahjhdnfiljgdplmpnlmla';
 
 let scrollToOptions: () => void = () => {};
-const demo = installDemoChromeMock(() => scrollToOptions());
+const demo = installDemoChromeMock(() => scrollToOptions(), { initialScenario: 'day0' });
 
 const DemoPlayground: React.FC = () => {
   const optionsRef = useRef<HTMLDivElement | null>(null);
@@ -50,11 +52,11 @@ const DemoPlayground: React.FC = () => {
           </div>
 
           <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
-            <button className="btn btn-primary btn-sm" onClick={() => demo.setScenario('sync_now')}>
-              Run sync
+            <button className="btn btn-primary btn-sm" onClick={() => demo.setScenario('day0')}>
+              Setup wizard (Step 1)
             </button>
-            <button className="btn btn-sm" onClick={() => demo.setScenario('day0')}>
-              Empty state
+            <button className="btn btn-sm" onClick={() => demo.setScenario('sync_now')}>
+              Run sync
             </button>
             <button
               className="btn btn-sm"
@@ -70,6 +72,15 @@ const DemoPlayground: React.FC = () => {
             >
               Verification prompt
             </button>
+            <a
+              href={CHROME_STORE_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="btn btn-sm"
+              style={{ textDecoration: 'none' }}
+            >
+              Chrome Web Store ↗
+            </a>
             <a
               href={EDGE_STORE_URL}
               target="_blank"

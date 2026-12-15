@@ -1,6 +1,8 @@
 import {
   DEFAULT_AUTO_COOLDOWN_HOURS,
+  DEFAULT_ONCE_DAILY_RESET_TIME,
   OFFLINE_RETRY_DELAYS_MINUTES,
+  ONCE_DAILY_MIN_GAP_MS,
   WAKE_LATE_THRESHOLD_MS,
 } from '../shared/constants';
 
@@ -103,6 +105,76 @@ export function isMissedTodaysSchedule(
     return true;
   }
   return lastSuccessAt < todayScheduled;
+}
+
+function getLocalResetTimestamp(now: Date, dayOffset: number, resetTime: string, jitterMinutes: number): number {
+  const { hours, minutes } = parseDailyTime(resetTime);
+  return (
+    new Date(
+      now.getFullYear(),
+      now.getMonth(),
+      now.getDate() + dayOffset,
+      hours,
+      minutes,
+      0,
+      0
+    ).getTime() + clampJitterMs(jitterMinutes)
+  );
+}
+
+/**
+ * Computes the next alarm timestamp for flexible once-a-day sync (`once_daily`).
+ * Anchors to local 05:00 (+ per-install jitter) so late-night work (00:00–04:59) belongs to
+ * the previous academic day, and once synced after today's reset it waits until tomorrow's reset.
+ */
+export function computeNextOnceDailyAlarmTimestamp(
+  lastCheckAt: number | null,
+  now: Date = new Date(),
+  jitterMinutes = 0,
+  resetTime: string = DEFAULT_ONCE_DAILY_RESET_TIME
+): number {
+  const nowMs = now.getTime();
+  const todayReset = getLocalResetTimestamp(now, 0, resetTime, jitterMinutes);
+  const tomorrowReset = getLocalResetTimestamp(now, 1, resetTime, jitterMinutes);
+  const hasLastCheck = lastCheckAt !== null && Number.isFinite(lastCheckAt);
+
+  if (nowMs < todayReset - 5_000) {
+    if (hasLastCheck && todayReset - lastCheckAt < ONCE_DAILY_MIN_GAP_MS) {
+      return Math.max(todayReset, lastCheckAt + ONCE_DAILY_MIN_GAP_MS);
+    }
+    return todayReset;
+  }
+
+  // After today's 05:00 reset: if a very recent sync (<2h ago, e.g. 04:00 AM) just deferred today's
+  // morning slot, schedule right when the 2h grace window ends; otherwise wait until tomorrow's reset.
+  if (hasLastCheck && lastCheckAt < todayReset && nowMs - lastCheckAt < ONCE_DAILY_MIN_GAP_MS) {
+    return Math.min(tomorrowReset, Math.max(nowMs + 60_000, lastCheckAt + ONCE_DAILY_MIN_GAP_MS));
+  }
+  return tomorrowReset;
+}
+
+/**
+ * True when flexible once-a-day sync (`once_daily`) has not yet run for the current academic day
+ * (delimited by 05:00 local time + jitter) and at least 2 hours have elapsed since the last sync.
+ */
+export function isOnceDailyDue(
+  lastCheckAt: number | null,
+  now: Date = new Date(),
+  jitterMinutes = 0,
+  resetTime: string = DEFAULT_ONCE_DAILY_RESET_TIME
+): boolean {
+  if (lastCheckAt === null || !Number.isFinite(lastCheckAt)) {
+    return true;
+  }
+  const nowMs = now.getTime();
+  const todayReset = getLocalResetTimestamp(now, 0, resetTime, jitterMinutes);
+  const activeDayReset =
+    nowMs >= todayReset ? todayReset : getLocalResetTimestamp(now, -1, resetTime, jitterMinutes);
+
+  if (lastCheckAt >= activeDayReset) {
+    return false;
+  }
+  return nowMs - lastCheckAt >= ONCE_DAILY_MIN_GAP_MS;
 }
 
 export function clampAutoCooldownHours(hours: number | undefined): number {

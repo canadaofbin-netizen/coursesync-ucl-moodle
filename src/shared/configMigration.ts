@@ -248,12 +248,23 @@ export function migrateConfig(
       ? base.fileFormatMode
       : defaults.fileFormatMode;
 
+  const rawScheduleMode = base.scheduleMode as string | undefined;
   const scheduleMode: ScheduleMode =
-    base.scheduleMode === 'auto' || base.scheduleMode === 'daily_time'
-      ? base.scheduleMode
-      : typeof saved.dailyTime === 'string' && saved.dailyTime.trim() !== '' && saved.dailyTime !== defaults.dailyTime
-        ? 'daily_time'
-        : defaults.scheduleMode;
+    rawScheduleMode === 'once_daily' ||
+    rawScheduleMode === 'daily_time' ||
+    rawScheduleMode === 'interval'
+      ? rawScheduleMode
+      : rawScheduleMode === 'auto'
+        ? 'once_daily'
+        : typeof saved.dailyTime === 'string' &&
+            saved.dailyTime.trim() !== '' &&
+            saved.dailyTime !== defaults.dailyTime
+          ? 'daily_time'
+          : defaults.scheduleMode;
+
+  const rawStep = Number(base.onboardingStep);
+  const onboardingStep: 1 | 2 | 3 | 4 =
+    rawStep === 2 || rawStep === 3 || rawStep === 4 ? rawStep : 1;
 
   const rawCooldown = Number(base.autoCooldownHours);
   const autoCooldownHours =
@@ -283,6 +294,7 @@ export function migrateConfig(
     ...base,
     ...googleFields,
     courseSelectionConfirmed,
+    onboardingStep,
     scheduleMode,
     autoCooldownHours,
     fileFormatMode,

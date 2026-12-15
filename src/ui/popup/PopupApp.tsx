@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, ExternalLink, Loader2 } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, ExternalLink, Loader2 } from 'lucide-react';
+import { isValidDailyTime } from '../../background/scheduler';
 import {
   DEFAULT_CONFIG,
   INITIAL_PROGRESS,
@@ -9,11 +10,37 @@ import { sendUiMessage } from '../../shared/messaging';
 import type {
   CoursePreference,
   CourseSyncSummary,
+  DestinationMode,
   DiscoveredCourse,
   SyncConfig,
   SyncProgressState,
   UiTriggerResponse,
 } from '../../shared/types';
+
+type OnboardingStep = 1 | 2 | 3 | 4;
+
+const STEP_LABELS: Record<OnboardingStep, string> = {
+  1: 'Storage',
+  2: 'Schedule',
+  3: 'Courses',
+  4: 'Start',
+};
+
+function sanitizeSubfolderDraft(raw: string): string {
+  return raw
+    .replace(/\\/g, '/')
+    .split('/')
+    .map((seg) => seg.trim().replace(/[<>:"|?*\x00-\x1f]/g, '_'))
+    .filter((seg) => seg.length > 0 && seg !== '.' && seg !== '..')
+    .join('/');
+}
+
+function describeScheduleSummary(config: SyncConfig): string {
+  if (!config.scheduleEnabled) return 'Manual only';
+  if (config.scheduleMode === 'once_daily') return 'Auto (once a day)';
+  if (config.scheduleMode === 'daily_time') return `Daily at ${config.dailyTime}`;
+  return `Every ${config.autoCooldownHours} hours`;
+}
 
 function isLocalStorageError(msg: string | null | undefined): boolean {
   return Boolean(
@@ -169,7 +196,11 @@ export const PopupApp: React.FC = () => {
   const [expandedCourseId, setExpandedCourseId] = useState<number | null>(null);
   const [notice, setNotice] = useState<{ kind: 'warn' | 'danger'; text: string } | null>(null);
   const [selectedCourseIds, setSelectedCourseIds] = useState<Set<number>>(() => new Set());
+  const [wizardStep, setWizardStep] = useState<OnboardingStep>(1);
+  const [subfolderDraft, setSubfolderDraft] = useState<string>(DEFAULT_CONFIG.downloadsSubfolder);
+  const [dailyTimeDraft, setDailyTimeDraft] = useState<string>(DEFAULT_CONFIG.dailyTime);
   const initializedCoursesKeyRef = useRef<string>('');
+  const hydratedStepRef = useRef(false);
   const configReqRef = useRef(0);
   const progressReqRef = useRef(0);
   const [isOnline, setIsOnline] = useState<boolean>(
@@ -184,7 +215,24 @@ export const PopupApp: React.FC = () => {
     try {
       const res = await sendUiMessage<Partial<StatePayload>>({ type: 'UI_GET_STATE' });
       if (cfgReqId === configReqRef.current) {
-        if (res?.config) setConfig(res.config);
+        if (res?.config) {
+          const nextCfg = res.config;
+          setConfig(nextCfg);
+          setSubfolderDraft(nextCfg.downloadsSubfolder);
+          setDailyTimeDraft(nextCfg.dailyTime);
+          if (!nextCfg.courseSelectionConfirmed) {
+            const persistedStep = nextCfg.onboardingStep ?? 1;
+            if (!hydratedStepRef.current) {
+              hydratedStepRef.current = true;
+              setWizardStep(
+                nextCfg.discoveredCourses.length > 0 && persistedStep < 3 ? 3 : persistedStep
+              );
+            } else if (persistedStep === 1 && nextCfg.discoveredCourses.length === 0) {
+              // Reset wizard cleanly when user restarts Day-0 setup (e.g. demo scenario or reset)
+              setWizardStep(1);
+            }
+          }
+        }
         if (res?.config || res?.progress) setNextScheduledAt(res?.nextScheduledAt ?? null);
       }
       if (progReqId === progressReqRef.current && res?.progress) {
@@ -316,6 +364,80 @@ export const PopupApp: React.FC = () => {
     setSelectedCourseIds(new Set());
   };
 
+  const saveConfigPatch = async (patch: Partial<SyncConfig>): Promise<boolean> => {
+    setNotice(null);
+    try {
+      const res = await sendUiMessage<{ ok?: boolean; config?: SyncConfig; error?: string }>({
+        type: 'UI_SAVE_CONFIG',
+        patch,
+      });
+      if (!res?.ok) {
+        setNotice({ kind: 'danger', text: res?.error ?? 'Failed to save setting.' });
+        return false;
+      }
+      if (res.config) {
+        configReqRef.current++;
+        setConfig(res.config);
+        if (patch.downloadsSubfolder !== undefined) {
+          setSubfolderDraft(res.config.downloadsSubfolder);
+        }
+        if (patch.dailyTime !== undefined) {
+          setDailyTimeDraft(res.config.dailyTime);
+        }
+      }
+      return true;
+    } catch (err) {
+      setNotice({ kind: 'danger', text: `Failed to save setting: ${String(err)}` });
+      return false;
+    }
+  };
+
+  const goToWizardStep = async (nextStep: OnboardingStep) => {
+    setNotice(null);
+    // Commit pending subfolder edits before advancing out of Step 1
+    if (wizardStep === 1 && nextStep > 1 && config.destinationMode === 'downloads') {
+      const cleaned = sanitizeSubfolderDraft(subfolderDraft);
+      if (!cleaned) return;
+      if (cleaned !== config.downloadsSubfolder) {
+        const ok = await saveConfigPatch({ downloadsSubfolder: cleaned, onboardingStep: nextStep });
+        if (!ok) return;
+        setWizardStep(nextStep);
+        return;
+      }
+    }
+    setWizardStep(nextStep);
+    void saveConfigPatch({ onboardingStep: nextStep });
+  };
+
+  const handleWizardSelectDest = async (mode: DestinationMode) => {
+    if (mode === config.destinationMode) return;
+    await saveConfigPatch({ destinationMode: mode, onboardingStep: 1 });
+  };
+
+  const handleWizardGoogleAction = async (
+    type: 'UI_GOOGLE_CONNECT' | 'UI_GOOGLE_CREATE_DEFAULT_FOLDER' | 'UI_GOOGLE_OPEN_PICKER'
+  ) => {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await sendUiMessage<{ ok?: boolean; config?: SyncConfig; error?: string }>({
+        type,
+      });
+      if (!res?.ok) {
+        setNotice({ kind: 'danger', text: res?.error ?? 'Google Drive setup failed.' });
+      } else if (res.config) {
+        configReqRef.current++;
+        setConfig(res.config);
+      } else {
+        await refresh();
+      }
+    } catch (err) {
+      setNotice({ kind: 'danger', text: `Google Drive setup failed: ${String(err)}` });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleSyncSelected = async () => {
     if (selectedCourseIds.size === 0) return;
     setBusy(true);
@@ -334,6 +456,7 @@ export const PopupApp: React.FC = () => {
         patch: {
           coursePreferences: nextPrefs,
           courseSelectionConfirmed: true,
+          onboardingStep: 4,
         },
       });
       if (!saveRes?.ok) {
@@ -399,23 +522,62 @@ export const PopupApp: React.FC = () => {
     progress.status === 'needs_login' ||
     progress.status === 'needs_verification' ||
     progress.status === 'needs_action';
-  const showScanOnboarding =
-    !isRunning && !config.courseSelectionConfirmed && config.discoveredCourses.length === 0;
-  const showCourseChecklist =
-    !isRunning && !config.courseSelectionConfirmed && config.discoveredCourses.length > 0;
-  const activeCreditCourses = showCourseChecklist
+  const showSetupWizard = !isRunning && !config.courseSelectionConfirmed;
+  const showScanOnboarding = showSetupWizard && config.discoveredCourses.length === 0;
+  const activeCreditCourses = showSetupWizard
     ? config.discoveredCourses.filter(isActiveCreditCourse)
     : [];
-  const secondaryCourses = showCourseChecklist
+  const secondaryCourses = showSetupWizard
     ? config.discoveredCourses.filter((c) => !isActiveCreditCourse(c))
     : [];
-  const selectedCount = showCourseChecklist
-    ? config.discoveredCourses.reduce((n, c) => n + (selectedCourseIds.has(c.id) ? 1 : 0), 0)
-    : 0;
+  const selectedCourses = showSetupWizard
+    ? config.discoveredCourses.filter((c) => selectedCourseIds.has(c.id))
+    : [];
+  const selectedCount = selectedCourses.length;
+
+  // Step gating: Next stays locked until the current step's required configuration is complete
+  const sanitizedSubfolder = sanitizeSubfolderDraft(subfolderDraft);
+  const step1Ready =
+    config.destinationMode === 'downloads'
+      ? sanitizedSubfolder.length > 0
+      : config.destinationMode === 'local_fsaa'
+        ? Boolean(config.fsaaFolderName)
+        : Boolean(config.googleConnected && config.googleDriveFolderId);
+  const step1GateMessage =
+    config.destinationMode === 'downloads'
+      ? 'Enter a folder name to continue.'
+      : config.destinationMode === 'local_fsaa'
+        ? 'Choose a local folder first to continue.'
+        : !config.googleConnected
+          ? 'Connect Google Drive first to continue.'
+          : 'Choose or create a Google Drive folder to continue.';
+
+  const step2Ready =
+    !config.scheduleEnabled ||
+    config.scheduleMode !== 'daily_time' ||
+    isValidDailyTime(dailyTimeDraft);
+  const step2GateMessage = 'Enter a valid 24-hour time (HH:MM) to continue.';
+
+  const step3Ready = config.discoveredCourses.length > 0 && selectedCount > 0;
+  const step3GateMessage =
+    config.discoveredCourses.length === 0
+      ? 'Scan your Moodle courses first to unlock Next.'
+      : 'Select at least 1 course to continue.';
+
+  const canAdvanceWizard =
+    wizardStep === 1 ? step1Ready : wizardStep === 2 ? step2Ready : wizardStep === 3 ? step3Ready : false;
+  const currentGateMessage =
+    wizardStep === 1 && !step1Ready
+      ? step1GateMessage
+      : wizardStep === 2 && !step2Ready
+        ? step2GateMessage
+        : wizardStep === 3 && !step3Ready
+          ? step3GateMessage
+          : null;
 
   const hasSyncSummary =
     !isRunning &&
-    !showCourseChecklist &&
+    !showSetupWizard &&
     (progress.lastSuccessAt !== null ||
       totalNew > 0 ||
       progress.bytesDownloaded > 0);
@@ -623,138 +785,640 @@ export const PopupApp: React.FC = () => {
         </div>
       )}
 
-      {/* First-Run Course Checklist (shown after scanning, before first sync confirmation) */}
-      {showCourseChecklist && (
-        <div className="col" style={{ gap: 8 }} aria-label="Course selection">
-          <div className="row-between">
-            <span style={{ fontSize: 12, fontWeight: 600 }}>Choose courses to sync</span>
-            <div className="row" style={{ gap: 4 }}>
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                style={{ padding: '2px 6px', fontSize: 11 }}
-                onClick={selectActiveDraftCourses}
-              >
-                Select active
-              </button>
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                style={{ padding: '2px 6px', fontSize: 11 }}
-                onClick={clearDraftCourses}
-              >
-                Clear
-              </button>
+      {/* Compact 4-Step Gated First-Run Setup Wizard */}
+      {showSetupWizard ? (
+        <section className="wizard-card" aria-label="First-time setup guide">
+          <div className="col" style={{ gap: 6 }}>
+            <div className="row-between">
+              <span className="muted tnum" style={{ fontSize: 11, fontWeight: 500 }}>
+                Setup · Step {wizardStep} of 4
+              </span>
+              <span className="muted" style={{ fontSize: 11, fontWeight: 500 }}>
+                {STEP_LABELS[wizardStep]}
+              </span>
+            </div>
+            <div className="wizard-steps-bar" aria-hidden="true">
+              {([1, 2, 3, 4] as const).map((s) => (
+                <div
+                  key={s}
+                  className={`wizard-step-seg${s <= wizardStep ? ' active' : ''}`}
+                />
+              ))}
             </div>
           </div>
-          <div className="onboarding-checklist">
-            {activeCreditCourses.length > 0 && (
-              <div className="col" style={{ gap: 0 }}>
-                <div className="onboarding-group-label">Active courses</div>
-                <ul className="onboarding-course-list">
-                  {activeCreditCourses.map((c) => (
-                    <li key={c.id}>
-                      <label className="onboarding-course-row" title={`${c.primaryCode} — ${c.cleanTitle}`}>
-                        <input
-                          type="checkbox"
-                          checked={selectedCourseIds.has(c.id)}
-                          onChange={(e) => toggleDraftCourse(c.id, e.target.checked)}
-                        />
-                        <span className="truncate">
-                          <span className="mono" style={{ fontWeight: 500 }}>
-                            {c.primaryCode}
-                          </span>
-                          {c.cleanTitle && c.cleanTitle !== c.primaryCode ? (
-                            <span className="muted"> · {c.cleanTitle}</span>
-                          ) : null}
-                        </span>
-                      </label>
-                    </li>
-                  ))}
-                </ul>
+
+          {/* STEP 1: STORAGE */}
+          {wizardStep === 1 && (
+            <div className="col" style={{ gap: 8 }}>
+              <div className="col" style={{ gap: 2 }}>
+                <h2 className="wizard-title">1. Where should files be saved?</h2>
+                <p className="wizard-desc">
+                  Choose your folder once — CourseSync organizes everything automatically inside it.
+                </p>
               </div>
-            )}
-            {secondaryCourses.length > 0 && (
-              <details
-                className="onboarding-secondary"
-                open={activeCreditCourses.length === 0}
-              >
-                <summary className="onboarding-group-label" style={{ cursor: 'pointer' }}>
-                  Hubs &amp; past courses ({secondaryCourses.length})
-                </summary>
-                <ul className="onboarding-course-list">
-                  {secondaryCourses.map((c) => (
-                    <li key={c.id}>
-                      <label className="onboarding-course-row" title={`${c.primaryCode} — ${c.cleanTitle}`}>
+
+              <div className="col" style={{ gap: 6 }} role="radiogroup" aria-label="Save location">
+                <div
+                  role="radio"
+                  aria-checked={config.destinationMode === 'downloads'}
+                  tabIndex={0}
+                  className={`wizard-option${config.destinationMode === 'downloads' ? ' selected' : ''}`}
+                  onClick={() => void handleWizardSelectDest('downloads')}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      void handleWizardSelectDest('downloads');
+                    }
+                  }}
+                >
+                  <div className="wizard-option-head">
+                    <div className="row" style={{ gap: 6 }}>
+                      <input
+                        type="radio"
+                        name="wizard-dest"
+                        checked={config.destinationMode === 'downloads'}
+                        onChange={() => void handleWizardSelectDest('downloads')}
+                        tabIndex={-1}
+                      />
+                      <strong>Downloads folder</strong>
+                    </div>
+                    <span className="muted" style={{ fontSize: 10.5 }}>
+                      Default
+                    </span>
+                  </div>
+                  {config.destinationMode === 'downloads' && (
+                    <div
+                      className="wizard-option-body"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <div className="row" style={{ gap: 5 }}>
+                        <span className="muted mono" style={{ fontSize: 11, flexShrink: 0 }}>
+                          Downloads/
+                        </span>
                         <input
-                          type="checkbox"
-                          checked={selectedCourseIds.has(c.id)}
-                          onChange={(e) => toggleDraftCourse(c.id, e.target.checked)}
+                          type="text"
+                          className="input"
+                          aria-label="Downloads subfolder name"
+                          style={{ padding: '4px 7px', fontSize: 12 }}
+                          value={subfolderDraft}
+                          onChange={(e) => setSubfolderDraft(e.target.value)}
+                          onBlur={() => {
+                            const cleaned = sanitizeSubfolderDraft(subfolderDraft);
+                            if (cleaned && cleaned !== config.downloadsSubfolder) {
+                              void saveConfigPatch({ downloadsSubfolder: cleaned });
+                            }
+                          }}
                         />
-                        <span className="truncate" style={{ flex: 1, minWidth: 0 }}>
-                          <span className="mono" style={{ fontWeight: 500 }}>
-                            {c.primaryCode}
+                      </div>
+                      <span className="muted" style={{ fontSize: 10.5 }}>
+                        Keep browser &ldquo;Ask where to save each file&rdquo; off.
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                <div
+                  role="radio"
+                  aria-checked={config.destinationMode === 'local_fsaa'}
+                  tabIndex={0}
+                  className={`wizard-option${config.destinationMode === 'local_fsaa' ? ' selected' : ''}`}
+                  onClick={() => void handleWizardSelectDest('local_fsaa')}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      void handleWizardSelectDest('local_fsaa');
+                    }
+                  }}
+                >
+                  <div className="wizard-option-head">
+                    <div className="row" style={{ gap: 6 }}>
+                      <input
+                        type="radio"
+                        name="wizard-dest"
+                        checked={config.destinationMode === 'local_fsaa'}
+                        onChange={() => void handleWizardSelectDest('local_fsaa')}
+                        tabIndex={-1}
+                      />
+                      <strong>Custom local folder</strong>
+                    </div>
+                  </div>
+                  {config.destinationMode === 'local_fsaa' && (
+                    <div
+                      className="wizard-option-body"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {config.fsaaFolderName ? (
+                        <div className="row-between">
+                          <span className="wizard-status-ok truncate">
+                            <Check size={12} aria-hidden="true" /> {config.fsaaFolderName}
                           </span>
-                          {c.cleanTitle && c.cleanTitle !== c.primaryCode ? (
-                            <span className="muted"> · {c.cleanTitle}</span>
-                          ) : null}
-                        </span>
-                        <span className="muted" style={{ fontSize: 10.5, flexShrink: 0 }}>
-                          {c.categoryType !== 'credit' ? 'Hub' : c.academicYear || 'Past'}
-                        </span>
-                      </label>
-                    </li>
-                  ))}
-                </ul>
-              </details>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => void openRecoveryTab('pick-fsaa')}
+                          >
+                            Change
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          style={{ alignSelf: 'flex-start' }}
+                          onClick={() => void openRecoveryTab('pick-fsaa')}
+                        >
+                          Choose folder in Settings <ExternalLink size={11} aria-hidden="true" />
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                <div
+                  role="radio"
+                  aria-checked={config.destinationMode === 'google_drive'}
+                  tabIndex={0}
+                  className={`wizard-option${config.destinationMode === 'google_drive' ? ' selected' : ''}`}
+                  onClick={() => void handleWizardSelectDest('google_drive')}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      void handleWizardSelectDest('google_drive');
+                    }
+                  }}
+                >
+                  <div className="wizard-option-head">
+                    <div className="row" style={{ gap: 6 }}>
+                      <input
+                        type="radio"
+                        name="wizard-dest"
+                        checked={config.destinationMode === 'google_drive'}
+                        onChange={() => void handleWizardSelectDest('google_drive')}
+                        tabIndex={-1}
+                      />
+                      <strong>Google Drive</strong>
+                    </div>
+                  </div>
+                  {config.destinationMode === 'google_drive' && (
+                    <div
+                      className="wizard-option-body"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {!config.googleConnected ? (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={busy}
+                          style={{ alignSelf: 'flex-start' }}
+                          onClick={() => void handleWizardGoogleAction('UI_GOOGLE_CONNECT')}
+                        >
+                          Connect Google Drive
+                        </button>
+                      ) : !config.googleDriveFolderId ? (
+                        <div className="col" style={{ gap: 5 }}>
+                          <span className="muted" style={{ fontSize: 11 }}>
+                            Connected as {config.googleConnectedEmail ?? 'Google account'}
+                          </span>
+                          <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              disabled={busy}
+                              onClick={() =>
+                                void handleWizardGoogleAction('UI_GOOGLE_CREATE_DEFAULT_FOLDER')
+                              }
+                            >
+                              Create UCL_Moodle_Sync
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              disabled={busy}
+                              onClick={() =>
+                                void handleWizardGoogleAction('UI_GOOGLE_OPEN_PICKER')
+                              }
+                            >
+                              Pick folder
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="row-between">
+                          <span className="wizard-status-ok truncate">
+                            <Check size={12} aria-hidden="true" />{' '}
+                            {config.googleDriveFolderName || 'Connected folder'}
+                          </span>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={busy}
+                            onClick={() =>
+                              void handleWizardGoogleAction('UI_GOOGLE_OPEN_PICKER')
+                            }
+                          >
+                            Change
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* STEP 2: SCHEDULE (3 crisp options; multi-check interval stays in Settings -> More schedule options) */}
+          {wizardStep === 2 && (
+            <div className="col" style={{ gap: 8 }}>
+              <div className="col" style={{ gap: 2 }}>
+                <h2 className="wizard-title">2. When should it sync?</h2>
+                <p className="wizard-desc">
+                  Once today&apos;s files are downloaded, CourseSync stays quiet for the rest of the day.
+                </p>
+              </div>
+
+              <div className="col" style={{ gap: 6 }} role="radiogroup" aria-label="Sync schedule">
+                <div
+                  role="radio"
+                  aria-checked={config.scheduleEnabled && config.scheduleMode === 'once_daily'}
+                  tabIndex={0}
+                  className={`wizard-option${
+                    config.scheduleEnabled && config.scheduleMode === 'once_daily' ? ' selected' : ''
+                  }`}
+                  onClick={() =>
+                    void saveConfigPatch({ scheduleEnabled: true, scheduleMode: 'once_daily' })
+                  }
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      void saveConfigPatch({ scheduleEnabled: true, scheduleMode: 'once_daily' });
+                    }
+                  }}
+                >
+                  <div className="wizard-option-head">
+                    <div className="row" style={{ gap: 6 }}>
+                      <input
+                        type="radio"
+                        name="wizard-sched"
+                        checked={config.scheduleEnabled && config.scheduleMode === 'once_daily'}
+                        onChange={() =>
+                          void saveConfigPatch({
+                            scheduleEnabled: true,
+                            scheduleMode: 'once_daily',
+                          })
+                        }
+                        tabIndex={-1}
+                      />
+                      <strong>Auto</strong>
+                    </div>
+                    <span className="muted" style={{ fontSize: 10.5 }}>
+                      Recommended
+                    </span>
+                  </div>
+                  <span className="wizard-option-sub">
+                    Syncs once a day when you open your browser after 5:00 AM, then stops for the day.
+                  </span>
+                </div>
+
+                <div
+                  role="radio"
+                  aria-checked={config.scheduleEnabled && config.scheduleMode === 'daily_time'}
+                  tabIndex={0}
+                  className={`wizard-option${
+                    config.scheduleEnabled && config.scheduleMode === 'daily_time' ? ' selected' : ''
+                  }`}
+                  onClick={() =>
+                    void saveConfigPatch({ scheduleEnabled: true, scheduleMode: 'daily_time' })
+                  }
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      void saveConfigPatch({ scheduleEnabled: true, scheduleMode: 'daily_time' });
+                    }
+                  }}
+                >
+                  <div className="wizard-option-head">
+                    <div className="row" style={{ gap: 6 }}>
+                      <input
+                        type="radio"
+                        name="wizard-sched"
+                        checked={config.scheduleEnabled && config.scheduleMode === 'daily_time'}
+                        onChange={() =>
+                          void saveConfigPatch({
+                            scheduleEnabled: true,
+                            scheduleMode: 'daily_time',
+                          })
+                        }
+                        tabIndex={-1}
+                      />
+                      <strong>Daily time</strong>
+                    </div>
+                  </div>
+                  {config.scheduleEnabled && config.scheduleMode === 'daily_time' ? (
+                    <div
+                      className="wizard-option-body"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <div className="row" style={{ gap: 8 }}>
+                        <label
+                          htmlFor="wizard-daily-time"
+                          className="muted"
+                          style={{ fontSize: 11.5, flexShrink: 0 }}
+                        >
+                          Sync at
+                        </label>
+                        <input
+                          id="wizard-daily-time"
+                          type="time"
+                          className="input"
+                          style={{ padding: '4px 8px', fontSize: 12, width: 112 }}
+                          value={dailyTimeDraft}
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            setDailyTimeDraft(v);
+                            if (isValidDailyTime(v)) {
+                              void saveConfigPatch({ dailyTime: v });
+                            }
+                          }}
+                        />
+                      </div>
+                      <span className="muted" style={{ fontSize: 10.5 }}>
+                        If your computer is asleep, it catches up once when you open your browser.
+                      </span>
+                    </div>
+                  ) : (
+                    <span className="wizard-option-sub">
+                      Syncs once a day at a specific clock time.
+                    </span>
+                  )}
+                </div>
+
+                <div
+                  role="radio"
+                  aria-checked={!config.scheduleEnabled}
+                  tabIndex={0}
+                  className={`wizard-option${!config.scheduleEnabled ? ' selected' : ''}`}
+                  onClick={() => void saveConfigPatch({ scheduleEnabled: false })}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      void saveConfigPatch({ scheduleEnabled: false });
+                    }
+                  }}
+                >
+                  <div className="wizard-option-head">
+                    <div className="row" style={{ gap: 6 }}>
+                      <input
+                        type="radio"
+                        name="wizard-sched"
+                        checked={!config.scheduleEnabled}
+                        onChange={() => void saveConfigPatch({ scheduleEnabled: false })}
+                        tabIndex={-1}
+                      />
+                      <strong>Manual only</strong>
+                    </div>
+                  </div>
+                  <span className="wizard-option-sub">
+                    Only sync when you click Sync Now.
+                  </span>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* STEP 3: SCAN & CHOOSE COURSES */}
+          {wizardStep === 3 && (
+            <div className="col" style={{ gap: 8 }}>
+              <div className="col" style={{ gap: 2 }}>
+                <h2 className="wizard-title">3. Scan &amp; choose courses</h2>
+                <p className="wizard-desc">
+                  Scans your enrolled UCL Moodle modules first (0 downloads), so only your chosen courses sync.
+                </p>
+              </div>
+
+              {config.discoveredCourses.length === 0 ? (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  style={{ width: '100%' }}
+                  disabled={busy || !isOnline}
+                  onClick={() => void handleScanCourses()}
+                >
+                  Scan My Courses
+                </button>
+              ) : (
+                <div className="col" style={{ gap: 6 }} aria-label="Course selection">
+                  <div className="row-between">
+                    <span className="muted tnum" style={{ fontSize: 11 }}>
+                      {selectedCount} of {config.discoveredCourses.length} selected
+                    </span>
+                    <div className="row" style={{ gap: 2 }}>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        style={{ padding: '2px 6px', fontSize: 11 }}
+                        onClick={selectActiveDraftCourses}
+                      >
+                        Select active
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        style={{ padding: '2px 6px', fontSize: 11 }}
+                        onClick={clearDraftCourses}
+                      >
+                        Clear
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        style={{ padding: '2px 6px', fontSize: 11 }}
+                        disabled={busy || !isOnline}
+                        onClick={() => void handleScanCourses()}
+                      >
+                        Rescan
+                      </button>
+                    </div>
+                  </div>
+                  <div className="onboarding-checklist" style={{ maxHeight: 195 }}>
+                    {activeCreditCourses.length > 0 && (
+                      <div className="col" style={{ gap: 0 }}>
+                        <div className="onboarding-group-label">Active courses</div>
+                        <ul className="onboarding-course-list">
+                          {activeCreditCourses.map((c) => (
+                            <li key={c.id}>
+                              <label
+                                className="onboarding-course-row"
+                                title={`${c.primaryCode} — ${c.cleanTitle}`}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={selectedCourseIds.has(c.id)}
+                                  onChange={(e) => toggleDraftCourse(c.id, e.target.checked)}
+                                />
+                                <span className="truncate">
+                                  <span className="mono" style={{ fontWeight: 500 }}>
+                                    {c.primaryCode}
+                                  </span>
+                                  {c.cleanTitle && c.cleanTitle !== c.primaryCode ? (
+                                    <span className="muted"> · {c.cleanTitle}</span>
+                                  ) : null}
+                                </span>
+                              </label>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                    {secondaryCourses.length > 0 && (
+                      <details
+                        className="onboarding-secondary"
+                        open={activeCreditCourses.length === 0}
+                      >
+                        <summary className="onboarding-group-label" style={{ cursor: 'pointer' }}>
+                          Hubs &amp; past courses ({secondaryCourses.length})
+                        </summary>
+                        <ul className="onboarding-course-list">
+                          {secondaryCourses.map((c) => (
+                            <li key={c.id}>
+                              <label
+                                className="onboarding-course-row"
+                                title={`${c.primaryCode} — ${c.cleanTitle}`}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={selectedCourseIds.has(c.id)}
+                                  onChange={(e) => toggleDraftCourse(c.id, e.target.checked)}
+                                />
+                                <span className="truncate" style={{ flex: 1, minWidth: 0 }}>
+                                  <span className="mono" style={{ fontWeight: 500 }}>
+                                    {c.primaryCode}
+                                  </span>
+                                  {c.cleanTitle && c.cleanTitle !== c.primaryCode ? (
+                                    <span className="muted"> · {c.cleanTitle}</span>
+                                  ) : null}
+                                </span>
+                                <span className="muted" style={{ fontSize: 10.5, flexShrink: 0 }}>
+                                  {c.categoryType !== 'credit' ? 'Hub' : c.academicYear || 'Past'}
+                                </span>
+                              </label>
+                            </li>
+                          ))}
+                        </ul>
+                      </details>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* STEP 4: REVIEW & START */}
+          {wizardStep === 4 && (
+            <div className="col" style={{ gap: 8 }}>
+              <div className="col" style={{ gap: 2 }}>
+                <h2 className="wizard-title">4. Ready to start</h2>
+                <p className="wizard-desc">
+                  After this first sync, CourseSync runs quietly in the background — no need to check it daily.
+                </p>
+              </div>
+
+              <div className="wizard-summary">
+                <div className="wizard-summary-row">
+                  <span className="wizard-summary-label">Save to</span>
+                  <span className="wizard-summary-val truncate" title={destLabel}>
+                    {destLabel}
+                  </span>
+                </div>
+                <div className="wizard-summary-row">
+                  <span className="wizard-summary-label">Schedule</span>
+                  <span className="wizard-summary-val">{describeScheduleSummary(config)}</span>
+                </div>
+                <div className="wizard-summary-row">
+                  <span className="wizard-summary-label">Courses</span>
+                  <span className="wizard-summary-val">
+                    {selectedCount} selected (
+                    {selectedCourses
+                      .slice(0, 3)
+                      .map((c) => c.primaryCode)
+                      .join(', ')}
+                    {selectedCount > 3 ? ` +${selectedCount - 3}` : ''})
+                  </span>
+                </div>
+              </div>
+
+              <span className="muted" style={{ fontSize: 11 }}>
+                Organizes into 6 clean folders · One PDF per lecture · Videos &amp; audio auto-skipped
+              </span>
+            </div>
+          )}
+
+          {currentGateMessage && (
+            <div className="wizard-gate-hint" role="status">
+              {currentGateMessage}
+            </div>
+          )}
+
+          <div className="wizard-footer">
+            {wizardStep > 1 ? (
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={busy}
+                onClick={() => void goToWizardStep((wizardStep - 1) as OnboardingStep)}
+              >
+                Back
+              </button>
+            ) : (
+              <span />
+            )}
+
+            {wizardStep < 4 ? (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={busy || !canAdvanceWizard}
+                onClick={() => void goToWizardStep((wizardStep + 1) as OnboardingStep)}
+              >
+                Next
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={busy || !isOnline || !step1Ready || !step2Ready || !step3Ready}
+                onClick={() => void handleSyncSelected()}
+              >
+                Start First Sync ({selectedCount})
+              </button>
             )}
           </div>
+        </section>
+      ) : (
+        /* Everyday Primary Action (after first-time setup is confirmed, or while running) */
+        <div className="row">
+          {isRunning ? (
+            <button
+              type="button"
+              className="btn btn-danger"
+              style={{ flex: 1 }}
+              onClick={() => void handleCancel()}
+            >
+              Cancel Sync
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-primary"
+              style={{ flex: 1 }}
+              disabled={busy || !isOnline}
+              onClick={() => void handleSync()}
+            >
+              Sync Now
+            </button>
+          )}
         </div>
       )}
-
-      {/* Primary Action */}
-      <div className="row">
-        {isRunning ? (
-          <button
-            type="button"
-            className="btn btn-danger"
-            style={{ flex: 1 }}
-            onClick={() => void handleCancel()}
-          >
-            Cancel Sync
-          </button>
-        ) : showScanOnboarding ? (
-          <button
-            type="button"
-            className="btn btn-primary"
-            style={{ flex: 1 }}
-            disabled={busy || !isOnline}
-            onClick={() => void handleScanCourses()}
-          >
-            Scan My Courses
-          </button>
-        ) : showCourseChecklist ? (
-          <button
-            type="button"
-            className="btn btn-primary"
-            style={{ flex: 1 }}
-            disabled={busy || !isOnline || selectedCount === 0}
-            onClick={() => void handleSyncSelected()}
-          >
-            Sync Selected ({selectedCount})
-          </button>
-        ) : (
-          <button
-            type="button"
-            className="btn btn-primary"
-            style={{ flex: 1 }}
-            disabled={busy || !isOnline}
-            onClick={() => void handleSync()}
-          >
-            Sync Now
-          </button>
-        )}
-      </div>
 
       {/* Live Progress */}
       {isRunning && (
@@ -786,20 +1450,20 @@ export const PopupApp: React.FC = () => {
         </div>
       )}
 
-      {/* Quiet Day-0 Line */}
+      {/* Quiet Day-0 Line (only after onboarding confirmed, before first completion) */}
       {hydrated &&
         !isRunning &&
-        !showCourseChecklist &&
+        !showSetupWizard &&
         !isAuthError &&
         progress.status === 'idle' &&
         progress.lastSuccessAt === null && (
           <div className="col muted" style={{ gap: 2, fontSize: 12 }}>
             <span>
-              {showScanOnboarding
-                ? 'Scans your enrolled UCL Moodle courses first (0 downloads) so you can choose which ones to sync.'
-                : !config.scheduleEnabled
-                  ? 'Automatic sync is off.'
-                  : config.scheduleMode === 'auto'
+              {!config.scheduleEnabled
+                ? 'Automatic sync is off.'
+                : config.scheduleMode === 'once_daily'
+                  ? 'Syncs once a day when you open your browser after 5:00 AM, then stops for the day.'
+                  : config.scheduleMode === 'interval'
                     ? `Syncs automatically every ${config.autoCooldownHours} hours while your browser is open.`
                     : `Scheduled daily at ${config.dailyTime}.`}
             </span>
@@ -812,7 +1476,7 @@ export const PopupApp: React.FC = () => {
         )}
 
       {/* Synced Courses Summary (1 crisp row per course, expandable for courses with new files) */}
-      {!isRunning && !showCourseChecklist && courseRows.length > 0 ? (
+      {!isRunning && !showSetupWizard && courseRows.length > 0 ? (
         <div className="col" style={{ gap: 5 }}>
           <div className="row-between">
             <span style={{ fontSize: 12, fontWeight: 500 }}>Synced courses</span>
@@ -904,10 +1568,17 @@ export const PopupApp: React.FC = () => {
         </div>
       ) : null}
 
-      <footer className="muted popup-footer-bar tnum">
-        {progress.lastSuccessAt ? `Last: ${formatTime(progress.lastSuccessAt)} · ` : ''}
-        Next: {config.scheduleEnabled ? formatTime(nextScheduledAt) : 'Off'}
-      </footer>
+      {!showSetupWizard && (
+        <footer className="muted popup-footer-bar tnum">
+          {progress.lastSuccessAt ? `Last: ${formatTime(progress.lastSuccessAt)} · ` : ''}
+          Next:{' '}
+          {!config.scheduleEnabled
+            ? 'Off'
+            : config.scheduleMode === 'once_daily' && nextScheduledAt
+              ? `${formatTime(nextScheduledAt)} (once/day)`
+              : formatTime(nextScheduledAt)}
+        </footer>
+      )}
     </main>
   );
 };

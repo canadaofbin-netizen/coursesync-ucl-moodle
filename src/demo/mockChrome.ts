@@ -1,4 +1,9 @@
 import {
+  computeNextAutoAlarmTimestamp,
+  computeNextDailyAlarmTimestamp,
+  computeNextOnceDailyAlarmTimestamp,
+} from '../background/scheduler';
+import {
   DEFAULT_CONFIG,
   INITIAL_PROGRESS,
   MAX_LOCAL_RELATIVE_PATH_LENGTH,
@@ -276,17 +281,6 @@ export interface DemoController {
   ) => void;
 }
 
-function computeNextEightAm(dailyTime: string): number {
-  const [hh, mm] = dailyTime.split(':').map((n) => Number(n) || 0);
-  const now = new Date();
-  const next = new Date(now);
-  next.setHours(hh, mm, 0, 0);
-  if (next.getTime() <= now.getTime()) {
-    next.setDate(next.getDate() + 1);
-  }
-  return next.getTime();
-}
-
 function buildDefaultPrefs(_courses: DiscoveredCourse[]): Record<number, CoursePreference> {
   // Mirror Service Worker: leave `enabled` omitted (Auto) so courses follow `course.isInProgress`.
   return {};
@@ -309,19 +303,50 @@ function stripFolderPins(
   return out;
 }
 
-export function installDemoChromeMock(onOpenOptions: () => void): DemoController {
+export function installDemoChromeMock(
+  onOpenOptions: () => void,
+  opts: { initialScenario?: 'day0' | 'ready' } = {}
+): DemoController {
   const storageListeners = new Set<StorageChangeListener>();
   const uiSubscribers = new Set<() => void>();
   let cancelCurrentRun = false;
   let activeTimer: ReturnType<typeof setTimeout> | null = null;
 
-  let config: SyncConfig = {
-    ...DEFAULT_CONFIG,
-    courseSelectionConfirmed: true,
-    discoveredCourses: DEMO_COURSES,
-    lastCourseDiscoveryAt: Date.now(),
-    coursePreferences: buildDefaultPrefs(DEMO_COURSES),
-  };
+  const startInDay0 = opts.initialScenario === 'day0';
+  let config: SyncConfig = startInDay0
+    ? {
+        ...DEFAULT_CONFIG,
+        courseSelectionConfirmed: false,
+        onboardingStep: 1,
+        discoveredCourses: [],
+        lastCourseDiscoveryAt: null,
+        coursePreferences: {},
+      }
+    : {
+        ...DEFAULT_CONFIG,
+        courseSelectionConfirmed: true,
+        onboardingStep: 4,
+        discoveredCourses: DEMO_COURSES,
+        lastCourseDiscoveryAt: Date.now(),
+        coursePreferences: buildDefaultPrefs(DEMO_COURSES),
+      };
+
+  // Provide a lightweight simulated folder picker in HTTP demo contexts where native FSAA is unavailable
+  if (typeof window !== 'undefined' && typeof window.showDirectoryPicker !== 'function') {
+    let pickCounter = 0;
+    (window as unknown as { showDirectoryPicker: () => Promise<unknown> }).showDirectoryPicker =
+      async () => {
+        pickCounter++;
+        const name = pickCounter === 1 ? 'UCL_Coursework_Folder' : `UCL_Notes_${pickCounter}`;
+        return {
+          kind: 'directory',
+          name,
+          queryPermission: async () => 'granted',
+          requestPermission: async () => 'granted',
+          isSameEntry: async () => false,
+        };
+      };
+  }
 
   let progress: SyncProgressState = { ...INITIAL_PROGRESS };
   let virtualFiles: VirtualFileEntry[] = [];
@@ -649,7 +674,7 @@ export function installDemoChromeMock(onOpenOptions: () => void): DemoController
     runtime: {
       id: 'ihdjdhmhjpcillaemfepegfbgjbpjoef',
       getURL: (relPath: string) => `./${relPath.replace(/^\/+/, '')}`,
-      getManifest: () => ({ version: '0.2.3', name: 'CourseSync for UCL Moodle (Unofficial)' }),
+      getManifest: () => ({ version: '0.2.4', name: 'CourseSync for UCL Moodle (Unofficial)' }),
       openOptionsPage: () => {
         onOpenOptions();
         return Promise.resolve();
@@ -662,9 +687,16 @@ export function installDemoChromeMock(onOpenOptions: () => void): DemoController
               progress,
               nextScheduledAt: !config.scheduleEnabled
                 ? null
-                : config.scheduleMode === 'auto'
-                  ? Date.now() + (config.autoCooldownHours || 6) * 3_600_000
-                  : computeNextEightAm(config.dailyTime),
+                : config.scheduleMode === 'once_daily'
+                  ? computeNextOnceDailyAlarmTimestamp(progress.lastSuccessAt, new Date(), 0)
+                  : config.scheduleMode === 'interval'
+                    ? computeNextAutoAlarmTimestamp(
+                        progress.lastSuccessAt,
+                        config.autoCooldownHours || 6,
+                        new Date(),
+                        0
+                      )
+                    : computeNextDailyAlarmTimestamp(config.dailyTime, new Date(), 0),
             };
           case 'UI_ACK_BADGE':
             return { ok: true };
@@ -697,7 +729,11 @@ export function installDemoChromeMock(onOpenOptions: () => void): DemoController
               ...applyGoogleConfigPatch(config, msg.patch),
               ...resolveFormatPatch(config, msg.patch),
             };
-            if (msg.patch.coursePreferences && msg.patch.courseSelectionConfirmed === undefined) {
+            if (
+              msg.patch.coursePreferences &&
+              Object.keys(msg.patch.coursePreferences).length > 0 &&
+              msg.patch.courseSelectionConfirmed === undefined
+            ) {
               next.courseSelectionConfirmed = true;
             }
             const destChanged =
@@ -864,16 +900,37 @@ export function installDemoChromeMock(onOpenOptions: () => void): DemoController
         emitConfigChange(config, {
           ...DEFAULT_CONFIG,
           courseSelectionConfirmed: false,
+          onboardingStep: 1,
           discoveredCourses: [],
+          lastCourseDiscoveryAt: null,
           coursePreferences: {},
         });
         emitProgressChange({ ...INITIAL_PROGRESS });
         return;
       }
-      if (config.discoveredCourses.length === 0) {
+      if (scenario === 'needs_login') {
+        emitProgressChange({
+          ...progress,
+          status: 'needs_login',
+          finishedAt: Date.now(),
+          authUrl: 'https://moodle.ucl.ac.uk/my/courses.php',
+        });
+        return;
+      }
+      if (scenario === 'needs_verification') {
+        emitProgressChange({
+          ...progress,
+          status: 'needs_verification',
+          finishedAt: Date.now(),
+          authUrl: 'https://moodle.ucl.ac.uk/my/courses.php',
+        });
+        return;
+      }
+      if (config.discoveredCourses.length === 0 || !config.courseSelectionConfirmed) {
         emitConfigChange(config, {
           ...config,
           courseSelectionConfirmed: true,
+          onboardingStep: 4,
           discoveredCourses: DEMO_COURSES,
           lastCourseDiscoveryAt: Date.now(),
           coursePreferences: buildDefaultPrefs(DEMO_COURSES),
@@ -885,20 +942,6 @@ export function installDemoChromeMock(onOpenOptions: () => void): DemoController
         syncedKeys.clear();
         virtualFiles = [];
         void runSimulatedSync('sync', true);
-      } else if (scenario === 'needs_login') {
-        emitProgressChange({
-          ...progress,
-          status: 'needs_login',
-          finishedAt: Date.now(),
-          authUrl: 'https://moodle.ucl.ac.uk/my/courses.php',
-        });
-      } else if (scenario === 'needs_verification') {
-        emitProgressChange({
-          ...progress,
-          status: 'needs_verification',
-          finishedAt: Date.now(),
-          authUrl: 'https://moodle.ucl.ac.uk/my/courses.php',
-        });
       } else if (scenario === 'needs_folder') {
         emitProgressChange({
           ...progress,

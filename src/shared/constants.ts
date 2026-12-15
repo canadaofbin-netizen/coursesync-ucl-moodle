@@ -38,6 +38,10 @@ export const ALARM_DAILY_SYNC = 'daily-moodle-sync';
 export const ALARM_WAKE_STABILIZE = 'wake-stabilize-sync';
 export const ALARM_OFFLINE_RETRY = 'offline-retry-sync';
 export const DEFAULT_AUTO_COOLDOWN_HOURS = 6;
+/** Local academic-day boundary for flexible once-a-day auto sync (separates late-night work from next morning). */
+export const DEFAULT_ONCE_DAILY_RESET_TIME = '05:00';
+/** Minimum gap after a recent sync so a 04:00 AM manual sync isn't immediately followed by a 05:00 AM auto sync. */
+export const ONCE_DAILY_MIN_GAP_MS = 2 * 60 * 60 * 1000;
 export const OFFLINE_RETRY_DELAYS_MINUTES = [2, 10, 30];
 export const WAKE_LATE_THRESHOLD_MS = 60_000;
 export const HEARTBEAT_INTERVAL_MS = 20_000;
@@ -312,7 +316,7 @@ export const DEFAULT_CONFIG: SyncConfig = {
   googleConfigOverrides: {},
 
   scheduleEnabled: true,
-  scheduleMode: 'auto',
+  scheduleMode: 'once_daily',
   autoCooldownHours: DEFAULT_AUTO_COOLDOWN_HOURS,
   dailyTime: '08:00',
   catchUpOnWakeOrStartup: true,
@@ -334,6 +338,7 @@ export const DEFAULT_CONFIG: SyncConfig = {
   skipLargeMedia: true,
 
   courseSelectionConfirmed: false,
+  onboardingStep: 1,
   coursePreferences: {},
   discoveredCourses: [],
   lastCourseDiscoveryAt: null,

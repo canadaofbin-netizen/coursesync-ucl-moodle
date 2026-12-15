@@ -2,6 +2,15 @@
 
 All notable changes to **CourseSync for UCL Moodle (Unofficial)** are documented here.
 
+## [0.2.4] - 2026-12-15
+
+### Added
+- **Guided 4-step first-run setup wizard inside the Popup:** Guides new users step by step through **Storage → Schedule → Courses → Start** with `Back`/`Next` navigation and step gating (`Next` stays locked until each step's required setting is ready, such as picking a Custom/Drive folder, scanning Moodle courses, and selecting at least one course). Reopening the popup mid-setup resumes cleanly at the current step.
+
+### Changed
+- **Flexible once-a-day Auto sync (new default):** Replaces the 6-hour multi-sync default with **`Auto` (`once_daily`)** — checks quietly once per academic day (after 5:00 AM local time) the first time you open your browser or wake your laptop, then stops for the rest of the day (with a 2-hour recent-sync guard to prevent duplicate checks). Both **Daily time** and **Every 3 / 6 / 12 hours** remain available in **Settings → Schedule → More schedule options**.
+- **Cleaner Daily time input:** Simplified Daily time selection in both the setup wizard and Settings to a single crisp time picker without redundant duplicate preset chips.
+
 ## [0.2.3] - 2026-12-14
 
 ### Added

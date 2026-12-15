@@ -27,7 +27,7 @@ export type PdfUnificationState =
   | 'original_kept_permanent' // no PDF obtainable (Ally disabled / too large / retries exhausted)
   | 'replace_blocked'; // PDF obtained but the original could not be safely removed (both kept)
 
-export type ScheduleMode = 'auto' | 'daily_time';
+export type ScheduleMode = 'once_daily' | 'daily_time' | 'interval';
 
 export type RevisionCheckWindow = '30d' | 'all_active' | 'manual_only';
 
@@ -128,9 +128,13 @@ export interface SyncConfig {
   googleConfigOverrides?: Partial<Record<GoogleManagedConfigKey, string>>;
 
   scheduleEnabled: boolean;
-  /** Default `'auto'` syncs quietly when opening/waking the browser after `autoCooldownHours`; `'daily_time'` uses `dailyTime`. */
+  /**
+   * Default `'once_daily'` syncs quietly once per day (after 05:00 local time) when opening or
+   * waking the browser, then stops for the rest of the day; `'daily_time'` uses `dailyTime`;
+   * `'interval'` checks every `autoCooldownHours` while open.
+   */
   scheduleMode: ScheduleMode;
-  autoCooldownHours: number; // default 6 hours
+  autoCooldownHours: number; // default 6 hours (used in 'interval' mode)
   dailyTime: string; // HH:MM (24-hour local time), default "08:00"
   scheduleJitterMinutes?: number;
   catchUpOnWakeOrStartup: boolean;
@@ -154,6 +158,8 @@ export interface SyncConfig {
   skipLargeMedia: boolean;
 
   courseSelectionConfirmed: boolean;
+  /** Persisted first-run popup wizard step (1-4) so reopening after Moodle login/folder pick resumes cleanly. */
+  onboardingStep?: 1 | 2 | 3 | 4;
   coursePreferences: Record<number, CoursePreference>;
   discoveredCourses: DiscoveredCourse[];
   lastCourseDiscoveryAt: number | null;

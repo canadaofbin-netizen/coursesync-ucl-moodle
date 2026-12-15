@@ -58,10 +58,12 @@ import {
 import {
   computeNextAutoAlarmTimestamp,
   computeNextDailyAlarmTimestamp,
+  computeNextOnceDailyAlarmTimestamp,
   generateScheduleJitterMinutes,
   getNextOfflineRetryDelayMinutes,
   isAutoCooldownElapsed,
   isMissedTodaysSchedule,
+  isOnceDailyDue,
   isWakeFromSleepAlarm,
 } from './scheduler';
 
@@ -696,7 +698,21 @@ async function ensureDailyAlarm(
   }
   const now = new Date();
   let when: number;
-  if (config.scheduleMode === 'auto') {
+  if (config.scheduleMode === 'once_daily') {
+    let lastCheckAt = lastCheckOverride;
+    if (lastCheckAt === undefined) {
+      const [progress, lastAttemptedAt] = await Promise.all([
+        loadProgress(),
+        loadLastScheduledAttemptAt(),
+      ]);
+      lastCheckAt = Math.max(progress.lastSuccessAt ?? 0, lastAttemptedAt ?? 0) || null;
+    }
+    when = computeNextOnceDailyAlarmTimestamp(
+      lastCheckAt,
+      now,
+      config.scheduleJitterMinutes ?? 0
+    );
+  } else if (config.scheduleMode === 'interval') {
     let lastCheckAt = lastCheckOverride;
     if (lastCheckAt === undefined) {
       const [progress, lastAttemptedAt] = await Promise.all([
@@ -1113,20 +1129,22 @@ chrome.runtime.onStartup.addListener(async () => {
     // failure (`partial_error`) or expired session never triggers infinite catch-up loops on reboot.
     const lastCheckAt = Math.max(progress.lastSuccessAt ?? 0, lastAttemptedAt ?? 0) || null;
     const shouldCatchUp =
-      config.scheduleMode === 'auto'
-        ? isAutoCooldownElapsed(
-            lastCheckAt,
-            config.autoCooldownHours,
-            new Date(),
-            config.scheduleJitterMinutes ?? 0
-          )
-        : config.catchUpOnWakeOrStartup &&
-          isMissedTodaysSchedule(
-            config.dailyTime,
-            lastCheckAt,
-            new Date(),
-            config.scheduleJitterMinutes ?? 0
-          );
+      config.scheduleMode === 'once_daily'
+        ? isOnceDailyDue(lastCheckAt, new Date(), config.scheduleJitterMinutes ?? 0)
+        : config.scheduleMode === 'interval'
+          ? isAutoCooldownElapsed(
+              lastCheckAt,
+              config.autoCooldownHours,
+              new Date(),
+              config.scheduleJitterMinutes ?? 0
+            )
+          : config.catchUpOnWakeOrStartup &&
+            isMissedTodaysSchedule(
+              config.dailyTime,
+              lastCheckAt,
+              new Date(),
+              config.scheduleJitterMinutes ?? 0
+            );
     if (shouldCatchUp) {
       // Defer slightly via alarm (never SW setTimeout) to allow Wi-Fi association on boot
       await chrome.alarms.create(ALARM_WAKE_STABILIZE, { delayInMinutes: 0.5 });
@@ -1138,8 +1156,24 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
   const config = await loadConfig();
 
   if (alarm.name === ALARM_DAILY_SYNC) {
-    // Immediately schedule the next cycle (in auto mode, anchor to now so we never tight-loop)
-    await ensureDailyAlarm(config, config.scheduleMode === 'auto' ? Date.now() : undefined);
+    // Check once_daily eligibility BEFORE overwriting the alarm so a recent manual sync skips cleanly
+    if (config.scheduleEnabled && canRunBackgroundSync(config) && config.scheduleMode === 'once_daily') {
+      const [progress, lastAttemptedAt] = await Promise.all([
+        loadProgress(),
+        loadLastScheduledAttemptAt(),
+      ]);
+      const lastCheckAt = Math.max(progress.lastSuccessAt ?? 0, lastAttemptedAt ?? 0) || null;
+      if (!isOnceDailyDue(lastCheckAt, new Date(), config.scheduleJitterMinutes ?? 0)) {
+        await ensureDailyAlarm(config, lastCheckAt);
+        return;
+      }
+    }
+
+    // Immediately schedule the next cycle (anchor to now for once_daily/interval so we never tight-loop)
+    await ensureDailyAlarm(
+      config,
+      config.scheduleMode === 'once_daily' || config.scheduleMode === 'interval' ? Date.now() : undefined
+    );
     if (!config.scheduleEnabled || !canRunBackgroundSync(config)) return;
 
     // New cycle: reset the offline retry budget before any deferral path below
@@ -1162,6 +1196,17 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
 
   if (alarm.name === ALARM_WAKE_STABILIZE || alarm.name === ALARM_OFFLINE_RETRY) {
     if (!config.scheduleEnabled || !canRunBackgroundSync(config)) return;
+    if (alarm.name === ALARM_WAKE_STABILIZE && config.scheduleMode === 'once_daily') {
+      const [progress, lastAttemptedAt] = await Promise.all([
+        loadProgress(),
+        loadLastScheduledAttemptAt(),
+      ]);
+      const lastCheckAt = Math.max(progress.lastSuccessAt ?? 0, lastAttemptedAt ?? 0) || null;
+      if (!isOnceDailyDue(lastCheckAt, new Date(), config.scheduleJitterMinutes ?? 0)) {
+        await ensureDailyAlarm(config, lastCheckAt);
+        return;
+      }
+    }
     if (!navigator.onLine) {
       const res = await chrome.storage.session.get(STORAGE_KEYS.RETRY_ATTEMPT);
       const attempt = Number(res[STORAGE_KEYS.RETRY_ATTEMPT] ?? 0);
@@ -1930,7 +1975,10 @@ chrome.runtime.onMessage.addListener((rawMsg: SwRpcRequest | UiToSwMessage, _sen
           await chrome.alarms.clear(ALARM_OFFLINE_RETRY);
           if (rawMsg.result.mode === 'sync' && rawMsg.result.status !== 'idle') {
             await recordScheduledAttempt();
-            if (config.scheduleEnabled && config.scheduleMode === 'auto') {
+            if (
+              config.scheduleEnabled &&
+              (config.scheduleMode === 'once_daily' || config.scheduleMode === 'interval')
+            ) {
               await ensureDailyAlarm(config, Date.now());
             }
           }

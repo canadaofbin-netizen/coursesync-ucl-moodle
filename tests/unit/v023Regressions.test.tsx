@@ -463,7 +463,7 @@ describe('v0.2.3 A1: First-run course selection onboarding & gating', () => {
     expect(saveRes.config.courseSelectionConfirmed).toBe(true);
   });
 
-  it('PopupApp shows Scan My Courses -> inline checklist (active credit pre-checked, hubs & past unchecked) -> Sync Selected (N) -> Sync Now', async () => {
+  it('PopupApp runs gated 4-step setup wizard (Storage -> Schedule -> Scan/Courses -> Start First Sync) with Next locked when incomplete', async () => {
     (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -472,6 +472,7 @@ describe('v0.2.3 A1: First-run course selection onboarding & gating', () => {
     let stateConfig: SyncConfig = {
       ...DEFAULT_CONFIG,
       courseSelectionConfirmed: false,
+      onboardingStep: 1,
       discoveredCourses: [],
     };
     const sent: UiToSwMessage[] = [];
@@ -491,6 +492,19 @@ describe('v0.2.3 A1: First-run course selection onboarding & gating', () => {
         stateConfig = { ...stateConfig, ...msg.patch };
         return { ok: true, config: stateConfig };
       }
+      if (msg.type === 'UI_GOOGLE_CONNECT') {
+        stateConfig = { ...stateConfig, googleConnected: true, googleConnectedEmail: 'ucl@gmail.com' };
+        return { ok: true, config: stateConfig };
+      }
+      if (msg.type === 'UI_GOOGLE_CREATE_DEFAULT_FOLDER') {
+        stateConfig = {
+          ...stateConfig,
+          destinationMode: 'google_drive',
+          googleDriveFolderId: 'drive_folder_123',
+          googleDriveFolderName: 'UCL_Moodle_Sync',
+        };
+        return { ok: true, config: stateConfig };
+      }
       return { ok: true };
     });
 
@@ -499,18 +513,78 @@ describe('v0.2.3 A1: First-run course selection onboarding & gating', () => {
       storage: { onChanged: { addListener: vi.fn(), removeListener: vi.fn() } },
     };
 
+    const getBtn = (label: string) =>
+      Array.from(container.querySelectorAll('button')).find(
+        (b) => b.textContent?.trim() === label
+      );
+
     try {
-      // Stage 1: Fresh install -> Scan My Courses
+      // Step 1: Storage (Downloads default ready -> Next enabled; Custom local folder unset -> Next locked!)
       await act(async () => {
         root.render(<PopupApp />);
       });
-      const scanBtn = Array.from(container.querySelectorAll('button')).find(
-        (b) => b.textContent?.trim() === 'Scan My Courses'
-      );
-      expect(scanBtn).toBeTruthy();
+      expect(container.textContent).toContain('Setup · Step 1 of 4');
       expect(container.textContent).not.toContain('Sync Now');
+      expect(getBtn('Back')).toBeUndefined();
+      expect(getBtn('Next')?.disabled).toBe(false);
 
-      // Click Scan My Courses -> transitions to inline checklist
+      // Switch to Custom local folder without picking a folder -> Next MUST be locked!
+      const customRadio = Array.from(container.querySelectorAll('[role="radio"]')).find((r) =>
+        r.textContent?.includes('Custom local folder')
+      ) as HTMLElement;
+      await act(async () => {
+        customRadio.click();
+      });
+      expect(getBtn('Next')?.disabled).toBe(true);
+      expect(container.textContent).toContain('Choose a local folder first to continue.');
+
+      // Switch to Google Drive -> locked until connected AND folder created
+      const driveRadio = Array.from(container.querySelectorAll('[role="radio"]')).find((r) =>
+        r.textContent?.includes('Google Drive')
+      ) as HTMLElement;
+      await act(async () => {
+        driveRadio.click();
+      });
+      expect(getBtn('Next')?.disabled).toBe(true);
+      await act(async () => {
+        getBtn('Connect Google Drive')!.click();
+      });
+      expect(getBtn('Next')?.disabled).toBe(true);
+      await act(async () => {
+        getBtn('Create UCL_Moodle_Sync')!.click();
+      });
+      expect(getBtn('Next')?.disabled).toBe(false);
+
+      // Switch back to Downloads and proceed to Step 2
+      const downloadsRadio = Array.from(container.querySelectorAll('[role="radio"]')).find((r) =>
+        r.textContent?.includes('Downloads folder')
+      ) as HTMLElement;
+      await act(async () => {
+        downloadsRadio.click();
+      });
+      await act(async () => {
+        getBtn('Next')!.click();
+      });
+
+      // Step 2: Schedule (3 crisp options: Auto, Daily time, Manual only -> Next unlocked; Back works)
+      expect(container.textContent).toContain('Setup · Step 2 of 4');
+      expect(container.textContent).toContain('Auto');
+      expect(container.querySelectorAll('[role="radio"]').length).toBe(3);
+      expect(getBtn('Back')).toBeTruthy();
+      expect(getBtn('Next')?.disabled).toBe(false);
+
+      // Advance to Step 3: Courses
+      await act(async () => {
+        getBtn('Next')!.click();
+      });
+      expect(container.textContent).toContain('Setup · Step 3 of 4');
+      // Before scanning, Next MUST be locked!
+      expect(getBtn('Next')?.disabled).toBe(true);
+      expect(container.textContent).toContain('Scan your Moodle courses first to unlock Next.');
+
+      // Click Scan My Courses -> transitions to inline checklist (active credit pre-checked, hubs & past unchecked)
+      const scanBtn = getBtn('Scan My Courses');
+      expect(scanBtn).toBeTruthy();
       await act(async () => {
         scanBtn!.click();
       });
@@ -518,55 +592,54 @@ describe('v0.2.3 A1: First-run course selection onboarding & gating', () => {
 
       const checkboxes = Array.from(container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'));
       expect(checkboxes).toHaveLength(4);
-      // Active credit modules pre-checked, hub & past unchecked!
       expect(checkboxes[0].checked).toBe(true);
       expect(checkboxes[1].checked).toBe(true);
       expect(checkboxes[2].checked).toBe(false);
       expect(checkboxes[3].checked).toBe(false);
+      expect(getBtn('Next')?.disabled).toBe(false);
 
-      const getSyncSelectedBtn = () =>
-        Array.from(container.querySelectorAll('button')).find((b) =>
-          /^Sync Selected \(\d+\)$/.test(b.textContent?.trim() ?? '')
-        );
-      expect(getSyncSelectedBtn()?.textContent?.trim()).toBe('Sync Selected (2)');
-      expect(getSyncSelectedBtn()?.disabled).toBe(false);
-
-      // Clear disables Sync Selected (0)
-      const clearBtn = Array.from(container.querySelectorAll('button')).find(
-        (b) => b.textContent?.trim() === 'Clear'
-      );
+      // Clear disables Next (0 courses selected)!
       await act(async () => {
-        clearBtn!.click();
+        getBtn('Clear')!.click();
       });
-      expect(getSyncSelectedBtn()?.textContent?.trim()).toBe('Sync Selected (0)');
-      expect(getSyncSelectedBtn()?.disabled).toBe(true);
+      expect(getBtn('Next')?.disabled).toBe(true);
+      expect(container.textContent).toContain('Select at least 1 course to continue.');
 
-      // Select active restores active credit modules
-      const selectActiveBtn = Array.from(container.querySelectorAll('button')).find(
-        (b) => b.textContent?.trim() === 'Select active'
-      );
+      // Select active restores active credit modules and unlocks Next
       await act(async () => {
-        selectActiveBtn!.click();
+        getBtn('Select active')!.click();
       });
-      expect(getSyncSelectedBtn()?.textContent?.trim()).toBe('Sync Selected (2)');
+      expect(getBtn('Next')?.disabled).toBe(false);
 
-      // Uncheck course 502 and click Sync Selected (1)
+      // Uncheck course 502 and advance to Step 4: Review & Start
       await act(async () => {
         checkboxes[1].click();
       });
-      expect(getSyncSelectedBtn()?.textContent?.trim()).toBe('Sync Selected (1)');
+      await act(async () => {
+        getBtn('Next')!.click();
+      });
+      expect(container.textContent).toContain('Setup · Step 4 of 4');
+      expect(container.textContent).toContain('Auto (once a day)');
+
+      const startBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        /^Start First Sync \(\d+\)$/.test(b.textContent?.trim() ?? '')
+      );
+      expect(startBtn?.textContent?.trim()).toBe('Start First Sync (1)');
+      expect(startBtn?.disabled).toBe(false);
 
       await act(async () => {
-        getSyncSelectedBtn()!.click();
+        startBtn!.click();
       });
 
-      const saveCall = sent.find((m) => m.type === 'UI_SAVE_CONFIG') as any;
-      expect(saveCall).toBeTruthy();
-      expect(saveCall.patch.courseSelectionConfirmed).toBe(true);
-      expect(saveCall.patch.coursePreferences[501].enabled).toBe(true);
-      expect(saveCall.patch.coursePreferences[502].enabled).toBe(false);
-      expect(saveCall.patch.coursePreferences[503].enabled).toBe(false);
-      expect(saveCall.patch.coursePreferences[504].enabled).toBe(false);
+      const confirmCall = [...sent]
+        .reverse()
+        .find((m) => m.type === 'UI_SAVE_CONFIG' && (m as any).patch?.courseSelectionConfirmed === true) as any;
+      expect(confirmCall).toBeTruthy();
+      expect(confirmCall.patch.courseSelectionConfirmed).toBe(true);
+      expect(confirmCall.patch.coursePreferences[501].enabled).toBe(true);
+      expect(confirmCall.patch.coursePreferences[502].enabled).toBe(false);
+      expect(confirmCall.patch.coursePreferences[503].enabled).toBe(false);
+      expect(confirmCall.patch.coursePreferences[504].enabled).toBe(false);
       expect(sent.some((m) => m.type === 'UI_TRIGGER_SYNC' && m.mode === 'sync')).toBe(true);
       // After confirmation, Popup switches to normal Sync Now!
       expect(container.textContent).toContain('Sync Now');

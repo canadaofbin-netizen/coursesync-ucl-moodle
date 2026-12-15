@@ -69,10 +69,10 @@ function getBrandIconUrl(): string | null {
 function getExtensionVersion(): string {
   try {
     return typeof chrome !== 'undefined' && chrome.runtime?.getManifest
-      ? chrome.runtime.getManifest().version || '0.2.3'
-      : '0.2.3';
+      ? chrome.runtime.getManifest().version || '0.2.4'
+      : '0.2.4';
   } catch {
-    return '0.2.3';
+    return '0.2.4';
   }
 }
 
@@ -1257,11 +1257,16 @@ export const OptionsApp: React.FC = () => {
               />
               <strong>Sync automatically</strong>
             </label>
-            {config.scheduleMode === 'auto' && (
+            {config.scheduleMode === 'once_daily' && (
+              <span className="muted" style={{ marginLeft: 22 }}>
+                Checks quietly once a day when you open your browser or wake your laptop after
+                5:00 AM, then stops for the rest of the day.
+              </span>
+            )}
+            {config.scheduleMode === 'interval' && (
               <span className="muted" style={{ marginLeft: 22 }}>
                 Checks quietly when you open your browser or wake your laptop if at least{' '}
-                {config.autoCooldownHours} hours have passed, so slides uploaded the evening before
-                or overnight are ready before class.
+                {config.autoCooldownHours} hours have passed.
               </span>
             )}
           </div>
@@ -1271,7 +1276,7 @@ export const OptionsApp: React.FC = () => {
               <label htmlFor="daily-sync-time" style={{ fontWeight: 500 }}>
                 Daily time
               </label>
-              <div className="row" style={{ maxWidth: 300 }}>
+              <div className="row" style={{ maxWidth: 160 }}>
                 <input
                   id="daily-sync-time"
                   type="time"
@@ -1288,25 +1293,11 @@ export const OptionsApp: React.FC = () => {
                     }
                   }}
                 />
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => void commitDailyTime('06:00')}
-                >
-                  06:00
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => void commitDailyTime('08:00')}
-                >
-                  08:00
-                </button>
               </div>
               <span className="muted">
                 {config.catchUpOnWakeOrStartup
-                  ? `If your computer is asleep at ${config.dailyTime}, CourseSync runs automatically when you next open your browser.`
-                  : `Runs at ${config.dailyTime} while your browser is open.`}
+                  ? 'If your computer is asleep, CourseSync catches up once when you next open your browser.'
+                  : 'Runs once a day at this time while your browser is open.'}
               </span>
             </div>
           )}
@@ -1339,12 +1330,35 @@ export const OptionsApp: React.FC = () => {
                     })
                   }
                 >
-                  <option value="auto">
-                    Smart auto — when browser opens (every {config.autoCooldownHours} hours)
+                  <option value="once_daily">
+                    Auto — once a day when you open your browser (recommended)
                   </option>
-                  <option value="daily_time">Fixed daily time (custom clock time)</option>
+                  <option value="daily_time">Daily time (custom clock time)</option>
+                  <option value="interval">
+                    Every {config.autoCooldownHours} hours while browser is open
+                  </option>
                 </select>
               </div>
+
+              {config.scheduleMode === 'interval' && (
+                <div className="col" style={{ maxWidth: 220 }}>
+                  <label htmlFor="interval-hours" style={{ fontWeight: 500 }}>
+                    Check interval
+                  </label>
+                  <select
+                    id="interval-hours"
+                    className="select"
+                    value={config.autoCooldownHours}
+                    onChange={(e) =>
+                      void updateConfig({ autoCooldownHours: Number(e.target.value) })
+                    }
+                  >
+                    <option value={3}>Every 3 hours</option>
+                    <option value={6}>Every 6 hours</option>
+                    <option value={12}>Every 12 hours</option>
+                  </select>
+                </div>
+              )}
 
               {config.scheduleMode === 'daily_time' && (
                 <label className="row" style={{ cursor: 'pointer' }}>

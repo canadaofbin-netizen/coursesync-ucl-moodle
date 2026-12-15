@@ -30,7 +30,7 @@ UCL_Moodle_Sync/
 - **One PDF per lecture (default):** Keeps the lecturer's PDF if one is uploaded, or fetches a Blackboard Ally Tagged PDF for `.pptx`/`.docx` decks so you don't get duplicates. Editable templates, code, and datasets always keep their original format.
 - **Tidy file names (default):** Cleans up inconsistent lecturer filenames (e.g., `L2_core_concepts_v2_FINAL.pptx` → `W02 - Lecture 02 - Core Concepts.pdf`) while preserving script-referenced code and data names.
 - **Flexible destinations:** Save to your browser's `Downloads/UCL_Moodle_Sync/` folder (default), pick any local folder via the File System Access API, or optionally connect Google Drive (`drive.file` scope).
-- **Automatic background sync (default):** Runs quietly when you open your browser or wake your laptop if at least 6 hours have passed (so slides uploaded the evening before or overnight are ready before class), with an optional fixed daily time mode in Settings. Only adds new materials, so your edits and annotations stay untouched.
+- **Automatic once-a-day sync (default):** Runs quietly once a day when you open your browser or wake your laptop after 5:00 AM, then stops for the rest of the day (with optional Daily time or multi-check interval modes in Settings). Only adds new materials, so your edits and annotations stay untouched.
 
 ## Privacy summary
 

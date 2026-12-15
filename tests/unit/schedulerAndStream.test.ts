@@ -3,8 +3,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   computeNextAutoAlarmTimestamp,
   computeNextDailyAlarmTimestamp,
+  computeNextOnceDailyAlarmTimestamp,
   generateScheduleJitterMinutes,
   isAutoCooldownElapsed,
+  isOnceDailyDue,
   isValidDailyTime,
   getNextOfflineRetryDelayMinutes,
   isMissedTodaysSchedule,
@@ -101,14 +103,43 @@ describe('scheduler, streamPipeline & legacy RID import', () => {
       now.getTime() + 6 * 3_600_000 + 5 * 60_000
     );
 
-    // Migration: default '08:00' legacy config upgrades to smart 'auto'; explicit custom time stays 'daily_time'
+    // Migration: default '08:00' and legacy 'auto' upgrade to flexible 'once_daily'; explicit custom time stays 'daily_time'
     const migratedDefault = migrateConfig({ schemaVersion: 2, dailyTime: '08:00' } as any);
-    expect(migratedDefault.scheduleMode).toBe('auto');
+    expect(migratedDefault.scheduleMode).toBe('once_daily');
     expect(migratedDefault.autoCooldownHours).toBe(6);
+
+    const migratedLegacyAuto = migrateConfig({ schemaVersion: 2, scheduleMode: 'auto' } as any);
+    expect(migratedLegacyAuto.scheduleMode).toBe('once_daily');
 
     const migratedCustom = migrateConfig({ schemaVersion: 2, dailyTime: '06:30' } as any);
     expect(migratedCustom.scheduleMode).toBe('daily_time');
     expect(migratedCustom.dailyTime).toBe('06:30');
+  });
+
+  it('once_daily runs once per academic day (05:00 boundary), skips rest of day, and guards recent manual syncs', () => {
+    const yesterdayMorning = new Date(2026, 11, 13, 9, 0, 0, 0).getTime();
+    const todayLateNight = new Date(2026, 11, 14, 1, 30, 0, 0);
+    const todayMorning = new Date(2026, 11, 14, 8, 30, 0, 0);
+    const todayAfternoon = new Date(2026, 11, 14, 15, 0, 0, 0);
+
+    // Late night 01:30 belongs to yesterday's academic day -> already synced -> NOT due
+    expect(isOnceDailyDue(yesterdayMorning, todayLateNight, 5)).toBe(false);
+
+    // Next morning 08:30 (past 05:05 reset) -> DUE once!
+    expect(isOnceDailyDue(yesterdayMorning, todayMorning, 5)).toBe(true);
+
+    // After syncing at 08:30, reopening at 15:00 -> NOT due (stops for the rest of the day)
+    expect(isOnceDailyDue(todayMorning.getTime(), todayAfternoon, 5)).toBe(false);
+    const nextTomorrow = computeNextOnceDailyAlarmTimestamp(todayMorning.getTime(), todayAfternoon, 5);
+    expect(nextTomorrow).toBe(new Date(2026, 11, 15, 5, 5, 0, 0).getTime());
+
+    // Very recent 04:00 AM manual sync -> 05:05 AM alarm respects 2h grace window (NOT due until 06:00 AM)
+    const fourAm = new Date(2026, 11, 14, 4, 0, 0, 0).getTime();
+    const fiveOhFive = new Date(2026, 11, 14, 5, 5, 0, 0);
+    expect(isOnceDailyDue(fourAm, fiveOhFive, 5)).toBe(false);
+    expect(computeNextOnceDailyAlarmTimestamp(fourAm, fiveOhFive, 5)).toBe(
+      new Date(2026, 11, 14, 6, 0, 0, 0).getTime()
+    );
   });
 
   it('matches Node SHA-256 incrementally over splitStreamHeader chunks without buffering full stream', async () => {

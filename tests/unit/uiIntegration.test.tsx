@@ -136,14 +136,14 @@ describe('PopupApp & OptionsApp UI integration', () => {
     });
     expect(container.textContent).toContain('Copy Log');
 
-    // Switch to Schedule tab, confirm default 6-hour Smart Auto mode, switch to Fixed daily time, and save 06:00
+    // Switch to Schedule tab, confirm default once-a-day mode, switch to Fixed daily time, and save 06:00
     const schedTab = Array.from(container.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('Schedule')
     );
     await act(async () => {
       schedTab!.click();
     });
-    expect(container.textContent).toContain('at least 6 hours have passed');
+    expect(container.textContent).toContain('once a day when you open your browser');
     expect(container.querySelector('#daily-sync-time')).toBeNull();
     const modeSelect = container.querySelector<HTMLSelectElement>('#schedule-mode')!;
     expect(modeSelect).not.toBeNull();
@@ -153,10 +153,13 @@ describe('PopupApp & OptionsApp UI integration', () => {
       modeSelect.dispatchEvent(new Event('change', { bubbles: true }));
     });
     expect(sentMessages).toContainEqual({ type: 'UI_SAVE_CONFIG', patch: { scheduleMode: 'daily_time' } });
-    expect(container.textContent).toContain('asleep at 08:00');
-    const btn0600 = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === '06:00');
+    expect(container.textContent).toContain('catches up once when you next open your browser');
+    const timeInput = container.querySelector<HTMLInputElement>('#daily-sync-time')!;
+    expect(timeInput).not.toBeNull();
     await act(async () => {
-      btn0600!.click();
+      const nativeInputSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      nativeInputSetter.call(timeInput, '06:00');
+      timeInput.dispatchEvent(new Event('change', { bubbles: true }));
     });
     expect(sentMessages).toContainEqual({ type: 'UI_SAVE_CONFIG', patch: { dailyTime: '06:00' } });
   });

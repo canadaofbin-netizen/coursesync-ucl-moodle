@@ -415,23 +415,21 @@ describe('Service Worker background fixes', () => {
     expect(typeof cfg.scheduleJitterMinutes).toBe('number');
   });
 
-  it('persists a per-install jitter on install so the first auto alarm is jittered', async () => {
-    const beforeMs = Date.now();
+  it('persists a per-install jitter on install so the first once_daily alarm is jittered around 05:00', async () => {
     const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0.75); // -> 8 minutes
     try {
       await h.chrome.runtime.onInstalled.listeners[0]({ reason: 'install' });
     } finally {
       randomSpy.mockRestore();
     }
-    const afterMs = Date.now();
     const cfg = h.local.data.get(STORAGE_KEYS.CONFIG) as any;
-    expect(cfg.scheduleMode).toBe('auto');
+    expect(cfg.scheduleMode).toBe('once_daily');
     expect(cfg.scheduleJitterMinutes).toBe(8);
     const alarm = h.alarms.get(ALARM_DAILY_SYNC)!;
-    const expectedMin = beforeMs + 6 * 3_600_000 + 8 * 60_000;
-    const expectedMax = afterMs + 6 * 3_600_000 + 8 * 60_000;
-    expect(alarm.scheduledTime).toBeGreaterThanOrEqual(expectedMin);
-    expect(alarm.scheduledTime).toBeLessThanOrEqual(expectedMax);
+    expect(alarm).toBeTruthy();
+    const dt = new Date(alarm.scheduledTime);
+    expect(dt.getHours()).toBe(5);
+    expect(dt.getMinutes()).toBe(8);
   });
 
   it('resets RETRY_ATTEMPT before deferring a late (wake-from-sleep) daily alarm', async () => {
@@ -469,54 +467,77 @@ describe('Service Worker background fixes', () => {
     expect(h.alarms.has(ALARM_WAKE_STABILIZE)).toBe(true);
   });
 
-  it('auto schedule mode catches up on browser startup only after 6h cooldown and resets next alarm after sync', async () => {
+  it('once_daily schedule syncs once per day on startup (skips rest of day) and interval mode honors 6h cooldown', async () => {
+    const course = {
+      id: 101,
+      fullname: 'MODU0001_26-27: Research Methods',
+      shortname: 'MODU0001_26-27',
+      viewUrl: 'https://moodle.ucl.ac.uk/course/view.php?id=101',
+      courseCategory: 'Faculty',
+      hidden: false,
+      isInProgress: true,
+      codes: ['MODU0001'],
+      primaryCode: 'MODU0001',
+      academicYear: '26/27',
+      cleanTitle: 'Research Methods',
+      categoryType: 'credit' as const,
+      term: 'term_1' as const,
+      startDate: null,
+      endDate: null,
+    };
+
+    // Part A: once_daily mode
     await h.local.set({
       [STORAGE_KEYS.CONFIG]: {
         ...DEFAULT_CONFIG,
+        scheduleMode: 'once_daily',
+        scheduleJitterMinutes: 0,
         courseSelectionConfirmed: true,
-        discoveredCourses: [
-          {
-            id: 101,
-            fullname: 'MODU0001_26-27: Research Methods',
-            shortname: 'MODU0001_26-27',
-            viewUrl: 'https://moodle.ucl.ac.uk/course/view.php?id=101',
-            courseCategory: 'Faculty',
-            hidden: false,
-            isInProgress: true,
-            codes: ['MODU0001'],
-            primaryCode: 'MODU0001',
-            academicYear: '26/27',
-            cleanTitle: 'Research Methods',
-            categoryType: 'credit',
-            term: 'term_1',
-            startDate: null,
-            endDate: null,
-          },
-        ],
+        discoveredCourses: [course],
       },
     });
     const now = Date.now();
-    // 1. Recent attempt (1h ago) -> startup skips catch-up
+    // 1. Already synced today -> startup skips catch-up
+    h.local.data.set(STORAGE_KEYS.LAST_SCHEDULED_ATTEMPT_AT, now - 30 * 60_000);
+    await h.chrome.runtime.onStartup.listeners[0]();
+    expect(h.alarms.has(ALARM_WAKE_STABILIZE)).toBe(false);
+
+    // 2. Last synced 26 hours ago (previous academic day) -> startup triggers 30s catch-up once
+    h.local.data.set(STORAGE_KEYS.LAST_SCHEDULED_ATTEMPT_AT, now - 26 * 3_600_000);
+    await h.chrome.runtime.onStartup.listeners[0]();
+    expect(h.alarms.has(ALARM_WAKE_STABILIZE)).toBe(true);
+
+    // 3. Finishing a sync pushes the next once_daily alarm to tomorrow's 05:00 reset
+    h.alarms.clear();
+    await h.send({
+      type: 'RPC_SYNC_FINISHED',
+      runId: 'once-daily-done',
+      hadNetworkError: false,
+      result: { ...INITIAL_PROGRESS, status: 'up_to_date', mode: 'sync', finishedAt: Date.now() },
+    });
+    const nextOnceAlarm = h.alarms.get(ALARM_DAILY_SYNC)!;
+    expect(nextOnceAlarm).toBeTruthy();
+    expect(new Date(nextOnceAlarm.scheduledTime).getHours()).toBe(5);
+
+    // Part B: interval mode still honors 6h cooldown
+    h.alarms.clear();
+    await h.local.set({
+      [STORAGE_KEYS.CONFIG]: {
+        ...DEFAULT_CONFIG,
+        scheduleMode: 'interval',
+        autoCooldownHours: 6,
+        scheduleJitterMinutes: 0,
+        courseSelectionConfirmed: true,
+        discoveredCourses: [course],
+      },
+    });
     h.local.data.set(STORAGE_KEYS.LAST_SCHEDULED_ATTEMPT_AT, now - 1 * 3_600_000);
     await h.chrome.runtime.onStartup.listeners[0]();
     expect(h.alarms.has(ALARM_WAKE_STABILIZE)).toBe(false);
 
-    // 2. Old attempt (7h ago) -> startup triggers 30s wake stabilize catch-up
     h.local.data.set(STORAGE_KEYS.LAST_SCHEDULED_ATTEMPT_AT, now - 7 * 3_600_000);
     await h.chrome.runtime.onStartup.listeners[0]();
     expect(h.alarms.has(ALARM_WAKE_STABILIZE)).toBe(true);
-
-    // 3. Finishing a sync pushes the next auto alarm ~6h ahead from now
-    h.alarms.clear();
-    await h.send({
-      type: 'RPC_SYNC_FINISHED',
-      runId: 'auto-done',
-      hadNetworkError: false,
-      result: { ...INITIAL_PROGRESS, status: 'up_to_date', mode: 'sync', finishedAt: Date.now() },
-    });
-    const nextAlarm = h.alarms.get(ALARM_DAILY_SYNC)!;
-    expect(nextAlarm).toBeTruthy();
-    expect(nextAlarm.scheduledTime).toBeGreaterThanOrEqual(Date.now() + 5.9 * 3_600_000);
   });
 
   it('does not record early completions for unrelated browser downloads', async () => {
